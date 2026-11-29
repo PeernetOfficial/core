@@ -336,6 +336,11 @@ func (peer *PeerInfo) cmdTransfer(msg *protocol.MessageTransfer, connection *Con
 
 // cmdGetBlock handles an incoming block message
 func (peer *PeerInfo) cmdGetBlock(msg *protocol.MessageGetBlock, connection *Connection) {
+	// Only UDT protocol is currently supported for block transfer.
+	if msg.TransferProtocol != protocol.TransferProtocolUDT {
+		return
+	}
+
 	switch msg.Control {
 	case protocol.GetBlockControlRequestStart:
 		// A request with a Lite ID that is in use is ignored.
@@ -343,27 +348,15 @@ func (peer *PeerInfo) cmdGetBlock(msg *protocol.MessageGetBlock, connection *Con
 			return
 		}
 
-		// The blockchain is available if the peer stores it in the version requested.
+		// The blockchain is available if the peer stores it in the version requested with at least one block.
 		height, read, found := peer.Backend.storedBlocks(msg.BlockchainPublicKey, msg.BlockchainVersion)
-		if !found {
-			peer.sendGetBlock(nil, protocol.GetBlockControlNotAvailable, msg.BlockchainPublicKey, 0, 0, 0, nil, msg.Sequence, protocol.LiteID{})
-			return
-		} else if height == 0 {
-			peer.sendGetBlock(nil, protocol.GetBlockControlEmpty, msg.BlockchainPublicKey, 0, 0, 0, nil, msg.Sequence, protocol.LiteID{})
-			return
-		} else if msg.LimitBlockCount == 0 {
-			peer.sendGetBlock(nil, protocol.GetBlockControlTerminate, msg.BlockchainPublicKey, 0, 0, 0, nil, msg.Sequence, protocol.LiteID{})
+		if !found || height == 0 {
+			peer.sendGetBlock(protocol.GetBlockControlNotAvailable, msg.BlockchainPublicKey, protocol.LiteID{}, 0, nil, msg.Sequence)
 			return
 		}
 
 		// Create a local UDT client to connect to the remote UDT server and serve the blocks!
-		go peer.startBlockTransfer(msg.BlockchainPublicKey, height, read, msg.LimitBlockCount, msg.MaxBlockSize, msg.TargetBlocks, msg.Sequence, msg.LiteID)
-
-	case protocol.GetBlockControlActive:
-		if v, ok := msg.SequenceInfo.Data.(*VirtualPacketConn); ok {
-			go v.receiveData(msg.Data)
-			return
-		}
+		go peer.startBlockTransfer(msg.BlockchainPublicKey, height, read, msg.TargetBlocks, msg.LiteID)
 
 	case protocol.GetBlockControlNotAvailable:
 		if v, ok := msg.SequenceInfo.Data.(*VirtualPacketConn); ok {
@@ -371,14 +364,9 @@ func (peer *PeerInfo) cmdGetBlock(msg *protocol.MessageGetBlock, connection *Con
 			return
 		}
 
-	case protocol.GetBlockControlEmpty:
-		if v, ok := msg.SequenceInfo.Data.(*VirtualPacketConn); ok {
-			v.Terminate(410)
-			return
-		}
-
 	case protocol.GetBlockControlTerminate:
-		if v, ok := msg.SequenceInfo.Data.(*VirtualPacketConn); ok {
+		// The transfer with the Lite ID is terminated if the sender is the other peer of that transfer.
+		if v := peer.liteTransfer(msg.LiteID); v != nil {
 			v.Terminate(2)
 			return
 		}

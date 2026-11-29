@@ -10,14 +10,18 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
-	"fmt"
+	"io"
 	"math"
 	mathrand "math/rand"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/PeernetOfficial/core/blockchain"
 	"github.com/PeernetOfficial/core/protocol"
 )
 
@@ -50,13 +54,19 @@ func testConnect(backend *Backend, network *Network, other *Backend, networkOthe
 
 // testBlockRequest requests the block range of the blockchain in the given version from the peer. It fails the test if the request does not return within the timeout.
 func testBlockRequest(t *testing.T, name string, peer *PeerInfo, blockchainPublicKey ed25519.PublicKey, blockchainVersion uint64, target protocol.BlockRange, timeout time.Duration) (blocks [][]byte, err error) {
+	blocks, _, err = testBlockDownload(t, name, peer, blockchainPublicKey, blockchainVersion, []protocol.BlockRange{target}, timeout)
+	return blocks, err
+}
+
+// testBlockDownload requests the block ranges of the blockchain in the given version from the peer. It returns the blocks received and the height that the peer sent.
+// It fails the test if the request does not return within the timeout.
+func testBlockDownload(t *testing.T, name string, peer *PeerInfo, blockchainPublicKey ed25519.PublicKey, blockchainVersion uint64, targets []protocol.BlockRange, timeout time.Duration) (blocks [][]byte, height uint64, err error) {
 	done := make(chan struct{})
 
 	go func() {
-		err = peer.BlockDownload(blockchainPublicKey, blockchainVersion, target.Limit, 32768, []protocol.BlockRange{target}, func(data []byte, targetBlock protocol.BlockRange, blockSize uint64, availability uint8) {
-			if availability == protocol.GetBlockStatusAvailable {
-				blocks = append(blocks, data)
-			}
+		height, err = peer.BlockDownload(blockchainPublicKey, blockchainVersion, targets, func(data []byte, blockNumber uint64) error {
+			blocks = append(blocks, data)
+			return nil
 		})
 		close(done)
 	}()
@@ -67,7 +77,7 @@ func testBlockRequest(t *testing.T, name string, peer *PeerInfo, blockchainPubli
 		t.Fatalf("%s: the block request did not return within %s", name, timeout)
 	}
 
-	return blocks, err
+	return blocks, height, err
 }
 
 // TestBlockDownload requests blocks from a peer through the packet workers of two backends on the loopback address.
@@ -78,9 +88,11 @@ func TestBlockDownload(t *testing.T) {
 	backendB, networkB := testBackendLive(t, 5)
 	peerB := testConnect(backendA, networkA, backendB, networkB)
 
-	blocks, err := testBlockRequest(t, "blocks 1 to 3", peerB, backendB.peerPublicKey, 0, protocol.BlockRange{Offset: 1, Limit: 3}, 10*time.Second)
+	blocks, height, err := testBlockDownload(t, "blocks 1 to 3", peerB, backendB.peerPublicKey, 0, []protocol.BlockRange{{Offset: 1, Limit: 3}}, 10*time.Second)
 	if err != nil {
 		t.Fatalf("blocks 1 to 3: %v", err)
+	} else if height != 5 {
+		t.Fatalf("blocks 1 to 3: received height %d, expected 5", height)
 	} else if len(blocks) != 3 {
 		t.Fatalf("blocks 1 to 3: received %d blocks, expected 3", len(blocks))
 	}
@@ -115,75 +127,68 @@ func TestBlockDownloadAboveHeight(t *testing.T) {
 	}
 }
 
-// testSent is one entry of a block transfer: the header and, if the block is available, the block.
-type testSent struct {
-	availability uint8
-	target       protocol.BlockRange
-	blockSize    uint64
-	data         []byte
+// TestBlockDownloadRanges requests several block ranges from a peer: below the height, across it, above it, and one a second time.
+// The height of the peer is received, and the requested blocks below it in the order of the request.
+func TestBlockDownloadRanges(t *testing.T) {
+	testRootPeers(t)
+
+	height := uint64(6 + mathrand.Intn(6))
+	t.Logf("blockchain of %d blocks", height)
+
+	backendA, networkA := testBackendLive(t, 0)
+	backendB, networkB := testBackendLive(t, int(height))
+	peerB := testConnect(backendA, networkA, backendB, networkB)
+
+	targets := []protocol.BlockRange{{Offset: 3, Limit: 2}, {Offset: height - 2, Limit: 1 << 40}, {Offset: height, Limit: 3}, {Offset: 0, Limit: 1}, {Offset: 3, Limit: 1}, {Offset: math.MaxUint64, Limit: math.MaxUint64}}
+	expected := []uint64{3, 4, height - 2, height - 1, 0, 3}
+
+	blocks, heightReceived, err := testBlockDownload(t, "block ranges", peerB, backendB.peerPublicKey, 0, targets, 10*time.Second)
+	if err != nil {
+		t.Fatalf("block ranges: %v", err)
+	} else if heightReceived != height {
+		t.Errorf("block ranges: received height %d, expected %d", heightReceived, height)
+	}
+	if len(blocks) != len(expected) {
+		t.Fatalf("block ranges: received %d blocks, expected %d", len(blocks), len(expected))
+	}
+
+	for n, block := range blocks {
+		if blockExpected, _, _ := backendB.UserBlockchain.GetBlockRaw(expected[n]); !bytes.Equal(block, blockExpected) {
+			t.Errorf("block ranges: block %d received differs from block %d of the peer", n, expected[n])
+		}
+	}
 }
 
-// testSendBlocks returns the entries that sendBlocks writes for the request. The blockchain has the given blocks; a block that is nil is not found.
-func testSendBlocks(t *testing.T, name string, chain [][]byte, limitBlockCount, maxBlockSize uint64, targets []protocol.BlockRange) (sent []testSent) {
+// testSendBlocks returns what sendBlocks writes for the request: the height and the blocks. The blockchain has the given blocks; a block that is nil is not found.
+func testSendBlocks(t *testing.T, chain [][]byte, targets []protocol.BlockRange) (height uint64, sent []byte, err error) {
 	t.Helper()
 
 	var buffer bytes.Buffer
 
-	err := sendBlocks(&buffer, func(blockNumber uint64) (raw []byte, found bool) {
+	err = sendBlocks(&buffer, func(blockNumber uint64) (raw []byte, found bool) {
 		return chain[blockNumber], chain[blockNumber] != nil
-	}, uint64(len(chain)), limitBlockCount, maxBlockSize, targets)
-	if err != nil {
-		t.Fatalf("%s: %v", name, err)
+	}, uint64(len(chain)), targets)
+
+	height, errRead := protocol.BlockTransferReadHeight(&buffer)
+	if errRead != nil {
+		t.Fatalf("reading the height: %v", errRead)
 	}
 
-	for buffer.Len() > 0 {
-		data, target, blockSize, availability, err := protocol.BlockTransferReadBlock(&buffer, math.MaxUint64)
-		if err != nil {
-			t.Fatalf("%s: reading entry %d: %v", name, len(sent), err)
-		}
-		sent = append(sent, testSent{availability: availability, target: target, blockSize: blockSize, data: data})
-	}
-
-	return sent
+	return height, buffer.Bytes(), err
 }
 
-// testSentExpect checks the entries of a block transfer against the expected ones.
-func testSentExpect(t *testing.T, name string, sent, expected []testSent) {
-	t.Helper()
-
-	if len(sent) != len(expected) {
-		t.Fatalf("%s: %d entries sent, expected %d", name, len(sent), len(expected))
-	}
-
-	for n := range sent {
-		if sent[n].availability != expected[n].availability || sent[n].target != expected[n].target || sent[n].blockSize != expected[n].blockSize || !bytes.Equal(sent[n].data, expected[n].data) {
-			t.Errorf("%s: entry %d is availability %d, range %d count %d, size %d, expected availability %d, range %d count %d, size %d, or the block differs", name, n,
-				sent[n].availability, sent[n].target.Offset, sent[n].target.Limit, sent[n].blockSize, expected[n].availability, expected[n].target.Offset, expected[n].target.Limit, expected[n].blockSize)
-		}
-	}
-}
-
-// TestSendBlocks checks the entries that are sent for a block request: blocks below the height one by one, the part of a range from the height on as one entry,
-// and the end at the limit of blocks.
+// TestSendBlocks checks what is sent for a block request: the height, followed by the requested blocks below the height in the order of the request.
+// A block below the height that is not found ends the transfer.
 func TestSendBlocks(t *testing.T) {
-	// A blockchain of 6 to 11 blocks of 100 to 199 bytes of random data. Block 2 is larger than block 1.
+	// A blockchain of 6 to 11 blocks of 100 to 199 bytes of random data.
 	height := uint64(6 + mathrand.Intn(6))
 	chain := make([][]byte, height)
 	for n := range chain {
 		chain[n] = make([]byte, 100+mathrand.Intn(100))
-		if n == 2 {
-			chain[n] = make([]byte, len(chain[1])+1+mathrand.Intn(100))
-		}
 		rand.Read(chain[n])
 	}
 	t.Logf("blockchain of %d blocks", height)
 
-	available := func(number uint64) testSent {
-		return testSent{availability: protocol.GetBlockStatusAvailable, target: protocol.BlockRange{Offset: number, Limit: 1}, blockSize: uint64(len(chain[number])), data: chain[number]}
-	}
-	notAvailable := func(number, count uint64) testSent {
-		return testSent{availability: protocol.GetBlockStatusNotAvailable, target: protocol.BlockRange{Offset: number, Limit: count}}
-	}
 	ranges := func(numbers ...uint64) (targets []protocol.BlockRange) {
 		for n := 0; n < len(numbers); n += 2 {
 			targets = append(targets, protocol.BlockRange{Offset: numbers[n], Limit: numbers[n+1]})
@@ -191,67 +196,62 @@ func TestSendBlocks(t *testing.T) {
 		return targets
 	}
 
-	const noLimit = math.MaxUint64
+	for _, test := range []struct {
+		name     string
+		targets  []protocol.BlockRange
+		expected []uint64
+	}{
+		{"below the height", ranges(1, 3), []uint64{1, 2, 3}},
+		{"across the height", ranges(height-2, 1<<40), []uint64{height - 2, height - 1}},
+		{"from the height on", ranges(height, 7), nil},
+		{"above the height", ranges(height+3, 1<<40, 0, 1), []uint64{0}},
+		{"count of 2^64-1", ranges(height-1, math.MaxUint64), []uint64{height - 1}}, // The offset and the count together exceed 64 bits.
+		{"offset of 2^64-1", ranges(math.MaxUint64, 5), nil},
+		{"count of 0", ranges(2, 0, height+1, 0), nil},
+		{"two ranges", ranges(4, 2, 0, 2), []uint64{4, 5, 0, 1}},
+		{"same block in two ranges", ranges(1, 2, 2, 1, 1, 1), []uint64{1, 2, 2, 1}},
+		{"all blocks", ranges(0, height), nil},
+	} {
+		if test.name == "all blocks" {
+			for n := uint64(0); n < height; n++ {
+				test.expected = append(test.expected, n)
+			}
+		}
 
-	sent := testSendBlocks(t, "below the height", chain, noLimit, noLimit, ranges(1, 3))
-	testSentExpect(t, "below the height", sent, []testSent{available(1), available(2), available(3)})
+		var expected []byte
+		for _, number := range test.expected {
+			expected = append(expected, chain[number]...)
+		}
 
-	sent = testSendBlocks(t, "across the height", chain, noLimit, noLimit, ranges(height-2, 1<<40))
-	testSentExpect(t, "across the height", sent, []testSent{available(height - 2), available(height - 1), notAvailable(height, 1<<40-2)})
-
-	sent = testSendBlocks(t, "from the height on", chain, noLimit, noLimit, ranges(height, 7))
-	testSentExpect(t, "from the height on", sent, []testSent{notAvailable(height, 7)})
-
-	sent = testSendBlocks(t, "above the height", chain, noLimit, noLimit, ranges(height+3, 1<<40, 0, 1))
-	testSentExpect(t, "above the height", sent, []testSent{notAvailable(height+3, 1<<40), available(0)})
-
-	// The offset and the count of a range together exceed 64 bits.
-	sent = testSendBlocks(t, "count of 2^64-1", chain, noLimit, noLimit, ranges(height-1, math.MaxUint64))
-	testSentExpect(t, "count of 2^64-1", sent, []testSent{available(height - 1), notAvailable(height, math.MaxUint64-1)})
-
-	sent = testSendBlocks(t, "offset of 2^64-1", chain, noLimit, noLimit, ranges(math.MaxUint64, 5))
-	testSentExpect(t, "offset of 2^64-1", sent, []testSent{notAvailable(math.MaxUint64, 5)})
-
-	sent = testSendBlocks(t, "count of 0", chain, noLimit, noLimit, ranges(2, 0, height+1, 0))
-	testSentExpect(t, "count of 0", sent, nil)
-
-	// The limit of blocks ends the transfer, also when further ranges follow.
-	sent = testSendBlocks(t, "limit of 1, two ranges", chain, 1, noLimit, ranges(0, 1, 2, 1))
-	testSentExpect(t, "limit of 1, two ranges", sent, []testSent{available(0)})
-
-	sent = testSendBlocks(t, "limit of 3, two ranges", chain, 3, noLimit, ranges(0, 2, 4, 2))
-	testSentExpect(t, "limit of 3, two ranges", sent, []testSent{available(0), available(1), available(4)})
-
-	sent = testSendBlocks(t, "limit of 2, one range", chain, 2, noLimit, ranges(1, 4))
-	testSentExpect(t, "limit of 2, one range", sent, []testSent{available(1), available(2)})
-
-	// A block above the max block size is reported with its size. It does not count as a block sent. Block 1 has the max block size.
-	maxBlockSize := uint64(len(chain[1]))
-	sizeExceed := testSent{availability: protocol.GetBlockStatusSizeExceed, target: protocol.BlockRange{Offset: 2, Limit: 1}, blockSize: uint64(len(chain[2]))}
-
-	sent = testSendBlocks(t, "max block size", chain, 2, maxBlockSize, ranges(1, 2, 1, 1, 1, 1))
-	testSentExpect(t, "max block size", sent, []testSent{available(1), sizeExceed, available(1)})
-
-	var expected []testSent
-
-	// A block below the height that is not found is reported alone. It does not count as a block sent.
-	missing := uint64(1 + mathrand.Intn(3))
-	t.Logf("block %d is not found", missing)
-	block := chain[missing]
-	chain[missing] = nil
-
-	expected = nil
-	for n := uint64(0); n < 5; n++ {
-		if n == missing {
-			expected = append(expected, notAvailable(n, 1))
-		} else {
-			expected = append(expected, available(n))
+		heightSent, sent, err := testSendBlocks(t, chain, test.targets)
+		if err != nil {
+			t.Errorf("%s: %v", test.name, err)
+		}
+		if heightSent != height {
+			t.Errorf("%s: height %d sent, expected %d", test.name, heightSent, height)
+		}
+		if !bytes.Equal(sent, expected) {
+			t.Errorf("%s: %d bytes of blocks sent, expected the %d bytes of blocks %v", test.name, len(sent), len(expected), test.expected)
 		}
 	}
-	sent = testSendBlocks(t, "block not found", chain, 4, noLimit, ranges(0, height))
-	testSentExpect(t, "block not found", sent, expected)
 
-	chain[missing] = block
+	// A block below the height that is not found: the height and the blocks before it are sent, and an error is returned.
+	missing := uint64(1 + mathrand.Intn(3))
+	t.Logf("block %d is not found", missing)
+	chain[missing] = nil
+
+	var expected []byte
+	for n := uint64(0); n < missing; n++ {
+		expected = append(expected, chain[n]...)
+	}
+
+	heightSent, sent, err := testSendBlocks(t, chain, ranges(0, height))
+	if err == nil {
+		t.Errorf("block not found: no error returned")
+	}
+	if heightSent != height || !bytes.Equal(sent, expected) {
+		t.Errorf("block not found: height %d sent, expected %d, %d bytes of blocks sent, expected %d", heightSent, height, len(sent), len(expected))
+	}
 }
 
 // testWriter is a writer of which one write fails: the one after the given count of writes.
@@ -271,33 +271,27 @@ func (writer *testWriter) Write(data []byte) (n int, err error) {
 func TestSendBlocksWriteError(t *testing.T) {
 	const height = 10
 
-	// Each block is two writes, the header and the block. Every other entry is one write.
-	run := func(name string, writes int, found bool, maxBlockSize uint64, targets []protocol.BlockRange, expectRead int) {
+	// The height is one write, and each block is one.
+	for writes := 0; writes <= height; writes++ {
 		countRead := 0
 
 		err := sendBlocks(&testWriter{writes: writes}, func(blockNumber uint64) (raw []byte, isFound bool) {
 			countRead++
-			return []byte{1, 2, 3}, found
-		}, height, math.MaxUint64, maxBlockSize, targets)
+			return []byte{1, 2, 3}, true
+		}, height, []protocol.BlockRange{{Offset: 0, Limit: height}})
 
 		if err == nil {
-			t.Errorf("%s: no error returned", name)
+			t.Errorf("%d writes succeed: no error returned", writes)
 		}
-		if countRead != expectRead {
-			t.Errorf("%s: %d blocks read, expected %d", name, countRead, expectRead)
+		if countRead != writes {
+			t.Errorf("%d writes succeed: %d blocks read, expected %d", writes, countRead, writes)
 		}
 	}
-
-	for writes := 0; writes < 2*height; writes++ {
-		run(fmt.Sprintf("blocks below the height, %d writes succeed", writes), writes, true, math.MaxUint64, []protocol.BlockRange{{Offset: 0, Limit: height}}, writes/2+1)
-	}
-	run("blocks from the height on", 0, true, math.MaxUint64, []protocol.BlockRange{{Offset: height, Limit: 5}, {Offset: 0, Limit: height}}, 0)
-	run("block not found", 0, false, math.MaxUint64, []protocol.BlockRange{{Offset: 0, Limit: height}}, 1)
-	run("block above the max block size", 0, true, 2, []protocol.BlockRange{{Offset: 0, Limit: height}}, 1)
 }
 
-// TestBlockRequestRefused checks that a block request returns with an error when the peer refuses it:
+// TestBlockRequestRefused checks that a block request returns with an error when the peer answers Not available:
 // the peer has no block, it is asked for a blockchain other than its own, or for a version of its blockchain other than the one it has.
+// The request returns before the time that the peer waits for the first lite packet.
 func TestBlockRequestRefused(t *testing.T) {
 	testRootPeers(t)
 
@@ -387,9 +381,9 @@ func TestBlockRequestNoAnswer(t *testing.T) {
 	}
 }
 
-// testSendBlockRequest sends a request for the block range of the blockchain in version 0 to the peer, with the given sequence number and Lite ID.
-func testSendBlockRequest(peer *PeerInfo, blockchainPublicKey ed25519.PublicKey, target protocol.BlockRange, sequenceNumber uint32, id protocol.LiteID) (err error) {
-	return peer.sendGetBlock(nil, protocol.GetBlockControlRequestStart, blockchainPublicKey, 0, target.Limit, 32768, []protocol.BlockRange{target}, sequenceNumber, id)
+// testSendBlockRequest sends a request for the block range of the blockchain in the given version to the peer, with the given sequence number and Lite ID.
+func testSendBlockRequest(peer *PeerInfo, blockchainPublicKey ed25519.PublicKey, blockchainVersion uint64, target protocol.BlockRange, sequenceNumber uint32, id protocol.LiteID) (err error) {
+	return peer.sendGetBlock(protocol.GetBlockControlRequestStart, blockchainPublicKey, id, blockchainVersion, []protocol.BlockRange{target}, sequenceNumber)
 }
 
 // TestCommandPacketLiteIDInUse checks that a command packet is processed if its bytes at the place of the Lite ID are a Lite ID in use.
@@ -418,6 +412,7 @@ func TestCommandPacketLiteIDInUse(t *testing.T) {
 }
 
 // TestBlockRequestLiteIDInUse checks that a peer ignores a request for blocks with a Lite ID that it has in use. It starts a transfer for a request with a Lite ID that is not in use.
+// A request for a version of the blockchain that the peer does not store is answered with Not available if the Lite ID is not in use.
 func TestBlockRequestLiteIDInUse(t *testing.T) {
 	testRootPeers(t)
 
@@ -428,13 +423,25 @@ func TestBlockRequestLiteIDInUse(t *testing.T) {
 	otherPublicKey, _, _ := ed25519.GenerateKey(rand.Reader)
 	router := backendB.networks.LiteRouter
 
-	var idInUse, idNew protocol.LiteID
+	var idInUse, idNew, idOther protocol.LiteID
 	rand.Read(idInUse[:])
 	rand.Read(idNew[:])
+	rand.Read(idOther[:])
 
 	session, registered := router.RegisterLiteID(idInUse, otherPublicKey, nil, nil, time.Minute, nil)
 	if !registered {
 		t.Fatal("Lite ID not registered")
+	}
+
+	// The sequence numbers of the Get Block messages that the peer sends.
+	var sent []uint32
+	var sentMutex sync.Mutex
+	backendB.Filters.PacketOut = func(packet *protocol.PacketRaw, receiverPublicKey ed25519.PublicKey, connection *Connection) {
+		if packet.Command == protocol.CommandGetBlock {
+			sentMutex.Lock()
+			sent = append(sent, packet.Sequence)
+			sentMutex.Unlock()
+		}
 	}
 
 	// transfer returns the transfer that the peer started for the Lite ID.
@@ -445,11 +452,14 @@ func TestBlockRequestLiteIDInUse(t *testing.T) {
 		return virtualConn
 	}
 
-	if err := testSendBlockRequest(peerB, backendB.peerPublicKey, protocol.BlockRange{Offset: 0, Limit: 5}, 1000, idInUse); err != nil {
-		t.Fatal(err)
-	}
-	if err := testSendBlockRequest(peerB, backendB.peerPublicKey, protocol.BlockRange{Offset: 0, Limit: 5}, 1001, idNew); err != nil {
-		t.Fatal(err)
+	// Version 1 is not stored: sequence 1000 with the Lite ID in use, 1001 with one that is not. Version 0 is stored: 1002 with the Lite ID in use, 1003 with one that is not.
+	for n, request := range []struct {
+		version uint64
+		id      protocol.LiteID
+	}{{1, idInUse}, {1, idOther}, {0, idInUse}, {0, idNew}} {
+		if err := testSendBlockRequest(peerB, backendB.peerPublicKey, request.version, protocol.BlockRange{Offset: 0, Limit: 5}, uint32(1000+n), request.id); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	for deadline := time.Now().Add(5 * time.Second); transfer(idNew) == nil; time.Sleep(10 * time.Millisecond) {
@@ -471,5 +481,163 @@ func TestBlockRequestLiteIDInUse(t *testing.T) {
 	}
 	if count := atomic.LoadInt32(&peerA.transfers); count > 1 {
 		t.Errorf("%d transfers with the peer, expected at most 1", count)
+	}
+
+	// The one Get Block message that the peer sent is Not available for the request with sequence 1001.
+	sentMutex.Lock()
+	defer sentMutex.Unlock()
+	if len(sent) != 1 || sent[0] != 1001 {
+		t.Errorf("Get Block messages sent with the sequence numbers %v, expected 1001", sent)
+	}
+}
+
+// testBlockData returns a block of random data of the size with the block number and the size in its header.
+func testBlockData(number uint64, size int) (block []byte) {
+	block = make([]byte, size)
+	rand.Read(block)
+	binary.LittleEndian.PutUint64(block[104:112], number)
+	binary.LittleEndian.PutUint32(block[112:116], uint32(size))
+	return block
+}
+
+// TestReceiveBlocks checks that the blocks of a block transfer are read as sendBlocks writes them: the height, and the requested blocks below it in the order of the request.
+// The transfer is not accepted if a block is not the next one of the request, if it ends early, or if a block exceeds the max size. An error of the callback ends it.
+func TestReceiveBlocks(t *testing.T) {
+	// A blockchain of 6 to 11 blocks of 118 to 999 bytes.
+	height := uint64(6 + mathrand.Intn(6))
+	chain := make([][]byte, height)
+	for n := range chain {
+		chain[n] = testBlockData(uint64(n), 118+mathrand.Intn(882))
+	}
+	t.Logf("blockchain of %d blocks", height)
+
+	send := func(targets []protocol.BlockRange) (buffer *bytes.Buffer) {
+		buffer = &bytes.Buffer{}
+		if err := sendBlocks(buffer, func(blockNumber uint64) (raw []byte, found bool) { return chain[blockNumber], true }, height, targets); err != nil {
+			t.Fatal(err)
+		}
+		return buffer
+	}
+
+	// receive returns the numbers of the blocks that the callback was called with. It checks each against the block of the blockchain.
+	receive := func(name string, reader io.Reader, targets []protocol.BlockRange, callbackError uint64) (numbers []uint64, heightReceived uint64, err error) {
+		heightReceived, err = receiveBlocks(reader, targets, func(data []byte, blockNumber uint64) error {
+			numbers = append(numbers, blockNumber)
+			if blockNumber >= height || !bytes.Equal(data, chain[blockNumber]) {
+				t.Errorf("%s: block %d received differs from the block", name, blockNumber)
+			}
+			if blockNumber == callbackError {
+				return errors.New("callback")
+			}
+			return nil
+		})
+		return numbers, heightReceived, err
+	}
+
+	const noError = math.MaxUint64
+	targets := []protocol.BlockRange{{Offset: 3, Limit: 2}, {Offset: height - 2, Limit: 1 << 40}, {Offset: height, Limit: 3}, {Offset: 0, Limit: 1}, {Offset: math.MaxUint64, Limit: math.MaxUint64}}
+	expected := []uint64{3, 4, height - 2, height - 1, 0}
+
+	numbers, heightReceived, err := receive("block ranges", send(targets), targets, noError)
+	if err != nil || heightReceived != height || !slices.Equal(numbers, expected) {
+		t.Errorf("block ranges: received height %d, blocks %v, expected height %d, blocks %v: %v", heightReceived, numbers, height, expected, err)
+	}
+
+	// The blocks of another request: the first block is not the next one of the request.
+	numbers, _, err = receive("other blocks", send([]protocol.BlockRange{{Offset: 4, Limit: 2}}), []protocol.BlockRange{{Offset: 3, Limit: 2}}, noError)
+	if err == nil || err.Error() != "invalid returned block number" || len(numbers) != 0 {
+		t.Errorf("other blocks: received blocks %v: %v, expected invalid returned block number", numbers, err)
+	}
+
+	// Blocks 0 and 1 are sent in the other order.
+	numbers, _, err = receive("other order", send([]protocol.BlockRange{{Offset: 1, Limit: 1}, {Offset: 0, Limit: 1}}), []protocol.BlockRange{{Offset: 0, Limit: 2}}, noError)
+	if err == nil || err.Error() != "invalid returned block number" || len(numbers) != 0 {
+		t.Errorf("other order: received blocks %v: %v, expected invalid returned block number", numbers, err)
+	}
+
+	// The transfer ends before the last block is complete, and before the first block.
+	sent := send([]protocol.BlockRange{{Offset: 0, Limit: 3}}).Bytes()
+	numbers, _, err = receive("early end", bytes.NewReader(sent[:len(sent)-1]), []protocol.BlockRange{{Offset: 0, Limit: 3}}, noError)
+	if err == nil || !slices.Equal(numbers, []uint64{0, 1}) {
+		t.Errorf("early end: received blocks %v, expected 0 and 1: %v, expected an error", numbers, err)
+	}
+	numbers, heightReceived, err = receive("height only", bytes.NewReader(sent[:8]), []protocol.BlockRange{{Offset: 0, Limit: 3}}, noError)
+	if err == nil || heightReceived != height || len(numbers) != 0 {
+		t.Errorf("height only: received height %d, blocks %v: %v, expected an error", heightReceived, numbers, err)
+	}
+
+	// An error of the callback at block 1 ends the transfer.
+	numbers, _, err = receive("callback error", send([]protocol.BlockRange{{Offset: 0, Limit: 3}}), []protocol.BlockRange{{Offset: 0, Limit: 3}}, 1)
+	if err == nil || err.Error() != "callback" || !slices.Equal(numbers, []uint64{0, 1}) {
+		t.Errorf("callback error: received blocks %v, expected 0 and 1: %v, expected callback", numbers, err)
+	}
+
+	// A block of the max size is received, one above it is not.
+	for _, size := range []int{blockchain.MaxBlockSize, blockchain.MaxBlockSize + 1} {
+		var buffer bytes.Buffer
+		protocol.BlockTransferWriteHeight(&buffer, 1)
+		buffer.Write(testBlockData(0, size))
+
+		count := 0
+		_, err := receiveBlocks(&buffer, []protocol.BlockRange{{Offset: 0, Limit: 1}}, func(data []byte, blockNumber uint64) error {
+			count++
+			return nil
+		})
+		if expectCount := blockchain.MaxBlockSize + 1 - size; count != expectCount || (err == nil) != (expectCount == 1) {
+			t.Errorf("block of %d bytes: %d blocks received, expected %d: %v", size, count, expectCount, err)
+		}
+	}
+}
+
+// TestBlockRequestNotAvailableSequence checks that Not available ends a block request if it carries the sequence number of the request. One with another sequence number is not processed.
+func TestBlockRequestNotAvailableSequence(t *testing.T) {
+	testRootPeers(t)
+
+	backend, network := testBackendLive(t, 0)
+	peer, privateKey, socket := testPeerSocket(t, backend, network)
+	keyPair := testKeyPair(t, privateKey)
+
+	done := make(chan error)
+	go func() {
+		_, err := peer.BlockDownload(peer.PublicKey, 0, []protocol.BlockRange{{Offset: 0, Limit: 1}}, func(data []byte, blockNumber uint64) error { return nil })
+		done <- err
+	}()
+
+	request := testReadPacket(t, "request", backend, socket, privateKey, 5*time.Second)
+	if request == nil || request.Command != protocol.CommandGetBlock {
+		t.Fatalf("no Get Block request received")
+	}
+
+	notAvailable := func(sequence uint32) {
+		payload, err := protocol.EncodeGetBlock(protocol.GetBlockControlNotAvailable, protocol.TransferProtocolUDT, peer.PublicKey, protocol.LiteID{}, 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := protocol.PacketEncrypt(keyPair, backend.peerPublicKey, &protocol.PacketRaw{Command: protocol.CommandGetBlock, Sequence: sequence, Payload: payload}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = socket.WriteToUDP(raw, network.address); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	notAvailable(request.Sequence + 1)
+
+	select {
+	case err := <-done:
+		t.Fatalf("Not available with another sequence number: the request returned: %v", err)
+	case <-time.After(time.Second):
+	}
+
+	notAvailable(request.Sequence)
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Errorf("Not available with the sequence number of the request: no error returned")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Not available with the sequence number of the request: the request did not return")
 	}
 }

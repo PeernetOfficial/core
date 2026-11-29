@@ -376,28 +376,18 @@ func (cache *BlockchainCache) download(peer *PeerInfo, header *blockchain.MultiB
 func (cache *BlockchainCache) downloadBlocks(peer *PeerInfo, header *blockchain.MultiBlockchainHeader, count uint64) (isComplete bool) {
 	target := protocol.BlockRange{Offset: header.Height, Limit: count}
 
-	conn, _, err := peer.BlockTransferRequest(peer.PublicKey, header.Version, target.Limit, blockchain.MaxBlockSize, []protocol.BlockRange{target})
-	if err != nil {
-		return false
-	}
-	defer conn.Close()
-
-	for height := header.Height + count; header.Height < height; {
-		data, _, _, availability, err := protocol.BlockTransferReadBlock(conn, blockchain.MaxBlockSize)
-		if err != nil || availability != protocol.GetBlockStatusAvailable {
-			return false
-		}
-
+	_, err := peer.BlockDownload(peer.PublicKey, header.Version, []protocol.BlockRange{target}, func(data []byte, blockNumber uint64) (err error) {
 		decoded, err := cache.Store.IngestBlock(header, data)
 		if err != nil {
-			return false
+			return err
 		}
 
 		// index it for search
 		cache.backend.SearchIndex.IndexNewBlockDecoded(peer.PublicKey, header.Version, decoded.Number, decoded.RecordsDecoded)
-	}
+		return nil
+	})
 
-	return true
+	return err == nil && header.Height == target.Offset+target.Limit
 }
 
 // remoteBlockchainUpdate shall be called for each message of the peer that reports its blockchain version and height.
