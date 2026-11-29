@@ -311,16 +311,16 @@ func (nets *Networks) packetWorker() {
 
 		case protocol.CommandTransfer:
 			if msg, _ := protocol.DecodeTransfer(raw); msg != nil {
-				// Validate sequence number which prevents unsolicited responses.
-				isLast := msg.IsLast()
-				sequenceInfo, valid, rtt := nets.Sequences.ValidateSequenceBi(raw.SenderPublicKey, raw.Sequence, isLast)
-				if msg.Control != protocol.TransferControlRequestStart && !valid {
-					//LogError("packetWorker", "message with invalid sequence %d command %d from %s\n", raw.Sequence, raw.Command, raw.connection.Address.String()) // Only log for debug purposes.
-					continue
-				} else if rtt > 0 {
-					connection.RoundTripTime = rtt
+				// Not available is the response to a request. Validate sequence number which prevents unsolicited responses.
+				if msg.Control == protocol.TransferControlNotAvailable {
+					sequenceInfo, valid, rtt := nets.Sequences.ValidateSequenceBi(raw.SenderPublicKey, raw.Sequence, true)
+					if !valid {
+						continue
+					} else if rtt > 0 {
+						connection.RoundTripTime = rtt
+					}
+					raw.SequenceInfo = sequenceInfo
 				}
-				raw.SequenceInfo = sequenceInfo
 
 				peer.cmdTransfer(msg, connection)
 			}

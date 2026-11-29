@@ -23,13 +23,13 @@ var transferTimeout = time.Second * 30
 var transferTimeoutFirst = time.Second * 10
 
 // maxFlowWinSize is the maximum number of unacknowledged packets to permit. A higher number means using more memory, but reduces potential overhead since it does not stop so quickly for missing packets.
-// Each unacknowledged packet may store protocol.TransferMaxEmbedSize (currently 1130 bytes) payload data in memory. A too high number may impact the speed of real-time streaming in case of lost packets.
+// Each unacknowledged packet may store protocol.TransferMaxEmbedSizeLite (1196 bytes) payload data in memory. A too high number may impact the speed of real-time streaming in case of lost packets.
 // The actual used number will be negotiated through the UDT handshake and must be a minimum of 32.
 const maxFlowWinSize = 64
 
 // startFileTransferUDT starts a file transfer from the local warehouse to the remote peer.
 // It creates a virtual UDT client to transfer data to a remote peer. Counterintuitively, this will be the "file server" peer.
-func (peer *PeerInfo) startFileTransferUDT(hash []byte, fileSize uint64, offset, limit uint64, sequenceNumber uint32, liteID protocol.LiteID, transferProtocol uint8) (err error) {
+func (peer *PeerInfo) startFileTransferUDT(hash []byte, fileSize uint64, offset, limit uint64, liteID protocol.LiteID) (err error) {
 	if limit > 0 && offset+limit > fileSize {
 		return errors.New("invalid limit")
 	} else if offset > fileSize {
@@ -42,16 +42,11 @@ func (peer *PeerInfo) startFileTransferUDT(hash []byte, fileSize uint64, offset,
 	virtualConn.Stats = &FileTransferStats{Hash: hash, Direction: DirectionOut, FileSize: fileSize, Offset: offset, Limit: limit}
 
 	// Use the Lite ID indicated by the remote peer. A request with a Lite ID that is in use is ignored.
-	// 17.01.2021: Due to using lite IDs, the sequence termination function in RegisterSequenceBi is no longer used, as data packets are only sent via lite packets.
 	virtualConn.liteID = liteID
 	if _, registered := peer.Backend.networks.LiteRouter.RegisterLiteID(liteID, peer.PublicKey, &peer.packetKeys, virtualConn, transferTimeout, virtualConn.sequenceTerminate); !registered {
 		virtualConn.Terminate(3)
 		return errors.New("lite ID in use")
 	}
-
-	// register the sequence since packets are sent bi-directional
-	virtualConn.sequenceNumber = sequenceNumber
-	peer.Backend.networks.Sequences.RegisterSequenceBi(peer.PublicKey, sequenceNumber, virtualConn, transferTimeout, nil)
 
 	udtConfig := udt.DefaultConfig()
 	udtConfig.MaxPacketSize = protocol.TransferMaxEmbedSizeLite
@@ -90,12 +85,12 @@ func (peer *PeerInfo) FileTransferRequestUDT(hash []byte, offset, limit uint64) 
 	virtualConn.liteID = liteID.ID
 	virtualConn.Stats = &FileTransferStats{Hash: hash, Direction: DirectionIn, Offset: offset, Limit: limit}
 
-	// new sequence
-	sequence := peer.Backend.networks.Sequences.NewSequenceBi(peer.PublicKey, &peer.messageSequence, virtualConn, transferTimeout, nil)
+	// New sequence. The response Not available carries its number.
+	sequence := peer.Backend.networks.Sequences.NewSequenceBi(peer.PublicKey, &peer.messageSequence, virtualConn, transferTimeoutFirst, nil)
 	if sequence == nil {
 		return nil, nil, errors.New("cannot acquire sequence")
 	}
-	virtualConn.sequenceNumber = sequence.SequenceNumber
+	virtualConn.sequence = sequence
 
 	udtConfig := udt.DefaultConfig()
 	udtConfig.MaxPacketSize = protocol.TransferMaxEmbedSizeLite
@@ -105,7 +100,7 @@ func (peer *PeerInfo) FileTransferRequestUDT(hash []byte, offset, limit uint64) 
 	udtListener := udt.ListenUDT(udtConfig, virtualConn, virtualConn.incomingData, virtualConn.outgoingData, virtualConn.terminationSignal)
 
 	// request file transfer
-	peer.sendTransfer(nil, protocol.TransferControlRequestStart, protocol.TransferProtocolUDT, hash, offset, limit, virtualConn.sequenceNumber, virtualConn.liteID)
+	peer.sendTransfer(protocol.TransferControlRequestStart, protocol.TransferProtocolUDT, hash, virtualConn.liteID, offset, limit, sequence.SequenceNumber)
 
 	// accept the connection
 	udtConn, err = udtListener.Accept()

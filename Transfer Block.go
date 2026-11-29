@@ -80,8 +80,7 @@ func (peer *PeerInfo) startBlockTransfer(BlockchainPublicKey ed25519.PublicKey, 
 	}
 
 	// register the sequence since packets are sent bi-directional
-	virtualConn.sequenceNumber = sequenceNumber
-	peer.Backend.networks.Sequences.RegisterSequenceBi(peer.PublicKey, sequenceNumber, virtualConn, transferTimeout, nil)
+	virtualConn.sequence = peer.Backend.networks.Sequences.RegisterSequenceBi(peer.PublicKey, sequenceNumber, virtualConn, transferTimeout, nil)
 
 	udtConfig := udt.DefaultConfig()
 	udtConfig.MaxPacketSize = protocol.TransferMaxEmbedSizeLite
@@ -165,7 +164,7 @@ func (peer *PeerInfo) BlockTransferRequest(BlockchainPublicKey ed25519.PublicKey
 	if sequence == nil {
 		return nil, nil, errors.New("cannot acquire sequence")
 	}
-	virtualConn.sequenceNumber = sequence.SequenceNumber
+	virtualConn.sequence = sequence
 
 	udtConfig := udt.DefaultConfig()
 	udtConfig.MaxPacketSize = protocol.TransferMaxEmbedSizeLite
@@ -175,7 +174,7 @@ func (peer *PeerInfo) BlockTransferRequest(BlockchainPublicKey ed25519.PublicKey
 	udtListener := udt.ListenUDT(udtConfig, virtualConn, virtualConn.incomingData, virtualConn.outgoingData, virtualConn.terminationSignal)
 
 	// request block transfer
-	err = peer.sendGetBlock(nil, protocol.GetBlockControlRequestStart, BlockchainPublicKey, BlockchainVersion, LimitBlockCount, MaxBlockSize, TargetBlocks, virtualConn.sequenceNumber, virtualConn.liteID)
+	err = peer.sendGetBlock(nil, protocol.GetBlockControlRequestStart, BlockchainPublicKey, BlockchainVersion, LimitBlockCount, MaxBlockSize, TargetBlocks, sequence.SequenceNumber, virtualConn.liteID)
 	if err != nil {
 		udtListener.Close()
 		return nil, nil, err

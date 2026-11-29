@@ -308,7 +308,7 @@ func (peer *PeerInfo) cmdTransfer(msg *protocol.MessageTransfer, connection *Con
 		_, fileSize, status, _ := peer.Backend.UserWarehouse.FileExists(msg.Hash)
 		if status != warehouse.StatusOK {
 			// File not available.
-			peer.sendTransfer(nil, protocol.TransferControlNotAvailable, msg.TransferProtocol, msg.Hash, 0, 0, msg.Sequence, protocol.LiteID{})
+			peer.sendTransfer(protocol.TransferControlNotAvailable, msg.TransferProtocol, msg.Hash, protocol.LiteID{}, 0, 0, msg.Sequence)
 			return
 		} else if msg.Limit > 0 && fileSize < msg.Offset+msg.Limit {
 			// If the read limit is out of bounds, this request is considered invalid and silently discarded.
@@ -316,13 +316,7 @@ func (peer *PeerInfo) cmdTransfer(msg *protocol.MessageTransfer, connection *Con
 		}
 
 		// Create a local UDT client to connect to the remote UDT server and serve the file!
-		go peer.startFileTransferUDT(msg.Hash, fileSize, msg.Offset, msg.Limit, msg.Sequence, msg.LiteID, msg.TransferProtocol)
-
-	case protocol.TransferControlActive:
-		if v, ok := msg.SequenceInfo.Data.(*VirtualPacketConn); ok {
-			go v.receiveData(msg.Data)
-			return
-		}
+		go peer.startFileTransferUDT(msg.Hash, fileSize, msg.Offset, msg.Limit, msg.LiteID)
 
 	case protocol.TransferControlNotAvailable:
 		if v, ok := msg.SequenceInfo.Data.(*VirtualPacketConn); ok {
@@ -331,7 +325,8 @@ func (peer *PeerInfo) cmdTransfer(msg *protocol.MessageTransfer, connection *Con
 		}
 
 	case protocol.TransferControlTerminate:
-		if v, ok := msg.SequenceInfo.Data.(*VirtualPacketConn); ok {
+		// The transfer with the Lite ID is terminated if the sender is the other peer of that transfer.
+		if v := peer.liteTransfer(msg.LiteID); v != nil {
 			v.Terminate(2)
 			return
 		}

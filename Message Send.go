@@ -164,8 +164,8 @@ func (peer *PeerInfo) sendLiteData(data []byte, liteID protocol.LiteID) (err err
 }
 
 // sendTransfer sends a transfer message
-func (peer *PeerInfo) sendTransfer(data []byte, control, transferProtocol uint8, hash []byte, offset, limit uint64, sequenceNumber uint32, liteID protocol.LiteID) (err error) {
-	packetRaw, err := protocol.EncodeTransfer(peer.Backend.peerPrivateKey, data, control, transferProtocol, hash, offset, limit, liteID)
+func (peer *PeerInfo) sendTransfer(control, transferProtocol uint8, hash []byte, liteID protocol.LiteID, offset, limit uint64, sequenceNumber uint32) (err error) {
+	packetRaw, err := protocol.EncodeTransfer(control, transferProtocol, hash, liteID, offset, limit)
 	if err != nil {
 		return err
 	}

@@ -23,8 +23,8 @@ type VirtualPacketConn struct {
 	// Stats are maintained by the caller
 	Stats interface{}
 
-	// Sequence number from the first outgoing or incoming packet.
-	sequenceNumber uint32
+	// Sequence that is registered for the transfer. It is nil if none is.
+	sequence *protocol.SequenceExpiry
 
 	// Lite ID identifies the lite packets of the transfer. It is valid only for the duration of the transfer.
 	liteID protocol.LiteID
@@ -67,6 +67,17 @@ func (v *VirtualPacketConn) writeForward() {
 			return
 		}
 	}
+}
+
+// liteTransfer returns the transfer with the Lite ID if the peer is the other peer of that transfer.
+func (peer *PeerInfo) liteTransfer(liteID protocol.LiteID) (v *VirtualPacketConn) {
+	session := peer.Backend.networks.LiteRouter.LookupLiteID(liteID)
+	if session == nil || !session.PublicKey.Equal(peer.PublicKey) {
+		return nil
+	}
+
+	v, _ = session.Data.(*VirtualPacketConn)
+	return v
 }
 
 // receiveData receives incoming data via an external message. Non-blocking.
@@ -117,7 +128,9 @@ func (v *VirtualPacketConn) sequenceTerminate() {
 // Do not call the function manually; otherwise the underlying transfer protocol may not have time to send a termination message (and the remote peer would subsequently try to reconnect).
 // Rather, use the underlying transfer protocol's close function.
 func (v *VirtualPacketConn) Close(reason int) (err error) {
-	v.Peer.Backend.networks.Sequences.InvalidateSequence(v.Peer.PublicKey, v.sequenceNumber, true)
+	if v.sequence != nil {
+		v.Peer.Backend.networks.Sequences.InvalidateSequence(v.Peer.PublicKey, v.sequence.SequenceNumber, true)
+	}
 	return v.Terminate(reason)
 }
 

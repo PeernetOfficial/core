@@ -10,9 +10,12 @@ Offset  Size   Info
 2       32     File Hash
 
 Control = 0: Request Start
-34      8      Offset to start reading in the file
-42      8      Limit of bytes to read at the offset
-50      8      Lite ID. It identifies the lite packets of the transfer.
+34      8      Lite ID. It identifies the lite packets of the transfer.
+42      8      Offset to start reading in the file
+50      8      Limit of bytes to read at the offset
+
+Control = 2: Terminate
+34      8      Lite ID of the transfer to terminate
 
 Offset + limit must not exceed the file size. The file data is sent in lite packets.
 
@@ -21,29 +24,26 @@ Offset + limit must not exceed the file size. The file data is sent in lite pack
 package protocol
 
 import (
-	"crypto/ed25519"
 	"encoding/binary"
 	"errors"
 )
 
 // MessageTransfer is the decoded transfer message.
-// It is sent to initiate a file transfer, and to send data as part of a file transfer. The actual file data is encapsulated via UDT.
+// It is sent to initiate a file transfer. The file data is sent in lite packets.
 type MessageTransfer struct {
 	*MessageRaw             // Underlying raw message.
 	Control          uint8  // Control. See TransferControlX.
-	TransferProtocol uint8  // Embedded transfer protocol: 0 = UDT
+	TransferProtocol uint8  // Transfer protocol: 0 = UDT
 	Hash             []byte // Hash of the file to transfer.
+	LiteID           LiteID // Lite ID that identifies the lite packets of the transfer. Only TransferControlRequestStart and TransferControlTerminate.
 	Offset           uint64 // Offset to start reading at. Only TransferControlRequestStart.
 	Limit            uint64 // Limit (count of bytes) to read starting at the offset. Only TransferControlRequestStart.
-	LiteID           LiteID // Lite ID that identifies the lite packets of the transfer. Only TransferControlRequestStart.
-	Data             []byte // Embedded protocol data. Only TransferControlActive.
 }
 
 const (
-	TransferControlRequestStart = 0 // Request start transfer of file. Data at byte 34 is offset and limit to read, each 8 bytes. Limit may be 0 to indicate entire file.
+	TransferControlRequestStart = 0 // Request start transfer of file. Data at byte 34 is the Lite ID, then offset and limit to read, each 8 bytes. Limit may be 0 to indicate entire file.
 	TransferControlNotAvailable = 1 // Requested file not available
-	TransferControlActive       = 2 // Active file transfer
-	TransferControlTerminate    = 3 // Terminate
+	TransferControlTerminate    = 2 // Terminate. Data at byte 34 is the Lite ID.
 )
 
 const (
@@ -51,6 +51,10 @@ const (
 )
 
 const transferPayloadHeaderSize = 34
+
+// Size of a Transfer message that requests a transfer, and of one that terminates a transfer.
+const transferRequestSize = transferPayloadHeaderSize + LiteIDSize + 16
+const transferTerminateSize = transferPayloadHeaderSize + LiteIDSize
 
 // DecodeTransfer decodes a transfer message
 func DecodeTransfer(msg *MessageRaw) (result *MessageTransfer, err error) {
@@ -69,45 +73,39 @@ func DecodeTransfer(msg *MessageRaw) (result *MessageTransfer, err error) {
 
 	switch result.Control {
 	case TransferControlRequestStart:
-		// Offset and Limit must be provided after the header.
-		if len(msg.Payload) < transferPayloadHeaderSize+16+LiteIDSize {
+		// Lite ID, Offset and Limit must be provided after the header.
+		if len(msg.Payload) < transferRequestSize {
 			return nil, errors.New("transfer: invalid minimum length")
 		}
 
-		result.Offset = binary.LittleEndian.Uint64(msg.Payload[34 : 34+8])
-		result.Limit = binary.LittleEndian.Uint64(msg.Payload[42 : 42+8])
-		copy(result.LiteID[:], msg.Payload[50:50+LiteIDSize])
+		copy(result.LiteID[:], msg.Payload[34:34+LiteIDSize])
+		result.Offset = binary.LittleEndian.Uint64(msg.Payload[42 : 42+8])
+		result.Limit = binary.LittleEndian.Uint64(msg.Payload[50 : 50+8])
 
-	case TransferControlActive:
-		// Data should be transferred via lite packets for performance reasons, but it is allowed to be encapsulated in Peernet packets.
-		result.Data = msg.Payload[transferPayloadHeaderSize:]
+	case TransferControlTerminate:
+		if len(msg.Payload) < transferTerminateSize {
+			return nil, errors.New("transfer: invalid minimum length")
+		}
+
+		copy(result.LiteID[:], msg.Payload[34:34+LiteIDSize])
 
 	}
 
 	return result, nil
 }
 
-// TransferMaxEmbedSize is a recommended default upper size of embedded data inside the Transfer message, to be used as MaxPacketSize limit in the embedded protocol.
+// TransferMaxEmbedSizeLite is the max size of the data of the transfer protocol in a lite packet, to be used as MaxPacketSize limit in the transfer protocol.
 // This value is chosen as the lowest denominator of different environments (IPv4, IPv6, Ethernet, Internet) for safe transfer, not for highest performance.
 // The caller may send bigger payloads but may risk that data packets are simply dropped and never arrive. A MTU negotiation or detection could pimp that.
-const TransferMaxEmbedSize = internetSafeMTU - PacketLengthMin - transferPayloadHeaderSize
-
-// Same as TransferMaxEmbedSize but for encoding via lite packets.
 const TransferMaxEmbedSizeLite = internetSafeMTU - PacketLiteLengthMin
 
-// EncodeTransfer encodes a transfer message. The embedded packet size must be smaller than TransferMaxEmbedSize.
-func EncodeTransfer(senderPrivateKey ed25519.PrivateKey, data []byte, control, transferProtocol uint8, hash []byte, offset, limit uint64, liteID LiteID) (packetRaw []byte, err error) {
-	if control == TransferControlRequestStart && len(data) != 0 {
-		return nil, errors.New("transfer encode: payload not allowed in start")
-	} else if isPacketSizeExceed(transferPayloadHeaderSize, len(data)) {
-		return nil, errors.New("transfer encode: embedded packet too big")
-	}
-
+// EncodeTransfer encodes a transfer message. The Lite ID is used for TransferControlRequestStart and TransferControlTerminate, offset and limit for TransferControlRequestStart.
+func EncodeTransfer(control, transferProtocol uint8, hash []byte, liteID LiteID, offset, limit uint64) (packetRaw []byte, err error) {
 	packetSize := transferPayloadHeaderSize
 	if control == TransferControlRequestStart {
-		packetSize += 16 + LiteIDSize
-	} else if control == TransferControlActive {
-		packetSize += len(data)
+		packetSize = transferRequestSize
+	} else if control == TransferControlTerminate {
+		packetSize = transferTerminateSize
 	}
 
 	raw := make([]byte, packetSize)
@@ -117,17 +115,12 @@ func EncodeTransfer(senderPrivateKey ed25519.PrivateKey, data []byte, control, t
 	copy(raw[2:2+HashSize], hash)
 
 	if control == TransferControlRequestStart {
-		binary.LittleEndian.PutUint64(raw[34:34+8], offset)
-		binary.LittleEndian.PutUint64(raw[42:42+8], limit)
-		copy(raw[50:50+LiteIDSize], liteID[:])
-	} else if control == TransferControlActive {
-		copy(raw[34:34+len(data)], data)
+		copy(raw[34:34+LiteIDSize], liteID[:])
+		binary.LittleEndian.PutUint64(raw[42:42+8], offset)
+		binary.LittleEndian.PutUint64(raw[50:50+8], limit)
+	} else if control == TransferControlTerminate {
+		copy(raw[34:34+LiteIDSize], liteID[:])
 	}
 
 	return raw, nil
-}
-
-// IsLast checks if the incoming message is the last one in this transfer.
-func (msg *MessageTransfer) IsLast() bool {
-	return msg.Control == TransferControlTerminate || msg.Control == TransferControlNotAvailable
 }
