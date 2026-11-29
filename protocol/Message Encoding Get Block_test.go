@@ -12,17 +12,16 @@ import (
 	"encoding/binary"
 	mathrand "math/rand"
 	"testing"
-	"uuid"
 )
 
 // TestGetBlockRequest checks the bytes of a Get Block message that requests blocks, and that decoding returns its fields:
-// the control, the Peer ID of the blockchain, the version of the blockchain, the limit of blocks, the max block size, the transfer ID, the count of block ranges and the block ranges.
+// the control, the Peer ID of the blockchain, the version of the blockchain, the limit of blocks, the max block size, the Lite ID, the count of block ranges and the block ranges.
 func TestGetBlockRequest(t *testing.T) {
 	publicKey := make([]byte, 32)
 	rand.Read(publicKey)
 
-	var transferID uuid.UUID
-	rand.Read(transferID[:])
+	var liteID LiteID
+	rand.Read(liteID[:])
 
 	version, limitBlockCount, maxBlockSize := mathrand.Uint64(), mathrand.Uint64(), mathrand.Uint64()
 
@@ -37,18 +36,18 @@ func TestGetBlockRequest(t *testing.T) {
 	expected = binary.LittleEndian.AppendUint64(expected, version)
 	expected = binary.LittleEndian.AppendUint64(expected, limitBlockCount)
 	expected = binary.LittleEndian.AppendUint64(expected, maxBlockSize)
-	expected = append(expected, transferID[:]...)
+	expected = append(expected, liteID[:]...)
 	expected = binary.LittleEndian.AppendUint16(expected, uint16(len(targets)))
 	for _, target := range targets {
 		expected = binary.LittleEndian.AppendUint64(expected, target.Offset)
 		expected = binary.LittleEndian.AppendUint64(expected, target.Limit)
 	}
 
-	raw, err := EncodeGetBlock(nil, nil, GetBlockControlRequestStart, publicKey, version, limitBlockCount, maxBlockSize, targets, transferID)
+	raw, err := EncodeGetBlock(nil, nil, GetBlockControlRequestStart, publicKey, version, limitBlockCount, maxBlockSize, targets, liteID)
 	if err != nil {
 		t.Fatalf("encoding: %v", err)
-	} else if len(raw) != 75+16*len(targets) {
-		t.Errorf("message of %d bytes, expected %d", len(raw), 75+16*len(targets))
+	} else if len(raw) != 67+16*len(targets) {
+		t.Errorf("message of %d bytes, expected %d", len(raw), 67+16*len(targets))
 	}
 	if !bytes.Equal(raw, expected) {
 		t.Fatalf("message is\n%x, expected\n%x", raw, expected)
@@ -59,8 +58,8 @@ func TestGetBlockRequest(t *testing.T) {
 		t.Fatalf("decoding: %v", err)
 	}
 
-	if msg.Control != GetBlockControlRequestStart || !bytes.Equal(msg.BlockchainPublicKey, publicKey) || msg.BlockchainVersion != version || msg.LimitBlockCount != limitBlockCount || msg.MaxBlockSize != maxBlockSize || msg.TransferID != transferID {
-		t.Errorf("decoded control %d, Peer ID %x, version %d, limit %d, max block size %d, transfer ID %x", msg.Control, msg.BlockchainPublicKey, msg.BlockchainVersion, msg.LimitBlockCount, msg.MaxBlockSize, msg.TransferID[:])
+	if msg.Control != GetBlockControlRequestStart || !bytes.Equal(msg.BlockchainPublicKey, publicKey) || msg.BlockchainVersion != version || msg.LimitBlockCount != limitBlockCount || msg.MaxBlockSize != maxBlockSize || msg.LiteID != liteID {
+		t.Errorf("decoded control %d, Peer ID %x, version %d, limit %d, max block size %d, Lite ID %x", msg.Control, msg.BlockchainPublicKey, msg.BlockchainVersion, msg.LimitBlockCount, msg.MaxBlockSize, msg.LiteID[:])
 	}
 	if len(msg.TargetBlocks) != len(targets) {
 		t.Fatalf("decoded %d block ranges, expected %d", len(msg.TargetBlocks), len(targets))
@@ -72,7 +71,7 @@ func TestGetBlockRequest(t *testing.T) {
 	}
 
 	// A message that ends before its last block range, or before the count of block ranges, is not decoded.
-	for _, size := range []int{len(raw) - 1, 75 - 1} {
+	for _, size := range []int{len(raw) - 1, 67 - 1} {
 		if _, err := DecodeGetBlock(&MessageRaw{PacketRaw: PacketRaw{Payload: raw[:size:size]}}); err == nil {
 			t.Errorf("message cut to %d bytes: no error returned", size)
 		}

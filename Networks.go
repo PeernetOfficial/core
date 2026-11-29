@@ -61,6 +61,6 @@ func (backend *Backend) initMessageSequence() {
 }
 
 // List of all lite sessions
-func (backend *Backend) LiteSessions() (sessions []*protocol.LiteID) {
+func (backend *Backend) LiteSessions() (sessions []*protocol.LiteSession) {
 	return backend.networks.LiteRouter.All()
 }

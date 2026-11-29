@@ -12,7 +12,6 @@ import (
 	"net"
 	"testing"
 	"time"
-	"uuid"
 
 	"github.com/PeernetOfficial/core/protocol"
 )
@@ -179,7 +178,7 @@ func TestPingAllActivePassive(t *testing.T) {
 	}
 
 	// While a transfer runs, the passive peer is an active one and is pinged. It is not in the routing table.
-	transfer := newVirtualPacketConn(peerPassive, func(data []byte, sequenceNumber uint32, transferID uuid.UUID) {})
+	transfer := newVirtualPacketConn(peerPassive)
 
 	if !peerPassive.IsActive() || inRoutingTable(peerPassive) {
 		t.Fatalf("peer with transfer: active %t, in routing table %t", peerPassive.IsActive(), inRoutingTable(peerPassive))

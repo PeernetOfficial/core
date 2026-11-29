@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"math"
 	mathrand "math/rand"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -374,14 +375,101 @@ func TestStoredBlocks(t *testing.T) {
 func TestBlockRequestNoAnswer(t *testing.T) {
 	testRootPeers(t)
 
-	previous := blockSequenceTimeout
-	blockSequenceTimeout = 500 * time.Millisecond
-	t.Cleanup(func() { blockSequenceTimeout = previous })
+	previous := transferTimeoutFirst
+	transferTimeoutFirst = 500 * time.Millisecond
+	t.Cleanup(func() { transferTimeoutFirst = previous })
 
 	backend, network := testBackendLive(t, 0)
 	peer, _, _ := testPeerSocket(t, backend, network)
 
 	if _, err := testBlockRequest(t, "silent peer", peer, peer.PublicKey, 0, protocol.BlockRange{Offset: 0, Limit: 1}, 15*time.Second); err == nil {
 		t.Errorf("silent peer: no error returned")
+	}
+}
+
+// testSendBlockRequest sends a request for the block range of the blockchain in version 0 to the peer, with the given sequence number and Lite ID.
+func testSendBlockRequest(peer *PeerInfo, blockchainPublicKey ed25519.PublicKey, target protocol.BlockRange, sequenceNumber uint32, id protocol.LiteID) (err error) {
+	return peer.sendGetBlock(nil, protocol.GetBlockControlRequestStart, blockchainPublicKey, 0, target.Limit, 32768, []protocol.BlockRange{target}, sequenceNumber, id)
+}
+
+// TestCommandPacketLiteIDInUse checks that a command packet is processed if its bytes at the place of the Lite ID are a Lite ID in use.
+// These bytes are the start of the sender's Peer ID. The packet does not verify as a lite packet and is decoded as a command packet.
+func TestCommandPacketLiteIDInUse(t *testing.T) {
+	testRootPeers(t)
+
+	backendA, networkA := testBackendLive(t, 0)
+	backendB, networkB := testBackendLive(t, 5)
+	peerB := testConnect(backendA, networkA, backendB, networkB)
+
+	otherPublicKey, _, _ := ed25519.GenerateKey(rand.Reader)
+
+	var id protocol.LiteID
+	copy(id[:], backendA.peerPublicKey)
+	if _, registered := backendB.networks.LiteRouter.RegisterLiteID(id, otherPublicKey, nil, nil, time.Minute, nil); !registered {
+		t.Fatal("Lite ID not registered")
+	}
+
+	blocks, err := testBlockRequest(t, "blocks 0 to 4", peerB, backendB.peerPublicKey, 0, protocol.BlockRange{Offset: 0, Limit: 5}, 10*time.Second)
+	if err != nil {
+		t.Fatalf("blocks 0 to 4: %v", err)
+	} else if len(blocks) != 5 {
+		t.Fatalf("blocks 0 to 4: received %d blocks, expected 5", len(blocks))
+	}
+}
+
+// TestBlockRequestLiteIDInUse checks that a peer ignores a request for blocks with a Lite ID that it has in use. It starts a transfer for a request with a Lite ID that is not in use.
+func TestBlockRequestLiteIDInUse(t *testing.T) {
+	testRootPeers(t)
+
+	backendA, networkA := testBackendLive(t, 0)
+	backendB, networkB := testBackendLive(t, 5)
+	peerB := testConnect(backendA, networkA, backendB, networkB)
+
+	otherPublicKey, _, _ := ed25519.GenerateKey(rand.Reader)
+	router := backendB.networks.LiteRouter
+
+	var idInUse, idNew protocol.LiteID
+	rand.Read(idInUse[:])
+	rand.Read(idNew[:])
+
+	session, registered := router.RegisterLiteID(idInUse, otherPublicKey, nil, nil, time.Minute, nil)
+	if !registered {
+		t.Fatal("Lite ID not registered")
+	}
+
+	// transfer returns the transfer that the peer started for the Lite ID.
+	transfer := func(id protocol.LiteID) (virtualConn *VirtualPacketConn) {
+		if session := router.LookupLiteID(id); session != nil {
+			virtualConn, _ = session.Data.(*VirtualPacketConn)
+		}
+		return virtualConn
+	}
+
+	if err := testSendBlockRequest(peerB, backendB.peerPublicKey, protocol.BlockRange{Offset: 0, Limit: 5}, 1000, idInUse); err != nil {
+		t.Fatal(err)
+	}
+	if err := testSendBlockRequest(peerB, backendB.peerPublicKey, protocol.BlockRange{Offset: 0, Limit: 5}, 1001, idNew); err != nil {
+		t.Fatal(err)
+	}
+
+	for deadline := time.Now().Add(5 * time.Second); transfer(idNew) == nil; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("Lite ID not in use: no transfer started")
+		}
+	}
+
+	// The request with the Lite ID in use was sent first. The session of the Lite ID is the one registered, and the one transfer with the peer is the other one.
+	if router.LookupLiteID(idInUse) != session || transfer(idInUse) != nil {
+		t.Errorf("Lite ID in use: the session changed")
+	}
+
+	peerA := backendB.PeerlistLookup(backendA.peerPublicKey)
+	if peerA == nil {
+		t.Fatal("peer that sent the requests is not in the peer list")
+	} else if transfer(idNew).Peer != peerA {
+		t.Errorf("Lite ID not in use: transfer started with another peer")
+	}
+	if count := atomic.LoadInt32(&peerA.transfers); count > 1 {
+		t.Errorf("%d transfers with the peer, expected at most 1", count)
 	}
 }

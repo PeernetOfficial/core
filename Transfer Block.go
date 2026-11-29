@@ -10,19 +10,11 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"io"
-	"time"
-	"uuid"
 
 	"github.com/PeernetOfficial/core/blockchain"
 	"github.com/PeernetOfficial/core/protocol"
 	"github.com/PeernetOfficial/core/udt"
 )
-
-// blockSequenceTimeout is the timeout for a follow-up message to appear, otherwise the transfer will be terminated.
-var blockSequenceTimeout = time.Second * 10
-
-// Whether to use the lite protocol for transfer of data.
-const blockTransferLite = true
 
 // storedBlockchain returns the version and height of the blockchain if the peer stores it with a block: its own blockchain, or a copy in the blockchain cache.
 func (backend *Backend) storedBlockchain(publicKey ed25519.PublicKey) (version, height uint64, found bool) {
@@ -75,20 +67,21 @@ func (backend *Backend) storedBlocks(publicKey ed25519.PublicKey, version uint64
 }
 
 // startBlockTransfer starts the transfer of blocks of a blockchain of the given height. read returns the block with the number.
-func (peer *PeerInfo) startBlockTransfer(BlockchainPublicKey ed25519.PublicKey, height uint64, read func(blockNumber uint64) (raw []byte, found bool), LimitBlockCount uint64, MaxBlockSize uint64, TargetBlocks []protocol.BlockRange, sequenceNumber uint32, transferID uuid.UUID) (err error) {
-	virtualConn := newVirtualPacketConn(peer, func(data []byte, sequenceNumber uint32, transferID uuid.UUID) {
-		peer.sendGetBlock(data, protocol.GetBlockControlActive, BlockchainPublicKey, 0, 0, 0, nil, sequenceNumber, transferID, blockTransferLite)
-	})
+func (peer *PeerInfo) startBlockTransfer(BlockchainPublicKey ed25519.PublicKey, height uint64, read func(blockNumber uint64) (raw []byte, found bool), LimitBlockCount uint64, MaxBlockSize uint64, TargetBlocks []protocol.BlockRange, sequenceNumber uint32, liteID protocol.LiteID) (err error) {
+	virtualConn := newVirtualPacketConn(peer)
 	virtualConn.Stats = &BlockTransferStats{BlockchainPublicKey: BlockchainPublicKey, Direction: DirectionOut, LimitBlockCount: LimitBlockCount, MaxBlockSize: MaxBlockSize, TargetBlocks: TargetBlocks}
 
-	// use the transfer ID indicated by the remote peer
+	// Use the Lite ID indicated by the remote peer. A request with a Lite ID that is in use is ignored.
 	// 17.01.2021: Due to using lite IDs, the sequence termination function in RegisterSequenceBi is no longer used, as data packets are only sent via lite packets.
-	virtualConn.transferID = transferID
-	peer.Backend.networks.LiteRouter.RegisterLiteID(transferID, virtualConn, blockSequenceTimeout, virtualConn.sequenceTerminate)
+	virtualConn.liteID = liteID
+	if _, registered := peer.Backend.networks.LiteRouter.RegisterLiteID(liteID, peer.PublicKey, &peer.packetKeys, virtualConn, transferTimeout, virtualConn.sequenceTerminate); !registered {
+		virtualConn.Terminate(3)
+		return errors.New("lite ID in use")
+	}
 
 	// register the sequence since packets are sent bi-directional
 	virtualConn.sequenceNumber = sequenceNumber
-	peer.Backend.networks.Sequences.RegisterSequenceBi(peer.PublicKey, sequenceNumber, virtualConn, blockSequenceTimeout, nil)
+	peer.Backend.networks.Sequences.RegisterSequenceBi(peer.PublicKey, sequenceNumber, virtualConn, transferTimeout, nil)
 
 	udtConfig := udt.DefaultConfig()
 	udtConfig.MaxPacketSize = protocol.TransferMaxEmbedSizeLite
@@ -156,17 +149,19 @@ func sendBlocks(writer io.Writer, read func(blockNumber uint64) (raw []byte, fou
 // BlockTransferRequest requests blocks of the blockchain in the given version from the peer.
 // The caller must call udtConn.Close() when done. Do not use any of the closing functions of virtualConn.
 func (peer *PeerInfo) BlockTransferRequest(BlockchainPublicKey ed25519.PublicKey, BlockchainVersion uint64, LimitBlockCount uint64, MaxBlockSize uint64, TargetBlocks []protocol.BlockRange) (udtConn *udt.UDTSocket, virtualConn *VirtualPacketConn, err error) {
-	virtualConn = newVirtualPacketConn(peer, func(data []byte, sequenceNumber uint32, transferID uuid.UUID) {
-		peer.sendGetBlock(data, protocol.GetBlockControlActive, BlockchainPublicKey, 0, 0, 0, nil, sequenceNumber, transferID, blockTransferLite)
-	})
+	virtualConn = newVirtualPacketConn(peer)
 	virtualConn.Stats = &BlockTransferStats{BlockchainPublicKey: BlockchainPublicKey, Direction: DirectionIn, LimitBlockCount: LimitBlockCount, MaxBlockSize: MaxBlockSize, TargetBlocks: TargetBlocks}
 
-	// new lite ID
-	liteID := peer.Backend.networks.LiteRouter.NewLiteID(virtualConn, blockSequenceTimeout, virtualConn.sequenceTerminate)
-	virtualConn.transferID = liteID.ID
+	// New Lite ID. The transfer is terminated if the first lite packet does not appear within transferTimeoutFirst.
+	liteID, err := peer.Backend.networks.LiteRouter.NewLiteID(peer.PublicKey, &peer.packetKeys, virtualConn, transferTimeoutFirst, transferTimeout, virtualConn.sequenceTerminate)
+	if err != nil {
+		virtualConn.Terminate(3)
+		return nil, nil, err
+	}
+	virtualConn.liteID = liteID.ID
 
 	// new sequence
-	sequence := peer.Backend.networks.Sequences.NewSequenceBi(peer.PublicKey, &peer.messageSequence, virtualConn, blockSequenceTimeout, nil)
+	sequence := peer.Backend.networks.Sequences.NewSequenceBi(peer.PublicKey, &peer.messageSequence, virtualConn, transferTimeout, nil)
 	if sequence == nil {
 		return nil, nil, errors.New("cannot acquire sequence")
 	}
@@ -180,7 +175,7 @@ func (peer *PeerInfo) BlockTransferRequest(BlockchainPublicKey ed25519.PublicKey
 	udtListener := udt.ListenUDT(udtConfig, virtualConn, virtualConn.incomingData, virtualConn.outgoingData, virtualConn.terminationSignal)
 
 	// request block transfer
-	err = peer.sendGetBlock(nil, protocol.GetBlockControlRequestStart, BlockchainPublicKey, BlockchainVersion, LimitBlockCount, MaxBlockSize, TargetBlocks, virtualConn.sequenceNumber, virtualConn.transferID, false)
+	err = peer.sendGetBlock(nil, protocol.GetBlockControlRequestStart, BlockchainPublicKey, BlockchainVersion, LimitBlockCount, MaxBlockSize, TargetBlocks, virtualConn.sequenceNumber, virtualConn.liteID)
 	if err != nil {
 		udtListener.Close()
 		return nil, nil, err

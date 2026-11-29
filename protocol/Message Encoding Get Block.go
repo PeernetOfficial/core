@@ -12,9 +12,9 @@ Control = 0: Request Blocks
 33      8       Version of the blockchain to transfer
 41      8       Limit total count of blocks to transfer. The transfer will be terminated if the limit is reached.
 49      8       Limit of bytes per block to transfer max. Blocks exceeding this limit will not be transferred.
-57      16      Transfer ID. This will identify lite packets.
-73      2       Count of block ranges
-75      16 * ?  List of block ranges
+57      8       Lite ID. It identifies the lite packets of the transfer.
+65      2       Count of block ranges
+67      16 * ?  List of block ranges
 
 Block range:
 0       8       Block number
@@ -42,7 +42,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"uuid"
 )
 
 const (
@@ -60,17 +59,17 @@ const (
 )
 
 // Min size of header for Get Block control 0 message.
-const getBlockRequestHeaderSize = 75
+const getBlockRequestHeaderSize = 67
 
 // MessageGetBlock is the decoded Get Block message.
 type MessageGetBlock struct {
-	*MessageRaw                          // Underlying raw message.
-	Control             uint8            // Control. See TransferControlX.
+	*MessageRaw                           // Underlying raw message.
+	Control             uint8             // Control. See TransferControlX.
 	BlockchainPublicKey ed25519.PublicKey // Peer ID of blockchain to transfer.
 
 	// fields valid only for GetBlockControlRequestStart
 	BlockchainVersion uint64       // Version of the blockchain to transfer.
-	TransferID        uuid.UUID    // Transfer ID to identify lite packets.
+	LiteID            LiteID       // Lite ID that identifies the lite packets of the transfer.
 	LimitBlockCount   uint64       // Limit total count of blocks to transfer
 	MaxBlockSize      uint64       // Limit of bytes per block to transfer max. Blocks exceeding this limit will not be transferred.
 	TargetBlocks      []BlockRange // Target list of block ranges to transfer.
@@ -108,9 +107,9 @@ func DecodeGetBlock(msg *MessageRaw) (result *MessageGetBlock, err error) {
 		result.BlockchainVersion = binary.LittleEndian.Uint64(msg.Payload[33 : 33+8])
 		result.LimitBlockCount = binary.LittleEndian.Uint64(msg.Payload[41 : 41+8])
 		result.MaxBlockSize = binary.LittleEndian.Uint64(msg.Payload[49 : 49+8])
-		copy(result.TransferID[:], msg.Payload[57:57+16])
+		copy(result.LiteID[:], msg.Payload[57:57+LiteIDSize])
 
-		countBlockRanges := int(binary.LittleEndian.Uint16(msg.Payload[73 : 73+2]))
+		countBlockRanges := int(binary.LittleEndian.Uint16(msg.Payload[65 : 65+2]))
 		if countBlockRanges == 0 {
 			return nil, errors.New("get block: empty block range")
 		} else if len(msg.Payload) < getBlockRequestHeaderSize+16*countBlockRanges {
@@ -135,7 +134,7 @@ func DecodeGetBlock(msg *MessageRaw) (result *MessageGetBlock, err error) {
 }
 
 // EncodeGetBlock encodes a Get Block message. The embedded packet size must be smaller than TransferMaxEmbedSize.
-func EncodeGetBlock(senderPrivateKey ed25519.PrivateKey, data []byte, control uint8, blockchainPublicKey ed25519.PublicKey, blockchainVersion, limitBlockCount, maxBlockSize uint64, targetBlocks []BlockRange, transferID uuid.UUID) (packetRaw []byte, err error) {
+func EncodeGetBlock(senderPrivateKey ed25519.PrivateKey, data []byte, control uint8, blockchainPublicKey ed25519.PublicKey, blockchainVersion, limitBlockCount, maxBlockSize uint64, targetBlocks []BlockRange, liteID LiteID) (packetRaw []byte, err error) {
 	if control == GetBlockControlRequestStart && len(data) != 0 {
 		return nil, errors.New("get block encode: payload not allowed in start")
 	} else if isPacketSizeExceed(transferPayloadHeaderSize, len(data)) {
@@ -160,8 +159,8 @@ func EncodeGetBlock(senderPrivateKey ed25519.PrivateKey, data []byte, control ui
 		binary.LittleEndian.PutUint64(raw[33:33+8], blockchainVersion)
 		binary.LittleEndian.PutUint64(raw[41:41+8], limitBlockCount)
 		binary.LittleEndian.PutUint64(raw[49:49+8], maxBlockSize)
-		copy(raw[57:57+16], transferID[:])
-		binary.LittleEndian.PutUint16(raw[73:73+2], uint16(len(targetBlocks)))
+		copy(raw[57:57+LiteIDSize], liteID[:])
+		binary.LittleEndian.PutUint16(raw[65:65+2], uint16(len(targetBlocks)))
 
 		index := getBlockRequestHeaderSize
 		for _, target := range targetBlocks {

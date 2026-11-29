@@ -181,7 +181,7 @@ func (keyPair *KeyPair) packetKeyCached(keys *PacketKeys, otherPublicKey ed25519
 	return keyReceive, nil
 }
 
-// packetSenderXOR encrypts or decrypts the sender's public key of a packet with ChaCha20 using the receiver's public key as key and the nonce of the packet.
+// packetSenderXOR encrypts or decrypts the sender's public key of a packet, or the Lite ID of a lite packet, with ChaCha20 using the receiver's public key as key and the nonce of the packet.
 func packetSenderXOR(dst, src, nonce []byte, receiverPublicKey ed25519.PublicKey) (err error) {
 	cipher, err := chacha20.NewUnauthenticatedCipher(receiverPublicKey, nonce)
 	if err != nil {

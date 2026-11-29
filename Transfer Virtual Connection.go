@@ -1,6 +1,6 @@
 /*
 File Name:  Transfer Virtual Connection.go
-Copyright:  2021 Peernet s.r.o.
+Copyright:  2021 Kleissner Ventures Ltd
 Author:     Peter Kleissner
 
 This file defines a virtual connection between a transfer protocol and Peernet messages.
@@ -12,7 +12,8 @@ package core
 import (
 	"sync"
 	"sync/atomic"
-	"uuid"
+
+	"github.com/PeernetOfficial/core/protocol"
 )
 
 // VirtualPacketConn is a virtual connection.
@@ -22,14 +23,11 @@ type VirtualPacketConn struct {
 	// Stats are maintained by the caller
 	Stats interface{}
 
-	// function to send data to the remote peer
-	sendData func(data []byte, sequenceNumber uint32, transferID uuid.UUID)
-
 	// Sequence number from the first outgoing or incoming packet.
 	sequenceNumber uint32
 
-	// Transfer ID represents a session ID valid only for the duration of the transfer.
-	transferID uuid.UUID
+	// Lite ID identifies the lite packets of the transfer. It is valid only for the duration of the transfer.
+	liteID protocol.LiteID
 
 	// data channel
 	incomingData chan []byte
@@ -43,10 +41,9 @@ type VirtualPacketConn struct {
 }
 
 // newVirtualPacketConn creates a new virtual connection (both incoming and outgoing). The transfer counts as running with the peer until the connection is terminated.
-func newVirtualPacketConn(peer *PeerInfo, sendData func(data []byte, sequenceNumber uint32, transferID uuid.UUID)) (v *VirtualPacketConn) {
+func newVirtualPacketConn(peer *PeerInfo) (v *VirtualPacketConn) {
 	v = &VirtualPacketConn{
 		Peer:              peer,
-		sendData:          sendData,
 		incomingData:      make(chan []byte, 512),
 		outgoingData:      make(chan []byte),
 		terminationSignal: make(chan struct{}),
@@ -59,12 +56,12 @@ func newVirtualPacketConn(peer *PeerInfo, sendData func(data []byte, sequenceNum
 	return
 }
 
-// writeForward forwards outgoing messages
+// writeForward forwards outgoing data in lite packets
 func (v *VirtualPacketConn) writeForward() {
 	for {
 		select {
 		case data := <-v.outgoingData:
-			v.sendData(data, v.sequenceNumber, v.transferID)
+			v.Peer.sendLiteData(data, v.liteID)
 
 		case <-v.terminationSignal:
 			return

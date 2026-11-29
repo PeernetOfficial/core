@@ -121,10 +121,8 @@ func (network *Network) Listen() {
 			continue
 		}
 
-		// handle lite packets before regular ones
-		if isLite, err := network.networkGroup.LiteRouter.IsPacketLite(buffer[:length]); isLite && err != nil {
-			continue
-		} else if isLite {
+		// A packet with a Lite ID that is in use is decoded as a lite packet.
+		if network.networkGroup.LiteRouter.IsPacketLite(buffer[:length], network.backend.peerPublicKey) {
 			network.networkGroup.litePacketsIncoming <- networkWire{network: network, sender: sender, raw: buffer[:length], receiverKeyPair: network.backend.peerKeyPair, unicast: true}
 			continue
 		}
@@ -431,11 +429,14 @@ func (backend *Backend) FeatureSupport() (feature byte) {
 	return feature
 }
 
-// Handles incoming lite packets. It will decrypt them as needed.
+// Handles incoming lite packets. A packet that does not verify as a lite packet is decoded as a command packet.
 func (nets *Networks) packetWorkerLite() {
 	for wire := range nets.litePacketsIncoming {
-		packet, err := nets.LiteRouter.PacketLiteDecode(wire.raw)
+		packet, err := nets.LiteRouter.PacketLiteDecode(wire.raw, wire.receiverKeyPair)
 		if err != nil {
+			if len(wire.raw) >= protocol.PacketLengthMin {
+				nets.rawPacketsIncoming <- wire
+			}
 			continue
 		}
 

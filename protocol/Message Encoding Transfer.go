@@ -1,6 +1,6 @@
 /*
 File Name:  Message Encoding Transfer.go
-Copyright:  2021 Peernet s.r.o.
+Copyright:  2021 Kleissner Ventures Ltd
 Author:     Peter Kleissner
 
 Transfer message encoding:
@@ -12,10 +12,9 @@ Offset  Size   Info
 Control = 0: Request Start
 34      8      Offset to start reading in the file
 42      8      Limit of bytes to read at the offset
-50      16     Transfer ID. This will identify lite packets.
+50      8      Lite ID. It identifies the lite packets of the transfer.
 
-Offset + limit must not exceed the file size. Actual data transfer should be sent via lite packets.
-The regular Peernet packets would be too CPU expensive and slow due to public key signing.
+Offset + limit must not exceed the file size. The file data is sent in lite packets.
 
 */
 
@@ -25,20 +24,19 @@ import (
 	"crypto/ed25519"
 	"encoding/binary"
 	"errors"
-	"uuid"
 )
 
 // MessageTransfer is the decoded transfer message.
 // It is sent to initiate a file transfer, and to send data as part of a file transfer. The actual file data is encapsulated via UDT.
 type MessageTransfer struct {
-	*MessageRaw                // Underlying raw message.
-	Control          uint8     // Control. See TransferControlX.
-	TransferProtocol uint8     // Embedded transfer protocol: 0 = UDT
-	Hash             []byte    // Hash of the file to transfer.
-	Offset           uint64    // Offset to start reading at. Only TransferControlRequestStart.
-	Limit            uint64    // Limit (count of bytes) to read starting at the offset. Only TransferControlRequestStart.
-	TransferID       uuid.UUID // Transfer ID to identify lite packets.
-	Data             []byte    // Embedded protocol data. Only TransferControlActive.
+	*MessageRaw             // Underlying raw message.
+	Control          uint8  // Control. See TransferControlX.
+	TransferProtocol uint8  // Embedded transfer protocol: 0 = UDT
+	Hash             []byte // Hash of the file to transfer.
+	Offset           uint64 // Offset to start reading at. Only TransferControlRequestStart.
+	Limit            uint64 // Limit (count of bytes) to read starting at the offset. Only TransferControlRequestStart.
+	LiteID           LiteID // Lite ID that identifies the lite packets of the transfer. Only TransferControlRequestStart.
+	Data             []byte // Embedded protocol data. Only TransferControlActive.
 }
 
 const (
@@ -49,7 +47,7 @@ const (
 )
 
 const (
-	TransferProtocolUDT = 0 // UDT via lite packets. No encryption.
+	TransferProtocolUDT = 0 // UDT in lite packets.
 )
 
 const transferPayloadHeaderSize = 34
@@ -72,13 +70,13 @@ func DecodeTransfer(msg *MessageRaw) (result *MessageTransfer, err error) {
 	switch result.Control {
 	case TransferControlRequestStart:
 		// Offset and Limit must be provided after the header.
-		if len(msg.Payload) < transferPayloadHeaderSize+16 {
+		if len(msg.Payload) < transferPayloadHeaderSize+16+LiteIDSize {
 			return nil, errors.New("transfer: invalid minimum length")
 		}
 
 		result.Offset = binary.LittleEndian.Uint64(msg.Payload[34 : 34+8])
 		result.Limit = binary.LittleEndian.Uint64(msg.Payload[42 : 42+8])
-		copy(result.TransferID[:], msg.Payload[50:50+16])
+		copy(result.LiteID[:], msg.Payload[50:50+LiteIDSize])
 
 	case TransferControlActive:
 		// Data should be transferred via lite packets for performance reasons, but it is allowed to be encapsulated in Peernet packets.
@@ -95,10 +93,10 @@ func DecodeTransfer(msg *MessageRaw) (result *MessageTransfer, err error) {
 const TransferMaxEmbedSize = internetSafeMTU - PacketLengthMin - transferPayloadHeaderSize
 
 // Same as TransferMaxEmbedSize but for encoding via lite packets.
-const TransferMaxEmbedSizeLite = internetSafeMTU - PacketLiteSizeMin
+const TransferMaxEmbedSizeLite = internetSafeMTU - PacketLiteLengthMin
 
 // EncodeTransfer encodes a transfer message. The embedded packet size must be smaller than TransferMaxEmbedSize.
-func EncodeTransfer(senderPrivateKey ed25519.PrivateKey, data []byte, control, transferProtocol uint8, hash []byte, offset, limit uint64, transferID uuid.UUID) (packetRaw []byte, err error) {
+func EncodeTransfer(senderPrivateKey ed25519.PrivateKey, data []byte, control, transferProtocol uint8, hash []byte, offset, limit uint64, liteID LiteID) (packetRaw []byte, err error) {
 	if control == TransferControlRequestStart && len(data) != 0 {
 		return nil, errors.New("transfer encode: payload not allowed in start")
 	} else if isPacketSizeExceed(transferPayloadHeaderSize, len(data)) {
@@ -107,7 +105,7 @@ func EncodeTransfer(senderPrivateKey ed25519.PrivateKey, data []byte, control, t
 
 	packetSize := transferPayloadHeaderSize
 	if control == TransferControlRequestStart {
-		packetSize += 32
+		packetSize += 16 + LiteIDSize
 	} else if control == TransferControlActive {
 		packetSize += len(data)
 	}
@@ -121,7 +119,7 @@ func EncodeTransfer(senderPrivateKey ed25519.PrivateKey, data []byte, control, t
 	if control == TransferControlRequestStart {
 		binary.LittleEndian.PutUint64(raw[34:34+8], offset)
 		binary.LittleEndian.PutUint64(raw[42:42+8], limit)
-		copy(raw[50:50+16], transferID[:])
+		copy(raw[50:50+LiteIDSize], liteID[:])
 	} else if control == TransferControlActive {
 		copy(raw[34:34+len(data)], data)
 	}

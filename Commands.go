@@ -11,7 +11,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"time"
-	"uuid"
 
 	"github.com/PeernetOfficial/core/dht"
 	"github.com/PeernetOfficial/core/protocol"
@@ -300,11 +299,16 @@ func (peer *PeerInfo) cmdTransfer(msg *protocol.MessageTransfer, connection *Con
 
 	switch msg.Control {
 	case protocol.TransferControlRequestStart:
+		// A request with a Lite ID that is in use is ignored.
+		if peer.Backend.networks.LiteRouter.LookupLiteID(msg.LiteID) != nil {
+			return
+		}
+
 		// First check if the file available in the warehouse.
 		_, fileSize, status, _ := peer.Backend.UserWarehouse.FileExists(msg.Hash)
 		if status != warehouse.StatusOK {
 			// File not available.
-			peer.sendTransfer(nil, protocol.TransferControlNotAvailable, msg.TransferProtocol, msg.Hash, 0, 0, msg.Sequence, uuid.UUID{}, false)
+			peer.sendTransfer(nil, protocol.TransferControlNotAvailable, msg.TransferProtocol, msg.Hash, 0, 0, msg.Sequence, protocol.LiteID{})
 			return
 		} else if msg.Limit > 0 && fileSize < msg.Offset+msg.Limit {
 			// If the read limit is out of bounds, this request is considered invalid and silently discarded.
@@ -312,7 +316,7 @@ func (peer *PeerInfo) cmdTransfer(msg *protocol.MessageTransfer, connection *Con
 		}
 
 		// Create a local UDT client to connect to the remote UDT server and serve the file!
-		go peer.startFileTransferUDT(msg.Hash, fileSize, msg.Offset, msg.Limit, msg.Sequence, msg.TransferID, msg.TransferProtocol)
+		go peer.startFileTransferUDT(msg.Hash, fileSize, msg.Offset, msg.Limit, msg.Sequence, msg.LiteID, msg.TransferProtocol)
 
 	case protocol.TransferControlActive:
 		if v, ok := msg.SequenceInfo.Data.(*VirtualPacketConn); ok {
@@ -339,21 +343,26 @@ func (peer *PeerInfo) cmdTransfer(msg *protocol.MessageTransfer, connection *Con
 func (peer *PeerInfo) cmdGetBlock(msg *protocol.MessageGetBlock, connection *Connection) {
 	switch msg.Control {
 	case protocol.GetBlockControlRequestStart:
+		// A request with a Lite ID that is in use is ignored.
+		if peer.Backend.networks.LiteRouter.LookupLiteID(msg.LiteID) != nil {
+			return
+		}
+
 		// The blockchain is available if the peer stores it in the version requested.
 		height, read, found := peer.Backend.storedBlocks(msg.BlockchainPublicKey, msg.BlockchainVersion)
 		if !found {
-			peer.sendGetBlock(nil, protocol.GetBlockControlNotAvailable, msg.BlockchainPublicKey, 0, 0, 0, nil, msg.Sequence, uuid.UUID{}, false)
+			peer.sendGetBlock(nil, protocol.GetBlockControlNotAvailable, msg.BlockchainPublicKey, 0, 0, 0, nil, msg.Sequence, protocol.LiteID{})
 			return
 		} else if height == 0 {
-			peer.sendGetBlock(nil, protocol.GetBlockControlEmpty, msg.BlockchainPublicKey, 0, 0, 0, nil, msg.Sequence, uuid.UUID{}, false)
+			peer.sendGetBlock(nil, protocol.GetBlockControlEmpty, msg.BlockchainPublicKey, 0, 0, 0, nil, msg.Sequence, protocol.LiteID{})
 			return
 		} else if msg.LimitBlockCount == 0 {
-			peer.sendGetBlock(nil, protocol.GetBlockControlTerminate, msg.BlockchainPublicKey, 0, 0, 0, nil, msg.Sequence, uuid.UUID{}, false)
+			peer.sendGetBlock(nil, protocol.GetBlockControlTerminate, msg.BlockchainPublicKey, 0, 0, 0, nil, msg.Sequence, protocol.LiteID{})
 			return
 		}
 
 		// Create a local UDT client to connect to the remote UDT server and serve the blocks!
-		go peer.startBlockTransfer(msg.BlockchainPublicKey, height, read, msg.LimitBlockCount, msg.MaxBlockSize, msg.TargetBlocks, msg.Sequence, msg.TransferID)
+		go peer.startBlockTransfer(msg.BlockchainPublicKey, height, read, msg.LimitBlockCount, msg.MaxBlockSize, msg.TargetBlocks, msg.Sequence, msg.LiteID)
 
 	case protocol.GetBlockControlActive:
 		if v, ok := msg.SequenceInfo.Data.(*VirtualPacketConn); ok {
