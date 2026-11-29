@@ -425,6 +425,71 @@ func TestStoreBlockchainValid(t *testing.T) {
 	}
 }
 
+// TestStoreBlockchainEmbedded checks that a B_STORE_BLOCKCHAIN request in an Announcement that arrives in a Traverse or Relay message is ignored:
+// it is not handled and not kept as listing. Another request of the same Announcement is answered.
+// The same store request received from a peer with a connection is handled and kept.
+func TestStoreBlockchainEmbedded(t *testing.T) {
+	backend, network := testBackendLoopback(t)
+	testRootPeers(t)
+
+	handled, responses := 0, 0
+	backend.Filters.IncomingRequest = func(peer *PeerInfo, RequestType int, Key []byte, Info interface{}) {
+		if RequestType == protocol.RequestBStoreBlockchain {
+			handled++
+		}
+	}
+	backend.Filters.MessageOutResponse = func(peer *PeerInfo, packet *protocol.PacketRaw, records []protocol.ResponseRecord) {
+		responses++
+	}
+
+	// The relay is in the peer list, connected via a local connection.
+	relay, _, _ := testPeerSocket(t, backend, network)
+
+	senderPublicKey, senderPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
+	senderKeyPair := testKeyPair(t, senderPrivateKey)
+
+	record := protocol.BlockchainStore{PublicKey: senderPublicKey, Version: 1, Height: 1, Time: uint32(time.Now().Unix())}
+	record.Signature = protocol.BlockchainRecordSign(senderPrivateKey, record.PublicKey, record.Version, record.Height, record.Time)
+
+	check := func(name string, expectedHandled, expectedListings, expectedResponses int) {
+		t.Helper()
+
+		if _, listings := testListingsCount(backend); handled != expectedHandled || listings != expectedListings || responses != expectedResponses {
+			t.Errorf("%s: %d store requests handled, %d listings, %d Responses, expected %d, %d and %d", name, handled, listings, responses, expectedHandled, expectedListings, expectedResponses)
+		}
+		handled, responses = 0, 0
+	}
+
+	for _, test := range []struct {
+		name              string
+		findSelf          bool
+		expectedResponses int
+	}{
+		{"store request", false, 0},
+		{"store request and A_FIND_SELF", true, 1},
+	} {
+		requests := &protocol.Requests{FindSelf: test.findSelf, StoreBlockchain: []protocol.BlockchainStore{record}}
+		announcement := protocol.EncodeAnnouncement(false, requests, 1<<protocol.FeatureIPv4Listen, 1, 1, "")[0]
+
+		// The Relay message as the relay forwards it.
+		msgRelay := testRelay(t, senderKeyPair, backend.peerPublicKey, relay.PublicKey, senderPublicKey, relay.PublicKey, protocol.CommandAnnouncement, 777, announcement)
+		relay.cmdRelay(testForwarded(msgRelay))
+		check(test.name+" in a Relay message", 0, 0, test.expectedResponses)
+
+		// The Traverse message as the relay forwards it. The address of the original sender is a local one, which is used since the message is received via a local connection.
+		msgTraverse := testTraverse(t, senderKeyPair, backend.peerPublicKey, relay.PublicKey, relay.PublicKey, protocol.CommandAnnouncement, announcement)
+		msgTraverse.IPv4, msgTraverse.PortIPv4 = net.ParseIP("10.0.0.7").To4(), 1001
+		relay.cmdTraverseReceive(msgTraverse, relay.connectionLatest)
+		check(test.name+" in a Traverse message", 0, 0, test.expectedResponses)
+	}
+
+	// The same store request from a peer with a connection.
+	sender := testPeerConnections(t, backend, "1.2.3.4")
+	sender.PublicKey = senderPublicKey
+	sender.cmdAnouncement(&protocol.MessageAnnouncement{MessageRaw: &protocol.MessageRaw{}, Requests: protocol.Requests{StoreBlockchain: []protocol.BlockchainStore{record}}}, nil)
+	check("store request from a peer with a connection", 1, 1, 0)
+}
+
 // TestPeer2Record checks the peer record of a peer by what may be shared.
 func TestPeer2Record(t *testing.T) {
 	peer := testPeerConnections(t, nil, "203.0.113.1", "192.168.1.1", "203.0.113.2", "10.0.0.1", "172.16.0.1", "2001:db8::1", "fd00::1", "127.0.0.1", "169.254.1.1", "::1", "fe80::1")

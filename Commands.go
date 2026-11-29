@@ -126,11 +126,14 @@ func (peer *PeerInfo) cmdAnouncement(msg *protocol.MessageAnnouncement, connecti
 	}
 
 	// B_STORE_BLOCKCHAIN: a blockchain record that is not valid is ignored. Store requests do not trigger a response.
-	for n := range msg.StoreBlockchain {
-		if record := &msg.StoreBlockchain[n]; protocol.BlockchainRecordValid(peer.PublicKey, record.PublicKey, record.Version, record.Height, record.Time, record.Signature, now) {
-			peer.Backend.Filters.IncomingRequest(peer, protocol.RequestBStoreBlockchain, record.PublicKey, record)
+	// A store request that arrives in a Traverse or Relay message is ignored: the sender of an embedded announcement is a virtual peer.
+	if !peer.isVirtual {
+		for n := range msg.StoreBlockchain {
+			if record := &msg.StoreBlockchain[n]; protocol.BlockchainRecordValid(peer.PublicKey, record.PublicKey, record.Version, record.Height, record.Time, record.Signature, now) {
+				peer.Backend.Filters.IncomingRequest(peer, protocol.RequestBStoreBlockchain, record.PublicKey, record)
 
-			peer.listingAdd(record)
+				peer.listingAdd(record)
+			}
 		}
 	}
 
