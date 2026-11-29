@@ -10,6 +10,7 @@ package core
 
 import (
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/PeernetOfficial/core/protocol"
@@ -85,13 +86,6 @@ func (peer *PeerInfo) FileTransferRequestUDT(hash []byte, offset, limit uint64) 
 	virtualConn.liteID = liteID.ID
 	virtualConn.Stats = &FileTransferStats{Hash: hash, Direction: DirectionIn, Offset: offset, Limit: limit}
 
-	// New sequence. The response Not available carries its number.
-	sequence := peer.Backend.networks.Sequences.NewSequenceBi(peer.PublicKey, &peer.messageSequence, virtualConn, transferTimeoutFirst, nil)
-	if sequence == nil {
-		return nil, nil, errors.New("cannot acquire sequence")
-	}
-	virtualConn.sequence = sequence
-
 	udtConfig := udt.DefaultConfig()
 	udtConfig.MaxPacketSize = protocol.TransferMaxEmbedSizeLite
 	udtConfig.MaxFlowWinSize = maxFlowWinSize
@@ -100,7 +94,7 @@ func (peer *PeerInfo) FileTransferRequestUDT(hash []byte, offset, limit uint64) 
 	udtListener := udt.ListenUDT(udtConfig, virtualConn, virtualConn.incomingData, virtualConn.outgoingData, virtualConn.terminationSignal)
 
 	// request file transfer
-	peer.sendTransfer(protocol.TransferControlRequestStart, protocol.TransferProtocolUDT, hash, virtualConn.liteID, offset, limit, sequence.SequenceNumber)
+	peer.sendTransfer(protocol.TransferControlRequestStart, protocol.TransferProtocolUDT, hash, virtualConn.liteID, offset, limit, atomic.AddUint32(&peer.messageSequence, 1))
 
 	// accept the connection
 	udtConn, err = udtListener.Accept()

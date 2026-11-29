@@ -23,9 +23,6 @@ type VirtualPacketConn struct {
 	// Stats are maintained by the caller
 	Stats interface{}
 
-	// Sequence that is registered for the transfer. It is nil if none is.
-	sequence *protocol.SequenceExpiry
-
 	// Lite ID identifies the lite packets of the transfer. It is valid only for the duration of the transfer.
 	liteID protocol.LiteID
 
@@ -128,9 +125,6 @@ func (v *VirtualPacketConn) sequenceTerminate() {
 // Do not call the function manually; otherwise the underlying transfer protocol may not have time to send a termination message (and the remote peer would subsequently try to reconnect).
 // Rather, use the underlying transfer protocol's close function.
 func (v *VirtualPacketConn) Close(reason int) (err error) {
-	if v.sequence != nil {
-		v.Peer.Backend.networks.Sequences.InvalidateSequence(v.Peer.PublicKey, v.sequence.SequenceNumber, true)
-	}
 	return v.Terminate(reason)
 }
 

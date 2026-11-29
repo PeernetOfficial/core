@@ -8,9 +8,9 @@ Offset  Size    Info
 0       1       Control
 1       1       Transfer Protocol
 2       32      Peer ID of the blockchain
+34      8       Lite ID of the transfer. It identifies the lite packets of the transfer.
 
 Control = 0: Request Blocks
-34      8       Lite ID. It identifies the lite packets of the transfer.
 42      8       Version of the blockchain
 50      2       Count of block ranges that follow
 52      16 * ?  Block ranges
@@ -18,9 +18,6 @@ Control = 0: Request Blocks
 Block range:
 0       8       Block number
 8       8       Count of blocks
-
-Control = 2: Terminate
-34      8       Lite ID of the transfer to terminate
 
 The blocks are sent in lite packets: the height that the peer stores (8 bytes), followed by the requested blocks below that height, in the order of the request.
 The size of a block is the one in its header.
@@ -36,15 +33,14 @@ import (
 )
 
 const (
-	GetBlockControlRequestStart = 0 // Request blocks. Data at byte 34 is the Lite ID, the version of the blockchain and the block ranges.
+	GetBlockControlRequestStart = 0 // Request blocks. Data at byte 42 is the version of the blockchain and the block ranges.
 	GetBlockControlNotAvailable = 1 // Requested blockchain not available in the version requested
-	GetBlockControlTerminate    = 2 // Terminate. Data at byte 34 is the Lite ID.
+	GetBlockControlTerminate    = 2 // Terminate
 )
 
-// Size of a Get Block message up to the Peer ID of the blockchain, of one that requests blocks up to the count of block ranges, and of one that terminates a transfer.
-const getBlockPayloadHeaderSize = 34
-const getBlockRequestHeaderSize = getBlockPayloadHeaderSize + LiteIDSize + 8 + 2
-const getBlockTerminateSize = getBlockPayloadHeaderSize + LiteIDSize
+// Size of a Get Block message up to the Lite ID, and of one that requests blocks up to the count of block ranges.
+const getBlockPayloadHeaderSize = 34 + LiteIDSize
+const getBlockRequestHeaderSize = getBlockPayloadHeaderSize + 8 + 2
 
 // MessageGetBlock is the decoded Get Block message.
 type MessageGetBlock struct {
@@ -52,7 +48,7 @@ type MessageGetBlock struct {
 	Control             uint8             // Control. See GetBlockControlX.
 	TransferProtocol    uint8             // Transfer protocol: 0 = UDT
 	BlockchainPublicKey ed25519.PublicKey // Peer ID of blockchain to transfer.
-	LiteID              LiteID            // Lite ID that identifies the lite packets of the transfer. Only GetBlockControlRequestStart and GetBlockControlTerminate.
+	LiteID              LiteID            // Lite ID of the transfer. It identifies the lite packets of the transfer.
 
 	// fields valid only for GetBlockControlRequestStart
 	BlockchainVersion uint64       // Version of the blockchain to transfer.
@@ -80,14 +76,13 @@ func DecodeGetBlock(msg *MessageRaw) (result *MessageGetBlock, err error) {
 
 	result.BlockchainPublicKey = make(ed25519.PublicKey, ed25519.PublicKeySize)
 	copy(result.BlockchainPublicKey, msg.Payload[2:34])
+	copy(result.LiteID[:], msg.Payload[34:34+LiteIDSize])
 
-	switch result.Control {
-	case GetBlockControlRequestStart:
+	if result.Control == GetBlockControlRequestStart {
 		if len(msg.Payload) < getBlockRequestHeaderSize {
 			return nil, errors.New("get block: invalid minimum length")
 		}
 
-		copy(result.LiteID[:], msg.Payload[34:34+LiteIDSize])
 		result.BlockchainVersion = binary.LittleEndian.Uint64(msg.Payload[42 : 42+8])
 
 		countBlockRanges := int(binary.LittleEndian.Uint16(msg.Payload[50 : 50+2]))
@@ -107,20 +102,12 @@ func DecodeGetBlock(msg *MessageRaw) (result *MessageGetBlock, err error) {
 
 			index += 16
 		}
-
-	case GetBlockControlTerminate:
-		if len(msg.Payload) < getBlockTerminateSize {
-			return nil, errors.New("get block: invalid minimum length")
-		}
-
-		copy(result.LiteID[:], msg.Payload[34:34+LiteIDSize])
-
 	}
 
 	return result, nil
 }
 
-// EncodeGetBlock encodes a Get Block message. The Lite ID is used for GetBlockControlRequestStart and GetBlockControlTerminate, the version and the block ranges for GetBlockControlRequestStart.
+// EncodeGetBlock encodes a Get Block message. The version and the block ranges are used for GetBlockControlRequestStart.
 func EncodeGetBlock(control, transferProtocol uint8, blockchainPublicKey ed25519.PublicKey, liteID LiteID, blockchainVersion uint64, targetBlocks []BlockRange) (packetRaw []byte, err error) {
 	packetSize := getBlockPayloadHeaderSize
 
@@ -132,8 +119,6 @@ func EncodeGetBlock(control, transferProtocol uint8, blockchainPublicKey ed25519
 		}
 
 		packetSize = getBlockRequestHeaderSize + len(targetBlocks)*16
-	} else if control == GetBlockControlTerminate {
-		packetSize = getBlockTerminateSize
 	}
 
 	raw := make([]byte, packetSize)
@@ -141,9 +126,9 @@ func EncodeGetBlock(control, transferProtocol uint8, blockchainPublicKey ed25519
 	raw[0] = control
 	raw[1] = transferProtocol
 	copy(raw[2:34], blockchainPublicKey)
+	copy(raw[34:34+LiteIDSize], liteID[:])
 
 	if control == GetBlockControlRequestStart {
-		copy(raw[34:34+LiteIDSize], liteID[:])
 		binary.LittleEndian.PutUint64(raw[42:42+8], blockchainVersion)
 		binary.LittleEndian.PutUint16(raw[50:50+2], uint16(len(targetBlocks)))
 
@@ -154,8 +139,6 @@ func EncodeGetBlock(control, transferProtocol uint8, blockchainPublicKey ed25519
 
 			index += 16
 		}
-	} else if control == GetBlockControlTerminate {
-		copy(raw[34:34+LiteIDSize], liteID[:])
 	}
 
 	return raw, nil

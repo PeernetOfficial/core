@@ -7,12 +7,15 @@ Author:     Peter Kleissner
 package core
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/PeernetOfficial/core/protocol"
+	"github.com/PeernetOfficial/core/warehouse"
 )
 
 // testTransfer registers a transfer with the peer under a new random Lite ID.
@@ -41,35 +44,44 @@ func testTransferMessage(t *testing.T, control uint8, liteID protocol.LiteID) (m
 	return msg
 }
 
-// TestTransferTerminate checks that a Terminate message ends the transfer with the Lite ID it carries if its sender is the other peer of that transfer.
-// A Terminate message of another peer, or with another Lite ID, ends no transfer.
-func TestTransferTerminate(t *testing.T) {
+// TestTransferEnd checks that a Not available and a Terminate message end the transfer with the Lite ID they carry if their sender is the other peer of that transfer.
+// Such a message of another peer, or with another Lite ID, ends no transfer.
+func TestTransferEnd(t *testing.T) {
 	testRootPeers(t)
 
 	backend, network := testBackendLive(t, 0)
 	peer, _, _ := testPeerSocket(t, backend, network)
 	other, _, _ := testPeerSocket(t, backend, network)
 
-	transfer1, liteID1 := testTransfer(t, peer)
-	transfer2, _ := testTransfer(t, peer)
+	for _, test := range []struct {
+		name    string
+		control uint8
+		reason  int
+	}{
+		{"Not available", protocol.TransferControlNotAvailable, 404},
+		{"Terminate", protocol.TransferControlTerminate, 2},
+	} {
+		transfer1, liteID1 := testTransfer(t, peer)
+		transfer2, _ := testTransfer(t, peer)
 
-	var liteIDUnknown protocol.LiteID
-	rand.Read(liteIDUnknown[:])
+		var liteIDUnknown protocol.LiteID
+		rand.Read(liteIDUnknown[:])
 
-	other.cmdTransfer(testTransferMessage(t, protocol.TransferControlTerminate, liteID1), nil)
-	peer.cmdTransfer(testTransferMessage(t, protocol.TransferControlTerminate, liteIDUnknown), nil)
+		other.cmdTransfer(testTransferMessage(t, test.control, liteID1), nil)
+		peer.cmdTransfer(testTransferMessage(t, test.control, liteIDUnknown), nil)
 
-	if transfer1.IsTerminated() || transfer2.IsTerminated() {
-		t.Fatalf("Terminate of another peer and with another Lite ID: transfer terminated %t, other transfer %t", transfer1.IsTerminated(), transfer2.IsTerminated())
-	}
+		if transfer1.IsTerminated() || transfer2.IsTerminated() {
+			t.Fatalf("%s of another peer and with another Lite ID: transfer terminated %t, other transfer %t", test.name, transfer1.IsTerminated(), transfer2.IsTerminated())
+		}
 
-	peer.cmdTransfer(testTransferMessage(t, protocol.TransferControlTerminate, liteID1), nil)
+		peer.cmdTransfer(testTransferMessage(t, test.control, liteID1), nil)
 
-	if !transfer1.IsTerminated() || transfer1.GetTerminateReason() != 2 {
-		t.Errorf("Terminate of the peer of the transfer: terminated %t, reason %d, expected reason 2", transfer1.IsTerminated(), transfer1.GetTerminateReason())
-	}
-	if transfer2.IsTerminated() {
-		t.Errorf("Terminate of the peer of the transfer: its other transfer is terminated")
+		if !transfer1.IsTerminated() || transfer1.GetTerminateReason() != test.reason {
+			t.Errorf("%s of the peer of the transfer: terminated %t, reason %d, expected reason %d", test.name, transfer1.IsTerminated(), transfer1.GetTerminateReason(), test.reason)
+		}
+		if transfer2.IsTerminated() {
+			t.Errorf("%s of the peer of the transfer: its other transfer is terminated", test.name)
+		}
 	}
 }
 
@@ -85,35 +97,44 @@ func testGetBlockMessage(t *testing.T, control, transferProtocol uint8, blockcha
 	return msg
 }
 
-// TestGetBlockTerminate checks that a Terminate message ends the transfer with the Lite ID it carries if its sender is the other peer of that transfer.
-// A Terminate message of another peer, or with another Lite ID, ends no transfer.
-func TestGetBlockTerminate(t *testing.T) {
+// TestGetBlockEnd checks that a Not available and a Terminate message end the transfer with the Lite ID they carry if their sender is the other peer of that transfer.
+// Such a message of another peer, or with another Lite ID, ends no transfer.
+func TestGetBlockEnd(t *testing.T) {
 	testRootPeers(t)
 
 	backend, network := testBackendLive(t, 0)
 	peer, _, _ := testPeerSocket(t, backend, network)
 	other, _, _ := testPeerSocket(t, backend, network)
 
-	transfer1, liteID1 := testTransfer(t, peer)
-	transfer2, _ := testTransfer(t, peer)
+	for _, test := range []struct {
+		name    string
+		control uint8
+		reason  int
+	}{
+		{"Not available", protocol.GetBlockControlNotAvailable, 404},
+		{"Terminate", protocol.GetBlockControlTerminate, 2},
+	} {
+		transfer1, liteID1 := testTransfer(t, peer)
+		transfer2, _ := testTransfer(t, peer)
 
-	var liteIDUnknown protocol.LiteID
-	rand.Read(liteIDUnknown[:])
+		var liteIDUnknown protocol.LiteID
+		rand.Read(liteIDUnknown[:])
 
-	other.cmdGetBlock(testGetBlockMessage(t, protocol.GetBlockControlTerminate, protocol.TransferProtocolUDT, peer.PublicKey, liteID1), nil)
-	peer.cmdGetBlock(testGetBlockMessage(t, protocol.GetBlockControlTerminate, protocol.TransferProtocolUDT, peer.PublicKey, liteIDUnknown), nil)
+		other.cmdGetBlock(testGetBlockMessage(t, test.control, protocol.TransferProtocolUDT, peer.PublicKey, liteID1), nil)
+		peer.cmdGetBlock(testGetBlockMessage(t, test.control, protocol.TransferProtocolUDT, peer.PublicKey, liteIDUnknown), nil)
 
-	if transfer1.IsTerminated() || transfer2.IsTerminated() {
-		t.Fatalf("Terminate of another peer and with another Lite ID: transfer terminated %t, other transfer %t", transfer1.IsTerminated(), transfer2.IsTerminated())
-	}
+		if transfer1.IsTerminated() || transfer2.IsTerminated() {
+			t.Fatalf("%s of another peer and with another Lite ID: transfer terminated %t, other transfer %t", test.name, transfer1.IsTerminated(), transfer2.IsTerminated())
+		}
 
-	peer.cmdGetBlock(testGetBlockMessage(t, protocol.GetBlockControlTerminate, protocol.TransferProtocolUDT, peer.PublicKey, liteID1), nil)
+		peer.cmdGetBlock(testGetBlockMessage(t, test.control, protocol.TransferProtocolUDT, peer.PublicKey, liteID1), nil)
 
-	if !transfer1.IsTerminated() || transfer1.GetTerminateReason() != 2 {
-		t.Errorf("Terminate of the peer of the transfer: terminated %t, reason %d, expected reason 2", transfer1.IsTerminated(), transfer1.GetTerminateReason())
-	}
-	if transfer2.IsTerminated() {
-		t.Errorf("Terminate of the peer of the transfer: its other transfer is terminated")
+		if !transfer1.IsTerminated() || transfer1.GetTerminateReason() != test.reason {
+			t.Errorf("%s of the peer of the transfer: terminated %t, reason %d, expected reason %d", test.name, transfer1.IsTerminated(), transfer1.GetTerminateReason(), test.reason)
+		}
+		if transfer2.IsTerminated() {
+			t.Errorf("%s of the peer of the transfer: its other transfer is terminated", test.name)
+		}
 	}
 }
 
@@ -141,4 +162,67 @@ func TestGetBlockTransferProtocol(t *testing.T) {
 	}
 
 	peer.liteTransfer(liteIDUDT).Terminate(3)
+}
+
+// TestFileRequestNotAvailable checks that a file request returns with an error when the peer does not store the file: the peer answers Not available with the Lite ID of the request.
+// The request returns before the time that the peer waits for the first lite packet.
+func TestFileRequestNotAvailable(t *testing.T) {
+	testRootPeers(t)
+
+	backendA, networkA := testBackendLive(t, 0)
+	backendB, networkB := testBackendLive(t, 0)
+	peerB := testConnect(backendA, networkA, backendB, networkB)
+
+	var err error
+	if backendB.UserWarehouse, err = warehouse.Init(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+
+	// The Transfer messages that the two peers send.
+	var sentA, sentB []*protocol.MessageTransfer
+	var sentMutex sync.Mutex
+	filter := func(sent *[]*protocol.MessageTransfer) func(packet *protocol.PacketRaw, receiverPublicKey ed25519.PublicKey, connection *Connection) {
+		return func(packet *protocol.PacketRaw, receiverPublicKey ed25519.PublicKey, connection *Connection) {
+			if packet.Command == protocol.CommandTransfer {
+				msg, err := protocol.DecodeTransfer(&protocol.MessageRaw{PacketRaw: *packet})
+				if err != nil {
+					t.Errorf("Transfer message sent: %v", err)
+					return
+				}
+
+				sentMutex.Lock()
+				*sent = append(*sent, msg)
+				sentMutex.Unlock()
+			}
+		}
+	}
+	backendA.Filters.PacketOut = filter(&sentA)
+	backendB.Filters.PacketOut = filter(&sentB)
+
+	hash := make([]byte, protocol.HashSize)
+	rand.Read(hash)
+
+	done := make(chan error)
+	go func() {
+		_, _, err := peerB.FileTransferRequestUDT(hash, 0, 0)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Errorf("no error returned")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the file request did not return within 5s")
+	}
+
+	sentMutex.Lock()
+	defer sentMutex.Unlock()
+	if len(sentA) != 1 || len(sentB) != 1 {
+		t.Fatalf("%d Transfer messages sent by the requesting peer and %d by the other, expected 1 each", len(sentA), len(sentB))
+	}
+	if sentB[0].Control != protocol.TransferControlNotAvailable || sentB[0].LiteID != sentA[0].LiteID || !bytes.Equal(sentB[0].Hash, hash) {
+		t.Errorf("answer with control %d, Lite ID %s, hash %x, expected control 1, Lite ID %s, hash %x", sentB[0].Control, sentB[0].LiteID, sentB[0].Hash, sentA[0].LiteID, hash)
+	}
 }

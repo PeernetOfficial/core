@@ -10,6 +10,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"io"
+	"sync/atomic"
 
 	"github.com/PeernetOfficial/core/blockchain"
 	"github.com/PeernetOfficial/core/protocol"
@@ -133,13 +134,6 @@ func (peer *PeerInfo) BlockTransferRequest(BlockchainPublicKey ed25519.PublicKey
 	}
 	virtualConn.liteID = liteID.ID
 
-	// New sequence. The response Not available carries its number.
-	sequence := peer.Backend.networks.Sequences.NewSequenceBi(peer.PublicKey, &peer.messageSequence, virtualConn, transferTimeoutFirst, nil)
-	if sequence == nil {
-		return nil, nil, errors.New("cannot acquire sequence")
-	}
-	virtualConn.sequence = sequence
-
 	udtConfig := udt.DefaultConfig()
 	udtConfig.MaxPacketSize = protocol.TransferMaxEmbedSizeLite
 	udtConfig.MaxFlowWinSize = maxFlowWinSize
@@ -148,7 +142,7 @@ func (peer *PeerInfo) BlockTransferRequest(BlockchainPublicKey ed25519.PublicKey
 	udtListener := udt.ListenUDT(udtConfig, virtualConn, virtualConn.incomingData, virtualConn.outgoingData, virtualConn.terminationSignal)
 
 	// request block transfer
-	err = peer.sendGetBlock(protocol.GetBlockControlRequestStart, BlockchainPublicKey, virtualConn.liteID, BlockchainVersion, TargetBlocks, sequence.SequenceNumber)
+	err = peer.sendGetBlock(protocol.GetBlockControlRequestStart, BlockchainPublicKey, virtualConn.liteID, BlockchainVersion, TargetBlocks, atomic.AddUint32(&peer.messageSequence, 1))
 	if err != nil {
 		udtListener.Close()
 		return nil, nil, err
