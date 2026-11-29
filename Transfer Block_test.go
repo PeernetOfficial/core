@@ -412,7 +412,7 @@ func TestCommandPacketLiteIDInUse(t *testing.T) {
 }
 
 // TestBlockRequestLiteIDInUse checks that a peer ignores a request for blocks with a Lite ID that it has in use. It starts a transfer for a request with a Lite ID that is not in use.
-// A request for a version of the blockchain that the peer does not store is answered with Not available if the Lite ID is not in use.
+// A request for a version of the blockchain that the peer does not store is answered with Not available if the Lite ID is not in use. Not available carries the Lite ID of the request.
 func TestBlockRequestLiteIDInUse(t *testing.T) {
 	testRootPeers(t)
 
@@ -433,13 +433,19 @@ func TestBlockRequestLiteIDInUse(t *testing.T) {
 		t.Fatal("Lite ID not registered")
 	}
 
-	// The sequence numbers of the Get Block messages that the peer sends.
-	var sent []uint32
+	// The Get Block messages that the peer sends.
+	var sent []*protocol.MessageGetBlock
 	var sentMutex sync.Mutex
 	backendB.Filters.PacketOut = func(packet *protocol.PacketRaw, receiverPublicKey ed25519.PublicKey, connection *Connection) {
 		if packet.Command == protocol.CommandGetBlock {
+			msg, err := protocol.DecodeGetBlock(&protocol.MessageRaw{PacketRaw: *packet})
+			if err != nil {
+				t.Errorf("Get Block message sent: %v", err)
+				return
+			}
+
 			sentMutex.Lock()
-			sent = append(sent, packet.Sequence)
+			sent = append(sent, msg)
 			sentMutex.Unlock()
 		}
 	}
@@ -483,11 +489,13 @@ func TestBlockRequestLiteIDInUse(t *testing.T) {
 		t.Errorf("%d transfers with the peer, expected at most 1", count)
 	}
 
-	// The one Get Block message that the peer sent is Not available for the request with sequence 1001.
+	// The one Get Block message that the peer sent is Not available for the request with sequence 1001. It carries the Lite ID of that request.
 	sentMutex.Lock()
 	defer sentMutex.Unlock()
-	if len(sent) != 1 || sent[0] != 1001 {
-		t.Errorf("Get Block messages sent with the sequence numbers %v, expected 1001", sent)
+	if len(sent) != 1 {
+		t.Errorf("%d Get Block messages sent, expected 1", len(sent))
+	} else if sent[0].Control != protocol.GetBlockControlNotAvailable || sent[0].Sequence != 1001 || sent[0].LiteID != idOther {
+		t.Errorf("Get Block message sent: control %d, sequence %d, Lite ID %s, expected control 1, sequence 1001, Lite ID %s", sent[0].Control, sent[0].Sequence, sent[0].LiteID, idOther)
 	}
 }
 
@@ -589,8 +597,8 @@ func TestReceiveBlocks(t *testing.T) {
 	}
 }
 
-// TestBlockRequestNotAvailableSequence checks that Not available ends a block request if it carries the sequence number of the request. One with another sequence number is not processed.
-func TestBlockRequestNotAvailableSequence(t *testing.T) {
+// TestBlockRequestNotAvailable checks that Not available ends a block request if it carries the Lite ID of the request. One with another Lite ID ends no request.
+func TestBlockRequestNotAvailable(t *testing.T) {
 	testRootPeers(t)
 
 	backend, network := testBackendLive(t, 0)
@@ -608,8 +616,16 @@ func TestBlockRequestNotAvailableSequence(t *testing.T) {
 		t.Fatalf("no Get Block request received")
 	}
 
-	notAvailable := func(sequence uint32) {
-		payload, err := protocol.EncodeGetBlock(protocol.GetBlockControlNotAvailable, protocol.TransferProtocolUDT, peer.PublicKey, protocol.LiteID{}, 0, nil)
+	msg, err := protocol.DecodeGetBlock(&protocol.MessageRaw{PacketRaw: *request})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	liteIDOther := msg.LiteID
+	liteIDOther[0] ^= 1
+
+	notAvailable := func(liteID protocol.LiteID, sequence uint32) {
+		payload, err := protocol.EncodeGetBlock(protocol.GetBlockControlNotAvailable, protocol.TransferProtocolUDT, peer.PublicKey, liteID, 0, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -622,22 +638,22 @@ func TestBlockRequestNotAvailableSequence(t *testing.T) {
 		}
 	}
 
-	notAvailable(request.Sequence + 1)
+	notAvailable(liteIDOther, request.Sequence)
 
 	select {
 	case err := <-done:
-		t.Fatalf("Not available with another sequence number: the request returned: %v", err)
+		t.Fatalf("Not available with another Lite ID: the request returned: %v", err)
 	case <-time.After(time.Second):
 	}
 
-	notAvailable(request.Sequence)
+	notAvailable(msg.LiteID, request.Sequence+1)
 
 	select {
 	case err := <-done:
 		if err == nil {
-			t.Errorf("Not available with the sequence number of the request: no error returned")
+			t.Errorf("Not available with the Lite ID of the request: no error returned")
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatalf("Not available with the sequence number of the request: the request did not return")
+		t.Fatalf("Not available with the Lite ID of the request: the request did not return")
 	}
 }

@@ -16,8 +16,8 @@ import (
 )
 
 // TestGetBlockMessage checks the bytes of the Get Block messages and that decoding returns their fields.
-// The request carries the control, the transfer protocol, the Peer ID of the blockchain, the Lite ID, the version of the blockchain, the count of block ranges and the block ranges.
-// Not available ends after the Peer ID. Terminate carries the Lite ID. A message that ends before its last field is not decoded.
+// Every message carries the control, the transfer protocol, the Peer ID of the blockchain and the Lite ID. The request carries the version of the blockchain, the count of block ranges and the block ranges after them.
+// A message that ends before its last field is not decoded.
 func TestGetBlockMessage(t *testing.T) {
 	publicKey := make([]byte, 32)
 	rand.Read(publicKey)
@@ -34,11 +34,11 @@ func TestGetBlockMessage(t *testing.T) {
 
 	header := func(control uint8) (expected []byte) {
 		expected = []byte{control, transferProtocol}
-		return append(expected, publicKey...)
+		expected = append(expected, publicKey...)
+		return append(expected, liteID[:]...)
 	}
 
-	request := append(header(0), liteID[:]...)
-	request = binary.LittleEndian.AppendUint64(request, version)
+	request := binary.LittleEndian.AppendUint64(header(0), version)
 	request = binary.LittleEndian.AppendUint16(request, uint16(len(targets)))
 	for _, target := range targets {
 		request = binary.LittleEndian.AppendUint64(request, target.Offset)
@@ -49,13 +49,12 @@ func TestGetBlockMessage(t *testing.T) {
 		name          string
 		control       uint8
 		expected      []byte
-		expectLiteID  LiteID
 		expectVersion uint64
 		expectTargets []BlockRange
 	}{
-		{"request", GetBlockControlRequestStart, request, liteID, version, targets},
-		{"not available", GetBlockControlNotAvailable, header(1), LiteID{}, 0, nil},
-		{"terminate", GetBlockControlTerminate, append(header(2), liteID[:]...), liteID, 0, nil},
+		{"request", GetBlockControlRequestStart, request, version, targets},
+		{"not available", GetBlockControlNotAvailable, header(1), 0, nil},
+		{"terminate", GetBlockControlTerminate, header(2), 0, nil},
 	} {
 		raw, err := EncodeGetBlock(test.control, transferProtocol, publicKey, liteID, version, targets)
 		if err != nil {
@@ -69,7 +68,7 @@ func TestGetBlockMessage(t *testing.T) {
 			t.Fatalf("%s: decoding: %v", test.name, err)
 		}
 
-		if msg.Control != test.control || msg.TransferProtocol != transferProtocol || !bytes.Equal(msg.BlockchainPublicKey, publicKey) || msg.LiteID != test.expectLiteID || msg.BlockchainVersion != test.expectVersion {
+		if msg.Control != test.control || msg.TransferProtocol != transferProtocol || !bytes.Equal(msg.BlockchainPublicKey, publicKey) || msg.LiteID != liteID || msg.BlockchainVersion != test.expectVersion {
 			t.Errorf("%s: decoded control %d, transfer protocol %d, Peer ID %x, Lite ID %s, version %d", test.name, msg.Control, msg.TransferProtocol, msg.BlockchainPublicKey, msg.LiteID, msg.BlockchainVersion)
 		}
 		if len(msg.TargetBlocks) != len(test.expectTargets) {
@@ -89,8 +88,8 @@ func TestGetBlockMessage(t *testing.T) {
 		}
 	}
 
-	if len(request) != 52+16*len(targets) {
-		t.Errorf("request of %d bytes, expected %d", len(request), 52+16*len(targets))
+	if len(request) != 52+16*len(targets) || len(header(1)) != 42 {
+		t.Errorf("request of %d bytes, expected %d; message without data of %d bytes, expected 42", len(request), 52+16*len(targets), len(header(1)))
 	}
 
 	// A request without a block range is neither encoded nor decoded.

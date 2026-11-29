@@ -311,33 +311,11 @@ func (nets *Networks) packetWorker() {
 
 		case protocol.CommandTransfer:
 			if msg, _ := protocol.DecodeTransfer(raw); msg != nil {
-				// Not available is the response to a request. Validate sequence number which prevents unsolicited responses.
-				if msg.Control == protocol.TransferControlNotAvailable {
-					sequenceInfo, valid, rtt := nets.Sequences.ValidateSequenceBi(raw.SenderPublicKey, raw.Sequence, true)
-					if !valid {
-						continue
-					} else if rtt > 0 {
-						connection.RoundTripTime = rtt
-					}
-					raw.SequenceInfo = sequenceInfo
-				}
-
 				peer.cmdTransfer(msg, connection)
 			}
 
 		case protocol.CommandGetBlock:
 			if msg, _ := protocol.DecodeGetBlock(raw); msg != nil {
-				// Not available is the response to a request. Validate sequence number which prevents unsolicited responses.
-				if msg.Control == protocol.GetBlockControlNotAvailable {
-					sequenceInfo, valid, rtt := nets.Sequences.ValidateSequenceBi(raw.SenderPublicKey, raw.Sequence, true)
-					if !valid {
-						continue
-					} else if rtt > 0 {
-						connection.RoundTripTime = rtt
-					}
-					raw.SequenceInfo = sequenceInfo
-				}
-
 				peer.cmdGetBlock(msg, connection)
 			}
 

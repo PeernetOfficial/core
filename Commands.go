@@ -308,7 +308,7 @@ func (peer *PeerInfo) cmdTransfer(msg *protocol.MessageTransfer, connection *Con
 		_, fileSize, status, _ := peer.Backend.UserWarehouse.FileExists(msg.Hash)
 		if status != warehouse.StatusOK {
 			// File not available.
-			peer.sendTransfer(protocol.TransferControlNotAvailable, msg.TransferProtocol, msg.Hash, protocol.LiteID{}, 0, 0, msg.Sequence)
+			peer.sendTransfer(protocol.TransferControlNotAvailable, msg.TransferProtocol, msg.Hash, msg.LiteID, 0, 0, msg.Sequence)
 			return
 		} else if msg.Limit > 0 && fileSize < msg.Offset+msg.Limit {
 			// If the read limit is out of bounds, this request is considered invalid and silently discarded.
@@ -319,7 +319,8 @@ func (peer *PeerInfo) cmdTransfer(msg *protocol.MessageTransfer, connection *Con
 		go peer.startFileTransferUDT(msg.Hash, fileSize, msg.Offset, msg.Limit, msg.LiteID)
 
 	case protocol.TransferControlNotAvailable:
-		if v, ok := msg.SequenceInfo.Data.(*VirtualPacketConn); ok {
+		// The transfer with the Lite ID is terminated if the sender is the other peer of that transfer.
+		if v := peer.liteTransfer(msg.LiteID); v != nil {
 			v.Terminate(404)
 			return
 		}
@@ -351,7 +352,7 @@ func (peer *PeerInfo) cmdGetBlock(msg *protocol.MessageGetBlock, connection *Con
 		// The blockchain is available if the peer stores it in the version requested with at least one block.
 		height, read, found := peer.Backend.storedBlocks(msg.BlockchainPublicKey, msg.BlockchainVersion)
 		if !found || height == 0 {
-			peer.sendGetBlock(protocol.GetBlockControlNotAvailable, msg.BlockchainPublicKey, protocol.LiteID{}, 0, nil, msg.Sequence)
+			peer.sendGetBlock(protocol.GetBlockControlNotAvailable, msg.BlockchainPublicKey, msg.LiteID, 0, nil, msg.Sequence)
 			return
 		}
 
@@ -359,7 +360,8 @@ func (peer *PeerInfo) cmdGetBlock(msg *protocol.MessageGetBlock, connection *Con
 		go peer.startBlockTransfer(msg.BlockchainPublicKey, height, read, msg.TargetBlocks, msg.LiteID)
 
 	case protocol.GetBlockControlNotAvailable:
-		if v, ok := msg.SequenceInfo.Data.(*VirtualPacketConn); ok {
+		// The transfer with the Lite ID is terminated if the sender is the other peer of that transfer.
+		if v := peer.liteTransfer(msg.LiteID); v != nil {
 			v.Terminate(404)
 			return
 		}

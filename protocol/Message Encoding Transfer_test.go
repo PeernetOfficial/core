@@ -15,7 +15,7 @@ import (
 )
 
 // TestTransferMessage checks the bytes of the Transfer messages and that decoding returns their fields.
-// The request carries the control, the transfer protocol, the file hash, the Lite ID, the offset and the limit. Not available ends after the file hash. Terminate carries the Lite ID.
+// Every message carries the control, the transfer protocol, the file hash and the Lite ID. The request carries the offset and the limit after them.
 // A message that ends before its last field is not decoded.
 func TestTransferMessage(t *testing.T) {
 	hash := make([]byte, HashSize)
@@ -28,24 +28,23 @@ func TestTransferMessage(t *testing.T) {
 
 	header := func(control uint8) (expected []byte) {
 		expected = []byte{control, transferProtocol}
-		return append(expected, hash...)
+		expected = append(expected, hash...)
+		return append(expected, liteID[:]...)
 	}
 
-	request := append(header(0), liteID[:]...)
-	request = binary.LittleEndian.AppendUint64(request, offset)
+	request := binary.LittleEndian.AppendUint64(header(0), offset)
 	request = binary.LittleEndian.AppendUint64(request, limit)
 
 	for _, test := range []struct {
 		name         string
 		control      uint8
 		expected     []byte
-		expectLiteID LiteID
 		expectOffset uint64
 		expectLimit  uint64
 	}{
-		{"request", TransferControlRequestStart, request, liteID, offset, limit},
-		{"not available", TransferControlNotAvailable, header(1), LiteID{}, 0, 0},
-		{"terminate", TransferControlTerminate, append(header(2), liteID[:]...), liteID, 0, 0},
+		{"request", TransferControlRequestStart, request, offset, limit},
+		{"not available", TransferControlNotAvailable, header(1), 0, 0},
+		{"terminate", TransferControlTerminate, header(2), 0, 0},
 	} {
 		raw, err := EncodeTransfer(test.control, transferProtocol, hash, liteID, offset, limit)
 		if err != nil {
@@ -58,7 +57,7 @@ func TestTransferMessage(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: decoding: %v", test.name, err)
 		}
-		if msg.Control != test.control || msg.TransferProtocol != transferProtocol || !bytes.Equal(msg.Hash, hash) || msg.LiteID != test.expectLiteID || msg.Offset != test.expectOffset || msg.Limit != test.expectLimit {
+		if msg.Control != test.control || msg.TransferProtocol != transferProtocol || !bytes.Equal(msg.Hash, hash) || msg.LiteID != liteID || msg.Offset != test.expectOffset || msg.Limit != test.expectLimit {
 			t.Errorf("%s: decoded control %d, transfer protocol %d, hash %x, Lite ID %s, offset %d, limit %d", test.name, msg.Control, msg.TransferProtocol, msg.Hash, msg.LiteID, msg.Offset, msg.Limit)
 		}
 
@@ -70,7 +69,7 @@ func TestTransferMessage(t *testing.T) {
 		}
 	}
 
-	if len(request) != 58 {
-		t.Errorf("request of %d bytes, expected 58", len(request))
+	if len(request) != 58 || len(header(1)) != 42 {
+		t.Errorf("request of %d bytes, expected 58; message without data of %d bytes, expected 42", len(request), len(header(1)))
 	}
 }
