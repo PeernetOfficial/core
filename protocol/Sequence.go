@@ -8,7 +8,6 @@ They can be used to map incoming response messages to previous outgoing requests
 
 Sequences are created for:
 * Unidirectional messages (responses are one-way)
-* Bidirectional messages (responses may be sent back and forth). They use a different key namespace since remote sequence numbers could collide with locally created ones.
 
 Advantages:
 * This secures against replay and poisoning attacks.
@@ -48,10 +47,6 @@ type SequenceExpiry struct {
 	expires        time.Time   // When the sequence expires. This can be extended on the fly!
 	counter        int         // How many replies used the sequence. Multiple Response messages may be returned for a single Announcement one.
 	Data           interface{} // Optional high-level data associated with the sequence
-	// bidirectional sequences only
-	bidirectional  bool          // Whether this sequence is used in a bidirectional way
-	timeout        time.Duration // Timeout for receiving the next message
-	invalidateFunc func()        // The invalidation callback is in case a sequence collision or expiration invalidates the sequence.
 }
 
 // NewSequenceManager creates a new sequence manager. The ReplyTimeout is in seconds. The expiration function is started immediately.
@@ -76,10 +71,6 @@ func (manager *SequenceManager) autoDeleteExpired() {
 		for key, sequence := range manager.sequences {
 			if sequence.expires.Before(now) {
 				delete(manager.sequences, key)
-
-				if sequence.invalidateFunc != nil {
-					go sequence.invalidateFunc()
-				}
 			}
 		}
 		manager.Unlock()
@@ -87,13 +78,8 @@ func (manager *SequenceManager) autoDeleteExpired() {
 }
 
 // sequence2Key creates the lookup key of a sequence for a peer.
-// Since bidirectional sequence numbers may be created from either side (remote or local peer), it does not share a namespace with unidirectional sequence numbers.
-func sequence2Key(bidirectional bool, publicKey ed25519.PublicKey, sequenceNumber uint32) (key string) {
-	if !bidirectional {
-		return "u" + string(publicKey) + strconv.FormatUint(uint64(sequenceNumber), 10)
-	} else {
-		return "b" + string(publicKey) + strconv.FormatUint(uint64(sequenceNumber), 10)
-	}
+func sequence2Key(publicKey ed25519.PublicKey, sequenceNumber uint32) (key string) {
+	return string(publicKey) + strconv.FormatUint(uint64(sequenceNumber), 10)
 }
 
 // NewSequence returns a new sequence and registers it. messageSequence must point to the variable holding the continuous next sequence number.
@@ -107,7 +93,7 @@ func (manager *SequenceManager) NewSequence(publicKey ed25519.PublicKey, message
 	}
 
 	// Add the sequence to the list. Sequences are unique enough that collisions are unlikely and negligible.
-	key := sequence2Key(false, publicKey, info.SequenceNumber)
+	key := sequence2Key(publicKey, info.SequenceNumber)
 	manager.Lock()
 	manager.sequences[key] = info
 	manager.Unlock()
@@ -125,7 +111,7 @@ func (manager *SequenceManager) ArbitrarySequence(publicKey ed25519.PublicKey, d
 	}
 
 	// Add the sequence to the list. Sequences are unique enough that collisions are unlikely and negligible.
-	key := sequence2Key(false, publicKey, info.SequenceNumber)
+	key := sequence2Key(publicKey, info.SequenceNumber)
 	manager.Lock()
 	manager.sequences[key] = info
 	manager.Unlock()
@@ -135,7 +121,7 @@ func (manager *SequenceManager) ArbitrarySequence(publicKey ed25519.PublicKey, d
 
 // ValidateSequence validates the sequence number of an incoming message. It will set raw.sequence if valid.
 func (manager *SequenceManager) ValidateSequence(publicKey ed25519.PublicKey, sequenceNumber uint32, invalidate, extendValidity bool) (sequenceInfo *SequenceExpiry, valid bool, rtt time.Duration) {
-	key := sequence2Key(false, publicKey, sequenceNumber)
+	key := sequence2Key(publicKey, sequenceNumber)
 
 	manager.Lock()
 	defer manager.Unlock()
@@ -160,102 +146,6 @@ func (manager *SequenceManager) ValidateSequence(publicKey ed25519.PublicKey, se
 	} else if extendValidity {
 		// Special case CommandResponse: Extend validity in case there are follow-up responses, by half of the round-trip time since they will be sent one-way.
 		sequence.expires = time.Now().Add(time.Duration(manager.ReplyTimeout) * time.Second / 2)
-	}
-
-	return sequence, sequence.expires.After(time.Now()), rtt
-}
-
-// InvalidateSequence invalidates the sequence number. It does not call invalidateFunc.
-func (manager *SequenceManager) InvalidateSequence(publicKey ed25519.PublicKey, sequenceNumber uint32, bidirectional bool) {
-	key := sequence2Key(bidirectional, publicKey, sequenceNumber)
-
-	manager.Lock()
-	delete(manager.sequences, key)
-	manager.Unlock()
-}
-
-// ---- bidirectional sequences ----
-
-// RegisterSequenceBi registers a bidirectional sequence initiated by a remote peer. The caller must specify the timeout (which will be reset every time a new message appears in this sequence).
-// This is needed for bidirectional responses to accept subsequent incoming messages from the remote peer.
-func (manager *SequenceManager) RegisterSequenceBi(publicKey ed25519.PublicKey, sequenceNumber uint32, data interface{}, timeout time.Duration, invalidateFunc func()) (info *SequenceExpiry) {
-	info = &SequenceExpiry{
-		SequenceNumber: sequenceNumber,
-		created:        time.Now(),
-		expires:        time.Now().Add(timeout),
-		timeout:        timeout,
-		invalidateFunc: invalidateFunc,
-		Data:           data,
-	}
-
-	// Before registering the sequence, check if there is a collision. If yes, invalidate the original one.
-	key := sequence2Key(true, publicKey, info.SequenceNumber)
-	manager.Lock()
-	existingSequence := manager.sequences[key]
-	manager.sequences[key] = info
-	manager.Unlock()
-
-	// Call the invalidate function if there is a collision.
-	if existingSequence != nil && existingSequence.invalidateFunc != nil {
-		go existingSequence.invalidateFunc()
-	}
-
-	return
-}
-
-// NewSequenceBi returns a new bidirectional sequence and registers it. messageSequence must point to the variable holding the continuous next sequence number.
-func (manager *SequenceManager) NewSequenceBi(publicKey ed25519.PublicKey, messageSequence *uint32, data interface{}, timeout time.Duration, invalidateFunc func()) (info *SequenceExpiry) {
-	info = &SequenceExpiry{
-		created:        time.Now(),
-		expires:        time.Now().Add(timeout),
-		bidirectional:  true,
-		timeout:        timeout,
-		invalidateFunc: invalidateFunc,
-		Data:           data,
-	}
-
-	manager.Lock()
-	defer manager.Unlock()
-
-	// The likelihood of a collision is low but not impossible.
-	for n := 0; n < 10000; n++ {
-		info.SequenceNumber = atomic.AddUint32(messageSequence, 1)
-
-		key := sequence2Key(true, publicKey, info.SequenceNumber)
-		if infoE := manager.sequences[key]; infoE == nil {
-			manager.sequences[key] = info
-			return info
-		}
-	}
-
-	return nil
-}
-
-// ValidateSequenceBi validates the sequence number of an incoming message. It will set raw.sequence if valid.
-func (manager *SequenceManager) ValidateSequenceBi(publicKey ed25519.PublicKey, sequenceNumber uint32, isLast bool) (sequenceInfo *SequenceExpiry, valid bool, rtt time.Duration) {
-	key := sequence2Key(true, publicKey, sequenceNumber)
-
-	manager.Lock()
-	defer manager.Unlock()
-
-	// lookup the sequence
-	sequence, ok := manager.sequences[key]
-	if !ok {
-		return nil, false, rtt
-	}
-
-	// Initial reply: Store latest roundtrip time.
-	if sequence.counter == 0 {
-		rtt = time.Since(sequence.created)
-	}
-
-	sequence.counter++
-
-	// invalidate the sequence immediately?
-	if isLast {
-		delete(manager.sequences, key)
-	} else {
-		sequence.expires = time.Now().Add(sequence.timeout)
 	}
 
 	return sequence, sequence.expires.After(time.Now()), rtt
