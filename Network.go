@@ -121,10 +121,8 @@ func (network *Network) Listen() {
 			continue
 		}
 
-		// handle lite packets before regular ones
-		if isLite, err := network.networkGroup.LiteRouter.IsPacketLite(buffer[:length]); isLite && err != nil {
-			continue
-		} else if isLite {
+		// A packet with a Lite ID that is in use is decoded as a lite packet.
+		if network.networkGroup.LiteRouter.IsPacketLite(buffer[:length], network.backend.peerPublicKey) {
 			network.networkGroup.litePacketsIncoming <- networkWire{network: network, sender: sender, raw: buffer[:length], receiverKeyPair: network.backend.peerKeyPair, unicast: true}
 			continue
 		}
@@ -313,32 +311,32 @@ func (nets *Networks) packetWorker() {
 
 		case protocol.CommandTransfer:
 			if msg, _ := protocol.DecodeTransfer(raw); msg != nil {
-				// Validate sequence number which prevents unsolicited responses.
-				isLast := msg.IsLast()
-				sequenceInfo, valid, rtt := nets.Sequences.ValidateSequenceBi(raw.SenderPublicKey, raw.Sequence, isLast)
-				if msg.Control != protocol.TransferControlRequestStart && !valid {
-					//LogError("packetWorker", "message with invalid sequence %d command %d from %s\n", raw.Sequence, raw.Command, raw.connection.Address.String()) // Only log for debug purposes.
-					continue
-				} else if rtt > 0 {
-					connection.RoundTripTime = rtt
+				// Not available is the response to a request. Validate sequence number which prevents unsolicited responses.
+				if msg.Control == protocol.TransferControlNotAvailable {
+					sequenceInfo, valid, rtt := nets.Sequences.ValidateSequenceBi(raw.SenderPublicKey, raw.Sequence, true)
+					if !valid {
+						continue
+					} else if rtt > 0 {
+						connection.RoundTripTime = rtt
+					}
+					raw.SequenceInfo = sequenceInfo
 				}
-				raw.SequenceInfo = sequenceInfo
 
 				peer.cmdTransfer(msg, connection)
 			}
 
 		case protocol.CommandGetBlock:
 			if msg, _ := protocol.DecodeGetBlock(raw); msg != nil {
-				// Validate sequence number which prevents unsolicited responses.
-				isLast := msg.IsLast()
-				sequenceInfo, valid, rtt := nets.Sequences.ValidateSequenceBi(raw.SenderPublicKey, raw.Sequence, isLast)
-				if msg.Control != protocol.GetBlockControlRequestStart && !valid {
-					//LogError("packetWorker", "message with invalid sequence %d command %d from %s\n", raw.Sequence, raw.Command, raw.connection.Address.String()) // Only log for debug purposes.
-					continue
-				} else if rtt > 0 {
-					connection.RoundTripTime = rtt
+				// Not available is the response to a request. Validate sequence number which prevents unsolicited responses.
+				if msg.Control == protocol.GetBlockControlNotAvailable {
+					sequenceInfo, valid, rtt := nets.Sequences.ValidateSequenceBi(raw.SenderPublicKey, raw.Sequence, true)
+					if !valid {
+						continue
+					} else if rtt > 0 {
+						connection.RoundTripTime = rtt
+					}
+					raw.SequenceInfo = sequenceInfo
 				}
-				raw.SequenceInfo = sequenceInfo
 
 				peer.cmdGetBlock(msg, connection)
 			}
@@ -431,11 +429,14 @@ func (backend *Backend) FeatureSupport() (feature byte) {
 	return feature
 }
 
-// Handles incoming lite packets. It will decrypt them as needed.
+// Handles incoming lite packets. A packet that does not verify as a lite packet is decoded as a command packet.
 func (nets *Networks) packetWorkerLite() {
 	for wire := range nets.litePacketsIncoming {
-		packet, err := nets.LiteRouter.PacketLiteDecode(wire.raw)
+		packet, err := nets.LiteRouter.PacketLiteDecode(wire.raw, wire.receiverKeyPair)
 		if err != nil {
+			if len(wire.raw) >= protocol.PacketLengthMin {
+				nets.rawPacketsIncoming <- wire
+			}
 			continue
 		}
 

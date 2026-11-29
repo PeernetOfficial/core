@@ -288,9 +288,9 @@ func TestBlockchainCacheUpdate(t *testing.T) {
 func TestBlockchainCacheUpdateRunning(t *testing.T) {
 	testRootPeers(t)
 
-	previous := blockSequenceTimeout
-	blockSequenceTimeout = 500 * time.Millisecond
-	t.Cleanup(func() { blockSequenceTimeout = previous })
+	previous := transferTimeoutFirst
+	transferTimeoutFirst = 500 * time.Millisecond
+	t.Cleanup(func() { transferTimeoutFirst = previous })
 
 	backend, network := testBackendLive(t, 0)
 	cache := testBlockchainCache(t, backend)
@@ -767,9 +767,9 @@ func TestBlockchainCacheLimitTotal(t *testing.T) {
 func TestBlockchainCacheDownloads(t *testing.T) {
 	testRootPeers(t)
 
-	previous := blockSequenceTimeout
-	blockSequenceTimeout = 500 * time.Millisecond
-	t.Cleanup(func() { blockSequenceTimeout = previous })
+	previous := transferTimeoutFirst
+	transferTimeoutFirst = 500 * time.Millisecond
+	t.Cleanup(func() { transferTimeoutFirst = previous })
 
 	backend, network := testBackendLive(t, 0)
 	owner, networkOwner := testBackendLive(t, 3)

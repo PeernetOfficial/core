@@ -1,6 +1,6 @@
 /*
 File Name:  Transfer UDT.go
-Copyright:  2021 Peernet s.r.o.
+Copyright:  2021 Kleissner Ventures Ltd
 Author:     Peter Kleissner
 
 TODO: Add timeouts for listening and sending.
@@ -11,26 +11,25 @@ package core
 import (
 	"errors"
 	"time"
-	"uuid"
 
 	"github.com/PeernetOfficial/core/protocol"
 	"github.com/PeernetOfficial/core/udt"
 )
 
-// transferSequenceTimeout is the timeout for a follow-up message to appear, otherwise the transfer will be terminated.
-var transferSequenceTimeout = time.Minute * 1
+// transferTimeout is the timeout for the next lite packet of a transfer to appear, otherwise the transfer will be terminated.
+var transferTimeout = time.Second * 30
+
+// transferTimeoutFirst is the timeout for the first lite packet to appear at the peer that requests a transfer, otherwise the transfer will be terminated.
+var transferTimeoutFirst = time.Second * 10
 
 // maxFlowWinSize is the maximum number of unacknowledged packets to permit. A higher number means using more memory, but reduces potential overhead since it does not stop so quickly for missing packets.
-// Each unacknowledged packet may store protocol.TransferMaxEmbedSize (currently 1130 bytes) payload data in memory. A too high number may impact the speed of real-time streaming in case of lost packets.
+// Each unacknowledged packet may store protocol.TransferMaxEmbedSizeLite (1196 bytes) payload data in memory. A too high number may impact the speed of real-time streaming in case of lost packets.
 // The actual used number will be negotiated through the UDT handshake and must be a minimum of 32.
 const maxFlowWinSize = 64
 
-// Whether to use the lite protocol for transfer of data.
-const transferLite = true
-
 // startFileTransferUDT starts a file transfer from the local warehouse to the remote peer.
 // It creates a virtual UDT client to transfer data to a remote peer. Counterintuitively, this will be the "file server" peer.
-func (peer *PeerInfo) startFileTransferUDT(hash []byte, fileSize uint64, offset, limit uint64, sequenceNumber uint32, transferID uuid.UUID, transferProtocol uint8) (err error) {
+func (peer *PeerInfo) startFileTransferUDT(hash []byte, fileSize uint64, offset, limit uint64, liteID protocol.LiteID) (err error) {
 	if limit > 0 && offset+limit > fileSize {
 		return errors.New("invalid limit")
 	} else if offset > fileSize {
@@ -39,19 +38,15 @@ func (peer *PeerInfo) startFileTransferUDT(hash []byte, fileSize uint64, offset,
 		limit = fileSize - offset
 	}
 
-	virtualConn := newVirtualPacketConn(peer, func(data []byte, sequenceNumber uint32, transferID uuid.UUID) {
-		peer.sendTransfer(data, protocol.TransferControlActive, 0, hash, offset, limit, sequenceNumber, transferID, transferLite)
-	})
+	virtualConn := newVirtualPacketConn(peer)
 	virtualConn.Stats = &FileTransferStats{Hash: hash, Direction: DirectionOut, FileSize: fileSize, Offset: offset, Limit: limit}
 
-	// use the transfer ID indicated by the remote peer
-	// 17.01.2021: Due to using lite IDs, the sequence termination function in RegisterSequenceBi is no longer used, as data packets are only sent via lite packets.
-	virtualConn.transferID = transferID
-	peer.Backend.networks.LiteRouter.RegisterLiteID(transferID, virtualConn, transferSequenceTimeout, virtualConn.sequenceTerminate)
-
-	// register the sequence since packets are sent bi-directional
-	virtualConn.sequenceNumber = sequenceNumber
-	peer.Backend.networks.Sequences.RegisterSequenceBi(peer.PublicKey, sequenceNumber, virtualConn, transferSequenceTimeout, nil)
+	// Use the Lite ID indicated by the remote peer. A request with a Lite ID that is in use is ignored.
+	virtualConn.liteID = liteID
+	if _, registered := peer.Backend.networks.LiteRouter.RegisterLiteID(liteID, peer.PublicKey, &peer.packetKeys, virtualConn, transferTimeout, virtualConn.sequenceTerminate); !registered {
+		virtualConn.Terminate(3)
+		return errors.New("lite ID in use")
+	}
 
 	udtConfig := udt.DefaultConfig()
 	udtConfig.MaxPacketSize = protocol.TransferMaxEmbedSizeLite
@@ -79,21 +74,23 @@ func (peer *PeerInfo) startFileTransferUDT(hash []byte, fileSize uint64, offset,
 // The caller must call udtConn.Close() when done. Do not use any of the closing functions of virtualConn.
 // Limit is optional. 0 means the entire file.
 func (peer *PeerInfo) FileTransferRequestUDT(hash []byte, offset, limit uint64) (udtConn *udt.UDTSocket, virtualConn *VirtualPacketConn, err error) {
-	virtualConn = newVirtualPacketConn(peer, func(data []byte, sequenceNumber uint32, transferID uuid.UUID) {
-		peer.sendTransfer(data, protocol.TransferControlActive, protocol.TransferProtocolUDT, hash, offset, limit, sequenceNumber, transferID, transferLite)
-	})
+	virtualConn = newVirtualPacketConn(peer)
 
-	// new lite ID
-	liteID := peer.Backend.networks.LiteRouter.NewLiteID(virtualConn, transferSequenceTimeout, virtualConn.sequenceTerminate)
-	virtualConn.transferID = liteID.ID
+	// New Lite ID. The transfer is terminated if the first lite packet does not appear within transferTimeoutFirst.
+	liteID, err := peer.Backend.networks.LiteRouter.NewLiteID(peer.PublicKey, &peer.packetKeys, virtualConn, transferTimeoutFirst, transferTimeout, virtualConn.sequenceTerminate)
+	if err != nil {
+		virtualConn.Terminate(3)
+		return nil, nil, err
+	}
+	virtualConn.liteID = liteID.ID
 	virtualConn.Stats = &FileTransferStats{Hash: hash, Direction: DirectionIn, Offset: offset, Limit: limit}
 
-	// new sequence
-	sequence := peer.Backend.networks.Sequences.NewSequenceBi(peer.PublicKey, &peer.messageSequence, virtualConn, transferSequenceTimeout, nil)
+	// New sequence. The response Not available carries its number.
+	sequence := peer.Backend.networks.Sequences.NewSequenceBi(peer.PublicKey, &peer.messageSequence, virtualConn, transferTimeoutFirst, nil)
 	if sequence == nil {
 		return nil, nil, errors.New("cannot acquire sequence")
 	}
-	virtualConn.sequenceNumber = sequence.SequenceNumber
+	virtualConn.sequence = sequence
 
 	udtConfig := udt.DefaultConfig()
 	udtConfig.MaxPacketSize = protocol.TransferMaxEmbedSizeLite
@@ -103,7 +100,7 @@ func (peer *PeerInfo) FileTransferRequestUDT(hash []byte, offset, limit uint64) 
 	udtListener := udt.ListenUDT(udtConfig, virtualConn, virtualConn.incomingData, virtualConn.outgoingData, virtualConn.terminationSignal)
 
 	// request file transfer
-	peer.sendTransfer(nil, protocol.TransferControlRequestStart, protocol.TransferProtocolUDT, hash, offset, limit, virtualConn.sequenceNumber, virtualConn.transferID, false)
+	peer.sendTransfer(protocol.TransferControlRequestStart, protocol.TransferProtocolUDT, hash, virtualConn.liteID, offset, limit, sequence.SequenceNumber)
 
 	// accept the connection
 	udtConn, err = udtListener.Accept()

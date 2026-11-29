@@ -11,7 +11,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"time"
-	"uuid"
 
 	"github.com/PeernetOfficial/core/protocol"
 )
@@ -154,18 +153,19 @@ func (peer *PeerInfo) sendRelayNoResponse(packet *protocol.PacketRaw, receiverEn
 	})
 }
 
-// sendTransfer sends a transfer message
-func (peer *PeerInfo) sendTransfer(data []byte, control, transferProtocol uint8, hash []byte, offset, limit uint64, sequenceNumber uint32, transferID uuid.UUID, isLite bool) (err error) {
-	// Send optionally as lite packet. This bypasses the signing overhead of regular Peernet packets which is CPU intensive and a bottleneck.
-	if control == protocol.TransferControlActive && isLite {
-		raw, err := protocol.PacketLiteEncode(transferID, data)
-		if err != nil {
-			return err
-		}
-		return peer.sendLite(raw)
+// sendLiteData sends data of the transfer protocol in a lite packet of the transfer with the Lite ID.
+func (peer *PeerInfo) sendLiteData(data []byte, liteID protocol.LiteID) (err error) {
+	raw, err := protocol.PacketLiteEncrypt(peer.Backend.peerKeyPair, peer.PublicKey, liteID, data, &peer.packetKeys)
+	if err != nil {
+		return err
 	}
 
-	packetRaw, err := protocol.EncodeTransfer(peer.Backend.peerPrivateKey, data, control, transferProtocol, hash, offset, limit, transferID)
+	return peer.sendLite(raw)
+}
+
+// sendTransfer sends a transfer message
+func (peer *PeerInfo) sendTransfer(control, transferProtocol uint8, hash []byte, liteID protocol.LiteID, offset, limit uint64, sequenceNumber uint32) (err error) {
+	packetRaw, err := protocol.EncodeTransfer(control, transferProtocol, hash, liteID, offset, limit)
 	if err != nil {
 		return err
 	}
@@ -178,17 +178,8 @@ func (peer *PeerInfo) sendTransfer(data []byte, control, transferProtocol uint8,
 }
 
 // sendGetBlock sends a get block message
-func (peer *PeerInfo) sendGetBlock(data []byte, control uint8, blockchainPublicKey ed25519.PublicKey, blockchainVersion, limitBlockCount, maxBlockSize uint64, targetBlocks []protocol.BlockRange, sequenceNumber uint32, transferID uuid.UUID, isLite bool) (err error) {
-	// Send optionally as lite packet. This bypasses the signing overhead of regular Peernet packets which is CPU intensive and a bottleneck.
-	if control == protocol.GetBlockControlActive && isLite {
-		raw, err := protocol.PacketLiteEncode(transferID, data)
-		if err != nil {
-			return err
-		}
-		return peer.sendLite(raw)
-	}
-
-	packetRaw, err := protocol.EncodeGetBlock(peer.Backend.peerPrivateKey, data, control, blockchainPublicKey, blockchainVersion, limitBlockCount, maxBlockSize, targetBlocks, transferID)
+func (peer *PeerInfo) sendGetBlock(control uint8, blockchainPublicKey ed25519.PublicKey, liteID protocol.LiteID, blockchainVersion uint64, targetBlocks []protocol.BlockRange, sequenceNumber uint32) (err error) {
+	packetRaw, err := protocol.EncodeGetBlock(control, protocol.TransferProtocolUDT, blockchainPublicKey, liteID, blockchainVersion, targetBlocks)
 	if err != nil {
 		return err
 	}

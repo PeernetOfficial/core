@@ -10,19 +10,11 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"io"
-	"time"
-	"uuid"
 
 	"github.com/PeernetOfficial/core/blockchain"
 	"github.com/PeernetOfficial/core/protocol"
 	"github.com/PeernetOfficial/core/udt"
 )
-
-// blockSequenceTimeout is the timeout for a follow-up message to appear, otherwise the transfer will be terminated.
-var blockSequenceTimeout = time.Second * 10
-
-// Whether to use the lite protocol for transfer of data.
-const blockTransferLite = true
 
 // storedBlockchain returns the version and height of the blockchain if the peer stores it with a block: its own blockchain, or a copy in the blockchain cache.
 func (backend *Backend) storedBlockchain(publicKey ed25519.PublicKey) (version, height uint64, found bool) {
@@ -75,20 +67,16 @@ func (backend *Backend) storedBlocks(publicKey ed25519.PublicKey, version uint64
 }
 
 // startBlockTransfer starts the transfer of blocks of a blockchain of the given height. read returns the block with the number.
-func (peer *PeerInfo) startBlockTransfer(BlockchainPublicKey ed25519.PublicKey, height uint64, read func(blockNumber uint64) (raw []byte, found bool), LimitBlockCount uint64, MaxBlockSize uint64, TargetBlocks []protocol.BlockRange, sequenceNumber uint32, transferID uuid.UUID) (err error) {
-	virtualConn := newVirtualPacketConn(peer, func(data []byte, sequenceNumber uint32, transferID uuid.UUID) {
-		peer.sendGetBlock(data, protocol.GetBlockControlActive, BlockchainPublicKey, 0, 0, 0, nil, sequenceNumber, transferID, blockTransferLite)
-	})
-	virtualConn.Stats = &BlockTransferStats{BlockchainPublicKey: BlockchainPublicKey, Direction: DirectionOut, LimitBlockCount: LimitBlockCount, MaxBlockSize: MaxBlockSize, TargetBlocks: TargetBlocks}
+func (peer *PeerInfo) startBlockTransfer(BlockchainPublicKey ed25519.PublicKey, height uint64, read func(blockNumber uint64) (raw []byte, found bool), TargetBlocks []protocol.BlockRange, liteID protocol.LiteID) (err error) {
+	virtualConn := newVirtualPacketConn(peer)
+	virtualConn.Stats = &BlockTransferStats{BlockchainPublicKey: BlockchainPublicKey, Direction: DirectionOut, TargetBlocks: TargetBlocks}
 
-	// use the transfer ID indicated by the remote peer
-	// 17.01.2021: Due to using lite IDs, the sequence termination function in RegisterSequenceBi is no longer used, as data packets are only sent via lite packets.
-	virtualConn.transferID = transferID
-	peer.Backend.networks.LiteRouter.RegisterLiteID(transferID, virtualConn, blockSequenceTimeout, virtualConn.sequenceTerminate)
-
-	// register the sequence since packets are sent bi-directional
-	virtualConn.sequenceNumber = sequenceNumber
-	peer.Backend.networks.Sequences.RegisterSequenceBi(peer.PublicKey, sequenceNumber, virtualConn, blockSequenceTimeout, nil)
+	// Use the Lite ID indicated by the remote peer. A request with a Lite ID that is in use is ignored.
+	virtualConn.liteID = liteID
+	if _, registered := peer.Backend.networks.LiteRouter.RegisterLiteID(liteID, peer.PublicKey, &peer.packetKeys, virtualConn, transferTimeout, virtualConn.sequenceTerminate); !registered {
+		virtualConn.Terminate(3)
+		return errors.New("lite ID in use")
+	}
 
 	udtConfig := udt.DefaultConfig()
 	udtConfig.MaxPacketSize = protocol.TransferMaxEmbedSizeLite
@@ -104,48 +92,25 @@ func (peer *PeerInfo) startBlockTransfer(BlockchainPublicKey ed25519.PublicKey, 
 	defer udtConn.Close()
 	virtualConn.Stats.(*BlockTransferStats).UDTConn = udtConn
 
-	return sendBlocks(udtConn, read, height, LimitBlockCount, MaxBlockSize, TargetBlocks)
+	return sendBlocks(udtConn, read, height, TargetBlocks)
 }
 
-// sendBlocks writes the requested blocks of a blockchain of the given height to the writer, each block after its header. read returns the block with the number.
-// The blocks of a range below the height are answered one by one. The part of a range from the height on is answered with one header as not available.
-// It ends when the limit of blocks is sent, and at the first error of the writer.
-func sendBlocks(writer io.Writer, read func(blockNumber uint64) (raw []byte, found bool), height, LimitBlockCount, MaxBlockSize uint64, TargetBlocks []protocol.BlockRange) (err error) {
-	sentBlocks := uint64(0)
+// sendBlocks writes the height of the blockchain to the writer, followed by the requested blocks below that height, in the order of the request. read returns the block with the number.
+// It ends at a block below the height that is not found, and at the first error of the writer.
+func sendBlocks(writer io.Writer, read func(blockNumber uint64) (raw []byte, found bool), height uint64, TargetBlocks []protocol.BlockRange) (err error) {
+	if err = protocol.BlockTransferWriteHeight(writer, height); err != nil {
+		return err
+	}
 
 	for _, target := range TargetBlocks {
-		for blockN := target.Offset; blockN-target.Offset < target.Limit; blockN++ {
-			if blockN >= height {
-				if err = protocol.BlockTransferWriteHeader(writer, protocol.GetBlockStatusNotAvailable, protocol.BlockRange{Offset: blockN, Limit: target.Limit - (blockN - target.Offset)}, 0); err != nil {
-					return err
-				}
-				break
-			}
-
+		for blockN := target.Offset; blockN < height && blockN-target.Offset < target.Limit; blockN++ {
 			blockData, found := read(blockN)
-			blockSize := uint64(len(blockData))
-
 			if !found {
-				if err = protocol.BlockTransferWriteHeader(writer, protocol.GetBlockStatusNotAvailable, protocol.BlockRange{Offset: blockN, Limit: 1}, 0); err != nil {
-					return err
-				}
-				continue
-			} else if blockSize > MaxBlockSize {
-				if err = protocol.BlockTransferWriteHeader(writer, protocol.GetBlockStatusSizeExceed, protocol.BlockRange{Offset: blockN, Limit: 1}, blockSize); err != nil {
-					return err
-				}
-				continue
+				return errors.New("block not found")
 			}
 
-			if err = protocol.BlockTransferWriteHeader(writer, protocol.GetBlockStatusAvailable, protocol.BlockRange{Offset: blockN, Limit: 1}, blockSize); err != nil {
+			if _, err = writer.Write(blockData); err != nil {
 				return err
-			} else if _, err = writer.Write(blockData); err != nil {
-				return err
-			}
-
-			sentBlocks++
-			if sentBlocks >= LimitBlockCount {
-				return nil
 			}
 		}
 	}
@@ -154,23 +119,26 @@ func sendBlocks(writer io.Writer, read func(blockNumber uint64) (raw []byte, fou
 }
 
 // BlockTransferRequest requests blocks of the blockchain in the given version from the peer.
+// The peer sends the height of the blockchain that it stores, followed by the requested blocks below that height, in the order of the request. See BlockDownload for reading them.
 // The caller must call udtConn.Close() when done. Do not use any of the closing functions of virtualConn.
-func (peer *PeerInfo) BlockTransferRequest(BlockchainPublicKey ed25519.PublicKey, BlockchainVersion uint64, LimitBlockCount uint64, MaxBlockSize uint64, TargetBlocks []protocol.BlockRange) (udtConn *udt.UDTSocket, virtualConn *VirtualPacketConn, err error) {
-	virtualConn = newVirtualPacketConn(peer, func(data []byte, sequenceNumber uint32, transferID uuid.UUID) {
-		peer.sendGetBlock(data, protocol.GetBlockControlActive, BlockchainPublicKey, 0, 0, 0, nil, sequenceNumber, transferID, blockTransferLite)
-	})
-	virtualConn.Stats = &BlockTransferStats{BlockchainPublicKey: BlockchainPublicKey, Direction: DirectionIn, LimitBlockCount: LimitBlockCount, MaxBlockSize: MaxBlockSize, TargetBlocks: TargetBlocks}
+func (peer *PeerInfo) BlockTransferRequest(BlockchainPublicKey ed25519.PublicKey, BlockchainVersion uint64, TargetBlocks []protocol.BlockRange) (udtConn *udt.UDTSocket, virtualConn *VirtualPacketConn, err error) {
+	virtualConn = newVirtualPacketConn(peer)
+	virtualConn.Stats = &BlockTransferStats{BlockchainPublicKey: BlockchainPublicKey, Direction: DirectionIn, TargetBlocks: TargetBlocks}
 
-	// new lite ID
-	liteID := peer.Backend.networks.LiteRouter.NewLiteID(virtualConn, blockSequenceTimeout, virtualConn.sequenceTerminate)
-	virtualConn.transferID = liteID.ID
+	// New Lite ID. The transfer is terminated if the first lite packet does not appear within transferTimeoutFirst.
+	liteID, err := peer.Backend.networks.LiteRouter.NewLiteID(peer.PublicKey, &peer.packetKeys, virtualConn, transferTimeoutFirst, transferTimeout, virtualConn.sequenceTerminate)
+	if err != nil {
+		virtualConn.Terminate(3)
+		return nil, nil, err
+	}
+	virtualConn.liteID = liteID.ID
 
-	// new sequence
-	sequence := peer.Backend.networks.Sequences.NewSequenceBi(peer.PublicKey, &peer.messageSequence, virtualConn, blockSequenceTimeout, nil)
+	// New sequence. The response Not available carries its number.
+	sequence := peer.Backend.networks.Sequences.NewSequenceBi(peer.PublicKey, &peer.messageSequence, virtualConn, transferTimeoutFirst, nil)
 	if sequence == nil {
 		return nil, nil, errors.New("cannot acquire sequence")
 	}
-	virtualConn.sequenceNumber = sequence.SequenceNumber
+	virtualConn.sequence = sequence
 
 	udtConfig := udt.DefaultConfig()
 	udtConfig.MaxPacketSize = protocol.TransferMaxEmbedSizeLite
@@ -180,7 +148,7 @@ func (peer *PeerInfo) BlockTransferRequest(BlockchainPublicKey ed25519.PublicKey
 	udtListener := udt.ListenUDT(udtConfig, virtualConn, virtualConn.incomingData, virtualConn.outgoingData, virtualConn.terminationSignal)
 
 	// request block transfer
-	err = peer.sendGetBlock(nil, protocol.GetBlockControlRequestStart, BlockchainPublicKey, BlockchainVersion, LimitBlockCount, MaxBlockSize, TargetBlocks, virtualConn.sequenceNumber, virtualConn.transferID, false)
+	err = peer.sendGetBlock(protocol.GetBlockControlRequestStart, BlockchainPublicKey, virtualConn.liteID, BlockchainVersion, TargetBlocks, sequence.SequenceNumber)
 	if err != nil {
 		udtListener.Close()
 		return nil, nil, err
@@ -199,52 +167,46 @@ func (peer *PeerInfo) BlockTransferRequest(BlockchainPublicKey ed25519.PublicKey
 	return udtConn, virtualConn, nil
 }
 
-// Downloads the requested blocks for the selected blockchain in the given version from the remote peer. The callback is called for each result.
-func (peer *PeerInfo) BlockDownload(BlockchainPublicKey ed25519.PublicKey, BlockchainVersion, LimitBlockCount, MaxBlockSize uint64, TargetBlocks []protocol.BlockRange, callback func(data []byte, targetBlock protocol.BlockRange, blockSize uint64, availability uint8)) (err error) {
-	conn, _, err := peer.BlockTransferRequest(BlockchainPublicKey, BlockchainVersion, LimitBlockCount, MaxBlockSize, TargetBlocks)
+// BlockDownload downloads the requested blocks of the blockchain in the given version from the remote peer. It returns the height of the blockchain that the remote peer stores.
+// The callback is called for each block: the requested blocks below that height, in the order of the request. The blocks are not verified. The download ends if the callback returns an error.
+func (peer *PeerInfo) BlockDownload(BlockchainPublicKey ed25519.PublicKey, BlockchainVersion uint64, TargetBlocks []protocol.BlockRange, callback func(data []byte, blockNumber uint64) (err error)) (height uint64, err error) {
+	conn, _, err := peer.BlockTransferRequest(BlockchainPublicKey, BlockchainVersion, TargetBlocks)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer conn.Close()
 
-	var limit uint64
-	for _, target := range TargetBlocks {
-		limit += target.Limit
-	}
-
-	for n := uint64(0); n < limit; {
-		data, targetBlock, blockSize, availability, err := protocol.BlockTransferReadBlock(conn, MaxBlockSize)
-		if err != nil {
-			return err
-		} else if !isTargetInRange(TargetBlocks, targetBlock.Offset, targetBlock.Limit) {
-			return errors.New("invalid returned block range")
-		}
-
-		// TODO: Check if the block was already returned in case the block is available. This can be done via simple map.
-
-		callback(data, targetBlock, blockSize, availability)
-
-		n += targetBlock.Limit
-	}
-
-	return nil
+	return receiveBlocks(conn, TargetBlocks, callback)
 }
 
-func isTargetInRange(targets []protocol.BlockRange, offset, limit uint64) (valid bool) {
-	for _, target := range targets {
-		if offset >= target.Offset && offset+limit <= target.Offset+target.Limit {
-			return true
+// receiveBlocks reads the height of the blockchain from the reader, followed by the requested blocks below that height, in the order of the request. The callback is called for each block.
+// It ends at a block that is not the next one of the request, and at the first error of the reader or of the callback.
+func receiveBlocks(reader io.Reader, TargetBlocks []protocol.BlockRange, callback func(data []byte, blockNumber uint64) (err error)) (height uint64, err error) {
+	if height, err = protocol.BlockTransferReadHeight(reader); err != nil {
+		return 0, err
+	}
+
+	for _, target := range TargetBlocks {
+		for blockN := target.Offset; blockN < height && blockN-target.Offset < target.Limit; blockN++ {
+			data, blockNumber, err := protocol.BlockTransferReadBlock(reader, blockchain.MaxBlockSize)
+			if err != nil {
+				return height, err
+			} else if blockNumber != blockN {
+				return height, errors.New("invalid returned block number")
+			}
+
+			if err = callback(data, blockNumber); err != nil {
+				return height, err
+			}
 		}
 	}
 
-	return false
+	return height, nil
 }
 
 type BlockTransferStats struct {
-	BlockchainPublicKey ed25519.PublicKey      // Target blockchain
+	BlockchainPublicKey ed25519.PublicKey     // Target blockchain
 	Direction           int                   // Direction of the data transfer
-	LimitBlockCount     uint64                // Max count of blocks to be transferred
-	MaxBlockSize        uint64                // Max single block size to transfer
 	TargetBlocks        []protocol.BlockRange // List of blocks to transfer
 	UDTConn             *udt.UDTSocket        // Underlying UDT connection
 }
