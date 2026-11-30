@@ -170,7 +170,7 @@ func TestRelayPacket(t *testing.T) {
 }
 
 // TestRelayLayout checks the payload layout: Peer ID of the other peer (32), flags (1), embedded packet. The relay sets the FORWARDED flag, bit 0 of the flags.
-// The other bits are ignored.
+// Bit 1 is the LITE flag and bit 2 the FILE flag. The flags are decoded as they are received.
 func TestRelayLayout(t *testing.T) {
 	sender := generateKeyPair(t)
 	relay := generateKeyPair(t)
@@ -182,7 +182,7 @@ func TestRelayLayout(t *testing.T) {
 	}
 
 	// The original sender names the end receiver.
-	payload, err := EncodeRelay(embedded, target.PublicKey, false)
+	payload, err := EncodeRelay(embedded, target.PublicKey, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,7 +198,7 @@ func TestRelayLayout(t *testing.T) {
 	}
 
 	// The relay sets the FORWARDED flag, names the original sender and forwards the embedded packet unchanged. The end receiver decrypts it.
-	payload, err = EncodeRelay(msg.EmbeddedPacketRaw, msg.SenderPublicKey, true)
+	payload, err = EncodeRelay(msg.EmbeddedPacketRaw, msg.SenderPublicKey, msg.Flags|RelayFlagForwarded)
 	if err != nil {
 		t.Fatal(err)
 	} else if payload[32] != 1 {
@@ -215,14 +215,22 @@ func TestRelayLayout(t *testing.T) {
 		t.Fatal("embedded packet mismatch")
 	}
 
-	// Bits 1-7 of the flags are ignored.
+	// Each flag is its bit of the flags byte. The byte is encoded as given and decoded as received.
 	for _, test := range []struct {
-		flags     byte
-		forwarded bool
-	}{{0xFE, false}, {0xFF, true}, {0x80, false}, {0x81, true}} {
-		payload[32] = test.flags
-		if msg, err = DecodeRelay(&MessageRaw{PacketRaw: PacketRaw{Command: CommandRelay, Payload: payload}}); err != nil || msg.Forwarded != test.forwarded || !bytes.Equal(msg.EmbeddedPacketRaw, embedded) {
-			t.Fatalf("flags %#x: decoded as forwarded %t, expected %t: %v", test.flags, msg != nil && msg.Forwarded, test.forwarded, err)
+		flags                 byte
+		forwarded, lite, file bool
+	}{{0, false, false, false}, {1, true, false, false}, {2, false, true, false}, {4, false, false, true}, {6, false, true, true}, {7, true, true, true}, {0xF8, false, false, false}, {0x81, true, false, false}, {0xFF, true, true, true}} {
+		if payload, err = EncodeRelay(embedded, target.PublicKey, test.flags); err != nil {
+			t.Fatal(err)
+		} else if payload[32] != test.flags || !bytes.Equal(payload[0:32], target.PublicKey) || !bytes.Equal(payload[33:], embedded) {
+			t.Fatalf("flags %#x: encoded as %#x, or Peer ID or embedded packet at wrong offset", test.flags, payload[32])
+		}
+
+		msg, err = DecodeRelay(&MessageRaw{PacketRaw: PacketRaw{Command: CommandRelay, Payload: payload}})
+		if err != nil {
+			t.Fatalf("flags %#x: %v", test.flags, err)
+		} else if msg.Flags != test.flags || msg.Forwarded != test.forwarded || msg.Lite != test.lite || msg.File != test.file || !bytes.Equal(msg.EmbeddedPacketRaw, embedded) {
+			t.Fatalf("flags %#x: decoded as flags %#x, FORWARDED %t, LITE %t, FILE %t", test.flags, msg.Flags, msg.Forwarded, msg.Lite, msg.File)
 		}
 	}
 
@@ -231,13 +239,13 @@ func TestRelayLayout(t *testing.T) {
 	if _, err := DecodeRelay(&MessageRaw{PacketRaw: PacketRaw{Command: CommandRelay, Payload: payload[:short]}}); err == nil {
 		t.Fatalf("payload of %d bytes accepted", short)
 	}
-	if _, err := EncodeRelay(embedded[:PacketLengthMinRelay-1], target.PublicKey, false); err == nil {
+	if _, err := EncodeRelay(embedded[:PacketLengthMinRelay-1], target.PublicKey, 0); err == nil {
 		t.Fatal("embedded packet below the minimum size encoded")
 	}
-	if _, err := EncodeRelay(embedded, target.PublicKey[:31], false); err == nil {
+	if _, err := EncodeRelay(embedded, target.PublicKey[:31], 0); err == nil {
 		t.Fatal("invalid Peer ID encoded")
 	}
-	if _, err := EncodeRelay(make([]byte, udpMaxPacketSize), target.PublicKey, false); err == nil {
+	if _, err := EncodeRelay(make([]byte, udpMaxPacketSize), target.PublicKey, 0); err == nil {
 		t.Fatal("embedded packet above the maximum size encoded")
 	}
 }

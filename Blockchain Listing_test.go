@@ -26,7 +26,7 @@ import (
 func testListingBackend(t *testing.T, height int) (backend *Backend) {
 	self, selfPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
 
-	backend = &Backend{peerPublicKey: self, peerPrivateKey: selfPrivateKey, UserBlockchain: testBlockchain(t, selfPrivateKey, height), networks: &Networks{}}
+	backend = &Backend{peerPublicKey: self, peerPrivateKey: selfPrivateKey, UserBlockchain: testBlockchain(t, selfPrivateKey, height), networks: &Networks{}, Config: &Config{}}
 	backend.initFilters()
 	backend.nodesDHT = dht.NewDHT(&dht.Node{ID: self}, 256, bucketSize, alpha, beta, gamma)
 

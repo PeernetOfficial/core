@@ -69,7 +69,7 @@ func (backend *Backend) storedBlocks(publicKey ed25519.PublicKey, version uint64
 
 // startBlockTransfer starts the transfer of blocks of a blockchain of the given height. read returns the block with the number.
 func (peer *PeerInfo) startBlockTransfer(BlockchainPublicKey ed25519.PublicKey, height uint64, read func(blockNumber uint64) (raw []byte, found bool), TargetBlocks []protocol.BlockRange, liteID protocol.LiteID) (err error) {
-	virtualConn := newVirtualPacketConn(peer)
+	virtualConn := newVirtualPacketConn(peer, false)
 	virtualConn.Stats = &BlockTransferStats{BlockchainPublicKey: BlockchainPublicKey, Direction: DirectionOut, TargetBlocks: TargetBlocks}
 
 	// Use the Lite ID indicated by the remote peer. A request with a Lite ID that is in use is ignored.
@@ -80,7 +80,7 @@ func (peer *PeerInfo) startBlockTransfer(BlockchainPublicKey ed25519.PublicKey, 
 	}
 
 	udtConfig := udt.DefaultConfig()
-	udtConfig.MaxPacketSize = protocol.TransferMaxEmbedSizeLite
+	udtConfig.MaxPacketSize = peer.transferMaxPacketSize()
 	udtConfig.MaxFlowWinSize = maxFlowWinSize
 
 	// start UDT sender
@@ -123,7 +123,7 @@ func sendBlocks(writer io.Writer, read func(blockNumber uint64) (raw []byte, fou
 // The peer sends the height of the blockchain that it stores, followed by the requested blocks below that height, in the order of the request. See BlockDownload for reading them.
 // The caller must call udtConn.Close() when done. Do not use any of the closing functions of virtualConn.
 func (peer *PeerInfo) BlockTransferRequest(BlockchainPublicKey ed25519.PublicKey, BlockchainVersion uint64, TargetBlocks []protocol.BlockRange) (udtConn *udt.UDTSocket, virtualConn *VirtualPacketConn, err error) {
-	virtualConn = newVirtualPacketConn(peer)
+	virtualConn = newVirtualPacketConn(peer, false)
 	virtualConn.Stats = &BlockTransferStats{BlockchainPublicKey: BlockchainPublicKey, Direction: DirectionIn, TargetBlocks: TargetBlocks}
 
 	// New Lite ID. The transfer is terminated if the first lite packet does not appear within transferTimeoutFirst.
@@ -135,7 +135,7 @@ func (peer *PeerInfo) BlockTransferRequest(BlockchainPublicKey ed25519.PublicKey
 	virtualConn.liteID = liteID.ID
 
 	udtConfig := udt.DefaultConfig()
-	udtConfig.MaxPacketSize = protocol.TransferMaxEmbedSizeLite
+	udtConfig.MaxPacketSize = peer.transferMaxPacketSize()
 	udtConfig.MaxFlowWinSize = maxFlowWinSize
 
 	// start UDT receiver

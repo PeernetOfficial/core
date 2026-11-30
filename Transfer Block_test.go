@@ -32,7 +32,6 @@ func testBackendLive(t *testing.T, height int) (backend *Backend, network *Netwo
 	backend.UserBlockchain = testBlockchain(t, backend.peerPrivateKey, height)
 	backend.networks.rawPacketsIncoming = make(chan networkWire, 1000)
 	backend.networks.litePacketsIncoming = make(chan networkWire, 1000)
-	backend.networks.LiteRouter = protocol.NewLiteRouter()
 
 	t.Cleanup(func() {
 		network.isTerminated = true

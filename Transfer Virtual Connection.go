@@ -26,6 +26,9 @@ type VirtualPacketConn struct {
 	// Lite ID identifies the lite packets of the transfer. It is valid only for the duration of the transfer.
 	liteID protocol.LiteID
 
+	// isFile is whether it is a file transfer. Otherwise it is a block transfer.
+	isFile bool
+
 	// data channel
 	incomingData chan []byte
 	outgoingData chan []byte
@@ -38,9 +41,11 @@ type VirtualPacketConn struct {
 }
 
 // newVirtualPacketConn creates a new virtual connection (both incoming and outgoing). The transfer counts as running with the peer until the connection is terminated.
-func newVirtualPacketConn(peer *PeerInfo) (v *VirtualPacketConn) {
+// isFile is whether it is a file transfer; otherwise it is a block transfer.
+func newVirtualPacketConn(peer *PeerInfo, isFile bool) (v *VirtualPacketConn) {
 	v = &VirtualPacketConn{
 		Peer:              peer,
+		isFile:            isFile,
 		incomingData:      make(chan []byte, 512),
 		outgoingData:      make(chan []byte),
 		terminationSignal: make(chan struct{}),
@@ -58,7 +63,7 @@ func (v *VirtualPacketConn) writeForward() {
 	for {
 		select {
 		case data := <-v.outgoingData:
-			v.Peer.sendLiteData(data, v.liteID)
+			v.Peer.sendLiteData(data, v.liteID, v.isFile)
 
 		case <-v.terminationSignal:
 			return

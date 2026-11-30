@@ -404,6 +404,9 @@ func (backend *Backend) FeatureSupport() (feature byte) {
 	if backend.networks.countListen6 > 0 {
 		feature |= 1 << protocol.FeatureIPv6Listen
 	}
+	if backend.Config.RelayFile {
+		feature |= 1 << protocol.FeatureRelayFile
+	}
 	return feature
 }
 

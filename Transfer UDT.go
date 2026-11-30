@@ -28,6 +28,16 @@ var transferTimeoutFirst = time.Second * 10
 // The actual used number will be negotiated through the UDT handshake and must be a minimum of 32.
 const maxFlowWinSize = 64
 
+// transferMaxPacketSize returns the max size of the data of the transfer protocol in a lite packet to the peer.
+// A lite packet to a peer that is reached via a relay is embedded in a relay message.
+func (peer *PeerInfo) transferMaxPacketSize() uint {
+	if peer.relayPeer != nil {
+		return protocol.TransferMaxEmbedSizeLiteRelay
+	}
+
+	return protocol.TransferMaxEmbedSizeLite
+}
+
 // startFileTransferUDT starts a file transfer from the local warehouse to the remote peer.
 // It creates a virtual UDT client to transfer data to a remote peer. Counterintuitively, this will be the "file server" peer.
 func (peer *PeerInfo) startFileTransferUDT(hash []byte, fileSize uint64, offset, limit uint64, liteID protocol.LiteID) (err error) {
@@ -39,7 +49,7 @@ func (peer *PeerInfo) startFileTransferUDT(hash []byte, fileSize uint64, offset,
 		limit = fileSize - offset
 	}
 
-	virtualConn := newVirtualPacketConn(peer)
+	virtualConn := newVirtualPacketConn(peer, true)
 	virtualConn.Stats = &FileTransferStats{Hash: hash, Direction: DirectionOut, FileSize: fileSize, Offset: offset, Limit: limit}
 
 	// Use the Lite ID indicated by the remote peer. A request with a Lite ID that is in use is ignored.
@@ -50,7 +60,7 @@ func (peer *PeerInfo) startFileTransferUDT(hash []byte, fileSize uint64, offset,
 	}
 
 	udtConfig := udt.DefaultConfig()
-	udtConfig.MaxPacketSize = protocol.TransferMaxEmbedSizeLite
+	udtConfig.MaxPacketSize = peer.transferMaxPacketSize()
 	udtConfig.MaxFlowWinSize = maxFlowWinSize
 
 	// start UDT sender
@@ -74,8 +84,13 @@ func (peer *PeerInfo) startFileTransferUDT(hash []byte, fileSize uint64, offset,
 // FileTransferRequestUDT creates a UDT server listening for incoming data transfer via the lite protocol and requests a file transfer from a remote peer.
 // The caller must call udtConn.Close() when done. Do not use any of the closing functions of virtualConn.
 // Limit is optional. 0 means the entire file.
+// A peer that is reached via a relay is requested via that relay. It fails if the relay does not set RELAY_FILE in its feature bit array.
 func (peer *PeerInfo) FileTransferRequestUDT(hash []byte, offset, limit uint64) (udtConn *udt.UDTSocket, virtualConn *VirtualPacketConn, err error) {
-	virtualConn = newVirtualPacketConn(peer)
+	if peer.relayPeer != nil && peer.relayPeer.Features&(1<<protocol.FeatureRelayFile) == 0 {
+		return nil, nil, errors.New("relay does not forward file transfers")
+	}
+
+	virtualConn = newVirtualPacketConn(peer, true)
 
 	// New Lite ID. The transfer is terminated if the first lite packet does not appear within transferTimeoutFirst.
 	liteID, err := peer.Backend.networks.LiteRouter.NewLiteID(peer.PublicKey, &peer.packetKeys, virtualConn, transferTimeoutFirst, transferTimeout, virtualConn.sequenceTerminate)
@@ -87,14 +102,18 @@ func (peer *PeerInfo) FileTransferRequestUDT(hash []byte, offset, limit uint64) 
 	virtualConn.Stats = &FileTransferStats{Hash: hash, Direction: DirectionIn, Offset: offset, Limit: limit}
 
 	udtConfig := udt.DefaultConfig()
-	udtConfig.MaxPacketSize = protocol.TransferMaxEmbedSizeLite
+	udtConfig.MaxPacketSize = peer.transferMaxPacketSize()
 	udtConfig.MaxFlowWinSize = maxFlowWinSize
 
 	// start UDT receiver
 	udtListener := udt.ListenUDT(udtConfig, virtualConn, virtualConn.incomingData, virtualConn.outgoingData, virtualConn.terminationSignal)
 
 	// request file transfer
-	peer.sendTransfer(protocol.TransferControlRequestStart, protocol.TransferProtocolUDT, hash, virtualConn.liteID, offset, limit, atomic.AddUint32(&peer.messageSequence, 1))
+	err = peer.sendTransfer(protocol.TransferControlRequestStart, protocol.TransferProtocolUDT, hash, virtualConn.liteID, offset, limit, atomic.AddUint32(&peer.messageSequence, 1))
+	if err != nil {
+		udtListener.Close()
+		return nil, nil, err
+	}
 
 	// accept the connection
 	udtConn, err = udtListener.Accept()

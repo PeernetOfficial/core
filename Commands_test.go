@@ -65,7 +65,7 @@ func testPeerConnections(t *testing.T, backend *Backend, ips ...string) (peer *P
 func TestAnnouncementResponseAddresses(t *testing.T) {
 	self, selfPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
 
-	backend := &Backend{peerPublicKey: self, peerPrivateKey: selfPrivateKey, UserBlockchain: testBlockchain(t, selfPrivateKey, 1), networks: &Networks{}}
+	backend := &Backend{peerPublicKey: self, peerPrivateKey: selfPrivateKey, UserBlockchain: testBlockchain(t, selfPrivateKey, 1), networks: &Networks{}, Config: &Config{}}
 	backend.initFilters()
 	backend.nodesDHT = dht.NewDHT(&dht.Node{ID: self}, 256, bucketSize, alpha, beta, gamma)
 
@@ -184,7 +184,7 @@ func TestAnnouncementResponseAddresses(t *testing.T) {
 func TestAnnouncementResponseBlockchain(t *testing.T) {
 	self, selfPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
 
-	backend := &Backend{peerPublicKey: self, peerPrivateKey: selfPrivateKey, UserBlockchain: testBlockchain(t, selfPrivateKey, 1), networks: &Networks{}}
+	backend := &Backend{peerPublicKey: self, peerPrivateKey: selfPrivateKey, UserBlockchain: testBlockchain(t, selfPrivateKey, 1), networks: &Networks{}, Config: &Config{}}
 	backend.initFilters()
 
 	var records []protocol.ResponseRecord
@@ -289,7 +289,7 @@ func TestAnnouncementResponseBlockchainHeight(t *testing.T) {
 	for _, height := range []int{0, 1, 3} {
 		self, selfPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
 
-		backend := &Backend{peerPublicKey: self, peerPrivateKey: selfPrivateKey, UserBlockchain: testBlockchain(t, selfPrivateKey, height), networks: &Networks{}}
+		backend := &Backend{peerPublicKey: self, peerPrivateKey: selfPrivateKey, UserBlockchain: testBlockchain(t, selfPrivateKey, height), networks: &Networks{}, Config: &Config{}}
 		backend.initFilters()
 		backend.nodesDHT = dht.NewDHT(&dht.Node{ID: self}, 256, bucketSize, alpha, beta, gamma)
 
@@ -331,7 +331,7 @@ func TestAnnouncementResponseBlockchainHeight(t *testing.T) {
 func TestAnnouncementStoreNoResponse(t *testing.T) {
 	self, _, _ := ed25519.GenerateKey(rand.Reader)
 
-	backend := &Backend{peerPublicKey: self, UserBlockchain: &blockchain.Blockchain{}, networks: &Networks{}}
+	backend := &Backend{peerPublicKey: self, UserBlockchain: &blockchain.Blockchain{}, networks: &Networks{}, Config: &Config{}}
 	backend.initFilters()
 	backend.nodesDHT = dht.NewDHT(&dht.Node{ID: self}, 256, bucketSize, alpha, beta, gamma)
 
@@ -374,7 +374,7 @@ func TestAnnouncementStoreNoResponse(t *testing.T) {
 func TestStoreBlockchainValid(t *testing.T) {
 	self, _, _ := ed25519.GenerateKey(rand.Reader)
 
-	backend := &Backend{peerPublicKey: self, UserBlockchain: &blockchain.Blockchain{}, networks: &Networks{}}
+	backend := &Backend{peerPublicKey: self, UserBlockchain: &blockchain.Blockchain{}, networks: &Networks{}, Config: &Config{}}
 	backend.initFilters()
 	backend.nodesDHT = dht.NewDHT(&dht.Node{ID: self}, 256, bucketSize, alpha, beta, gamma)
 

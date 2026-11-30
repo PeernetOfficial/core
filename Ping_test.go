@@ -178,7 +178,7 @@ func TestPingAllActivePassive(t *testing.T) {
 	}
 
 	// While a transfer runs, the passive peer is an active one and is pinged. It is not in the routing table.
-	transfer := newVirtualPacketConn(peerPassive)
+	transfer := newVirtualPacketConn(peerPassive, false)
 
 	if !peerPassive.IsActive() || inRoutingTable(peerPassive) {
 		t.Fatalf("peer with transfer: active %t, in routing table %t", peerPassive.IsActive(), inRoutingTable(peerPassive))
