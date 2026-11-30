@@ -84,7 +84,12 @@ func (peer *PeerInfo) startFileTransferUDT(hash []byte, fileSize uint64, offset,
 // FileTransferRequestUDT creates a UDT server listening for incoming data transfer via the lite protocol and requests a file transfer from a remote peer.
 // The caller must call udtConn.Close() when done. Do not use any of the closing functions of virtualConn.
 // Limit is optional. 0 means the entire file.
+// A peer that is reached via a relay is requested via that relay. It fails if the relay does not set RELAY_FILE in its feature bit array.
 func (peer *PeerInfo) FileTransferRequestUDT(hash []byte, offset, limit uint64) (udtConn *udt.UDTSocket, virtualConn *VirtualPacketConn, err error) {
+	if peer.relayPeer != nil && peer.relayPeer.Features&(1<<protocol.FeatureRelayFile) == 0 {
+		return nil, nil, errors.New("relay does not forward file transfers")
+	}
+
 	virtualConn = newVirtualPacketConn(peer, true)
 
 	// New Lite ID. The transfer is terminated if the first lite packet does not appear within transferTimeoutFirst.
@@ -104,7 +109,11 @@ func (peer *PeerInfo) FileTransferRequestUDT(hash []byte, offset, limit uint64) 
 	udtListener := udt.ListenUDT(udtConfig, virtualConn, virtualConn.incomingData, virtualConn.outgoingData, virtualConn.terminationSignal)
 
 	// request file transfer
-	peer.sendTransfer(protocol.TransferControlRequestStart, protocol.TransferProtocolUDT, hash, virtualConn.liteID, offset, limit, atomic.AddUint32(&peer.messageSequence, 1))
+	err = peer.sendTransfer(protocol.TransferControlRequestStart, protocol.TransferProtocolUDT, hash, virtualConn.liteID, offset, limit, atomic.AddUint32(&peer.messageSequence, 1))
+	if err != nil {
+		udtListener.Close()
+		return nil, nil, err
+	}
 
 	// accept the connection
 	udtConn, err = udtListener.Accept()

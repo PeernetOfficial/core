@@ -116,11 +116,18 @@ func (peer *PeerInfo) sendTraverse(packet *protocol.PacketRaw, receiverEnd ed255
 	return peer.send(raw)
 }
 
-// sendRelay sends a packet to the end receiver in a relay message via the peer, which is the relay. The packet must be an Announcement or a Response.
+// sendRelay sends a packet to the end receiver in a relay message via the peer, which is the relay. The packet must be an Announcement, a Response, a Get Block or a Transfer message.
 // The embedded packet is encrypted for the end receiver, with the Peer ID of the relay followed by the command number of the Relay message as additional authenticated data.
+// The relay message has the FILE flag if the packet is a Transfer message.
 func (peer *PeerInfo) sendRelay(packet *protocol.PacketRaw, receiverEnd ed25519.PublicKey) (err error) {
-	if packet.Command != protocol.CommandAnnouncement && packet.Command != protocol.CommandResponse {
-		return errors.New("relay: packet is not an Announcement or a Response")
+	var flags uint8
+
+	switch packet.Command {
+	case protocol.CommandAnnouncement, protocol.CommandResponse, protocol.CommandGetBlock:
+	case protocol.CommandTransfer:
+		flags = protocol.RelayFlagFile
+	default:
+		return errors.New("relay: packet is not an Announcement, a Response, a Get Block or a Transfer message")
 	}
 
 	packet.Protocol = protocol.ProtocolVersion
@@ -130,7 +137,7 @@ func (peer *PeerInfo) sendRelay(packet *protocol.PacketRaw, receiverEnd ed25519.
 		return err
 	}
 
-	packetRaw, err := protocol.EncodeRelay(embeddedPacketRaw, receiverEnd, 0)
+	packetRaw, err := protocol.EncodeRelay(embeddedPacketRaw, receiverEnd, flags)
 	if err != nil {
 		return err
 	}

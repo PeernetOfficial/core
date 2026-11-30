@@ -412,8 +412,8 @@ func TestRelayReceiveResponse(t *testing.T) {
 	}
 }
 
-// TestSendRelay checks the packets to a virtual peer that is reached via a relay: an Announcement and a Response are sent in a Relay message to the relay, which names the end receiver.
-// Other messages are not sent.
+// TestSendRelay checks the packets to a virtual peer that is reached via a relay: an Announcement, a Response, a Get Block and a Transfer message are sent in a Relay message to the relay, which names the end receiver.
+// The Relay message with a Transfer message has the FILE flag. Other messages are not sent.
 func TestSendRelay(t *testing.T) {
 	backend, network := testBackendLoopback(t)
 	out := testWatchRelay(t, backend)
@@ -475,6 +475,32 @@ func TestSendRelay(t *testing.T) {
 	}
 	if decoded := embedded("Response"); decoded.Command != protocol.CommandResponse || decoded.Sequence != 12345 {
 		t.Errorf("Response: embedded packet has command %d sequence %d", decoded.Command, decoded.Sequence)
+	}
+
+	// A Get Block and a Transfer message, each with every control. The Relay message with a Transfer message has the FILE flag.
+	var liteID protocol.LiteID
+	rand.Read(liteID[:])
+
+	for control := uint8(0); control <= 2; control++ {
+		if err := virtual.sendGetBlock(control, keyPeer, liteID, 0, []protocol.BlockRange{{Offset: 0, Limit: 1}}, 100+uint32(control)); err != nil {
+			t.Fatalf("Get Block with control %d: %v", control, err)
+		} else if len(out.relays) != 1 || out.relays[0].Flags != 0 {
+			t.Fatalf("Get Block with control %d: %d Relay messages sent, expected 1 without a flag", control, len(out.relays))
+		}
+		decoded := embedded("Get Block")
+		if msg, err := protocol.DecodeGetBlock(&protocol.MessageRaw{PacketRaw: *decoded}); err != nil || decoded.Command != protocol.CommandGetBlock || decoded.Sequence != 100+uint32(control) || msg.Control != control || msg.LiteID != liteID {
+			t.Errorf("Get Block with control %d: embedded packet has command %d sequence %d: %v", control, decoded.Command, decoded.Sequence, err)
+		}
+
+		if err := virtual.sendTransfer(control, protocol.TransferProtocolUDT, make([]byte, protocol.HashSize), liteID, 0, 0, 200+uint32(control)); err != nil {
+			t.Fatalf("Transfer with control %d: %v", control, err)
+		} else if len(out.relays) != 1 || out.relays[0].Flags != protocol.RelayFlagFile {
+			t.Fatalf("Transfer with control %d: %d Relay messages sent, expected 1 with the FILE flag", control, len(out.relays))
+		}
+		decoded = embedded("Transfer")
+		if msg, err := protocol.DecodeTransfer(&protocol.MessageRaw{PacketRaw: *decoded}); err != nil || decoded.Command != protocol.CommandTransfer || decoded.Sequence != 200+uint32(control) || msg.Control != control || msg.LiteID != liteID {
+			t.Errorf("Transfer with control %d: embedded packet has command %d sequence %d: %v", control, decoded.Command, decoded.Sequence, err)
+		}
 	}
 
 	// Other messages are not sent via a relay.

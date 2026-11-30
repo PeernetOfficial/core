@@ -289,7 +289,7 @@ func (peerSource *PeerInfo) storing2Nodes(blockchainPublicKey ed25519.PublicKey,
 }
 
 // reportingPeer returns the peer as the one that forwards Traverse messages to the peers it reported.
-// It is nil if the peer is reached via a relay: only Announcement and Response messages are sent via a relay.
+// It is nil if the peer is reached via a relay.
 func (peer *PeerInfo) reportingPeer() *PeerInfo {
 	if peer.relayPeer != nil {
 		return nil
