@@ -19,7 +19,7 @@ import (
 )
 
 // TestFindNode checks the peer that FindNode returns. A peer of the peer list reports the peer searched for.
-// The peer searched for answers directly and is returned from the peer list, it answers without entering the peer list and is returned as reported, or it does not answer and is not found.
+// The peer searched for answers directly and is returned from the peer list, it answers via a relay without entering the peer list and is returned as it answered, or it does not answer and is not found.
 func TestFindNode(t *testing.T) {
 	for _, test := range []string{"answers directly", "answers via a relay", "does not answer"} {
 		backend, network := testBackendLoopback(t)
@@ -31,6 +31,7 @@ func TestFindNode(t *testing.T) {
 		publicKey, _, _ := ed25519.GenerateKey(rand.Reader)
 		address := &net.UDPAddr{IP: net.ParseIP("203.0.113.1"), Port: 112}
 		reported := &PeerInfo{Backend: backend, PublicKey: publicKey, isVirtual: true, targetAddresses: []*peerAddress{{IP: address.IP, Port: 112, PortInternal: 112}}}
+		relayed := &PeerInfo{Backend: backend, PublicKey: publicKey, isVirtual: true, relayPeer: reporter}
 
 		backend.nodesDHT.SendRequest = func(request *dht.InformationRequest) {
 			for _, node := range request.Nodes {
@@ -43,11 +44,13 @@ func TestFindNode(t *testing.T) {
 
 				case bytes.Equal(node.ID, publicKey):
 					// A direct answer adds the peer to the peer list before the response is handled.
+					// An answer via a relay is processed for the peer as it is reached via the relay.
 					if test == "answers directly" {
-						backend.PeerlistAdd(publicKey, &Connection{backend: backend, Network: network, Address: address, PortInternal: 112})
+						peer, _ := backend.PeerlistAdd(publicKey, &Connection{backend: backend, Network: network, Address: address, PortInternal: 112})
+						request.QueueResult(&dht.NodeMessage{SenderID: node.ID, SenderInfo: peer})
+					} else {
+						request.QueueResult(&dht.NodeMessage{SenderID: node.ID, SenderInfo: relayed})
 					}
-
-					request.QueueResult(&dht.NodeMessage{SenderID: node.ID})
 					request.Done()
 				}
 			}
@@ -64,8 +67,8 @@ func TestFindNode(t *testing.T) {
 				t.Errorf("peer %s: the peer of the peer list is not returned", test)
 			}
 		case "answers via a relay":
-			if peer != reported {
-				t.Errorf("peer %s: the reported peer is not returned", test)
+			if peer != relayed || peer.relayPeer != reporter {
+				t.Errorf("peer %s: the peer as it is reached via the relay is not returned", test)
 			}
 		case "does not answer":
 			if peer != nil {

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PeernetOfficial/core/dht"
 	"github.com/PeernetOfficial/core/protocol"
 	"github.com/PeernetOfficial/core/warehouse"
 )
@@ -344,6 +345,69 @@ func TestRelayReceiveRequest(t *testing.T) {
 			}
 		} else if answerMsg, err := protocol.DecodeTransfer(raw); err != nil || answerMsg.Control != protocol.TransferControlNotAvailable || answerMsg.LiteID != liteID {
 			t.Errorf("%s: the answer is not Not available with the Lite ID of the request: %v", test.name, err)
+		}
+	}
+}
+
+// TestRelayFindNode looks up a peer that answers via a relay only, through the packet workers of three backends on the loopback address.
+// The relay reports the peer with an address at which it does not answer. The Announcement is then sent in a Relay message, and the Response arrives through the relay.
+// FindNode returns the peer as it is reached via the relay, with the blockchain version and height of the Response. Blocks are downloaded from that peer.
+func TestRelayFindNode(t *testing.T) {
+	net := testRelayPeers(t, 3)
+	backendA, keyB := net.backendA, net.backendB.peerPublicKey
+
+	previous := recentContacts
+	recentContacts = make(map[[ed25519.PublicKeySize]byte]*recentContactInfo)
+	t.Cleanup(func() { recentContacts = previous })
+
+	// B as the relay reports it: at the address of a socket that nobody reads.
+	_, silent := testSocket(t)
+	reported := &PeerInfo{Backend: backendA, PublicKey: keyB, isVirtual: true, targetAddresses: []*peerAddress{{IP: silent.IP, Port: uint16(silent.Port), PortInternal: uint16(silent.Port)}}, traversePeer: net.relayAtA}
+
+	// The answer of the relay is set here: a peer does not report a peer that it is connected to via the loopback address. The request to B is sent as a peer sends it.
+	backendA.nodesDHT.SendRequest = func(request *dht.InformationRequest) {
+		for _, node := range request.Nodes {
+			if bytes.Equal(node.ID, net.relayAtA.PublicKey) {
+				request.QueueResult(&dht.NodeMessage{SenderID: node.ID, SenderInfo: net.relayAtA, Closest: []*dht.Node{{ID: keyB, Info: reported}}})
+				request.Done()
+			} else {
+				node.Info.(*PeerInfo).sendAnnouncementFindPeer(request)
+			}
+		}
+	}
+
+	var peer *PeerInfo
+	done := make(chan struct{})
+	go func() {
+		_, peer, _ = backendA.FindNode(keyB, 10*time.Second)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the lookup did not return within 15s")
+	}
+
+	if peer == nil {
+		t.Fatal("peer not found")
+	} else if peer == reported || !peer.IsVirtual() || peer.relayPeer != net.relayAtA {
+		t.Fatalf("the peer returned is not the peer as it is reached via the relay: as reported %t, virtual %t", peer == reported, peer.IsVirtual())
+	} else if _, height, version := net.backendB.UserBlockchain.Header(); peer.BlockchainHeight != height || height != 3 || peer.BlockchainVersion != version {
+		t.Errorf("blockchain of the peer returned: version %d, height %d, expected version %d, height %d", peer.BlockchainVersion, peer.BlockchainHeight, version, height)
+	}
+	if backendA.PeerlistLookup(keyB) != nil {
+		t.Error("B is in the peer list of A")
+	}
+
+	// The blockchain of the peer, in the version and up to the height that the peer returned reports.
+	blocks, height, err := testBlockDownload(t, "blocks of the peer", peer, peer.PublicKey, peer.BlockchainVersion, []protocol.BlockRange{{Offset: 0, Limit: peer.BlockchainHeight}}, 10*time.Second)
+	if err != nil || height != 3 || len(blocks) != 3 {
+		t.Fatalf("blocks of the peer: received height %d and %d blocks, expected 3 and 3: %v", height, len(blocks), err)
+	}
+	for n, block := range blocks {
+		if expected, _, _ := net.backendB.UserBlockchain.GetBlockRaw(uint64(n)); !bytes.Equal(block, expected) {
+			t.Errorf("block %d differs from the block of the peer", n)
 		}
 	}
 }

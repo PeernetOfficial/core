@@ -87,6 +87,8 @@ func (peer *PeerInfo) cmdRelayReceive(msg *protocol.MessageRelay) {
 				peerV.UserAgent = announce.UserAgent
 			}
 			peerV.Features = announce.Features
+			peerV.BlockchainHeight = announce.BlockchainHeight
+			peerV.BlockchainVersion = announce.BlockchainVersion
 
 			peer.Backend.Filters.MessageIn(peerV, raw, announce)
 
@@ -107,6 +109,8 @@ func (peer *PeerInfo) cmdRelayReceive(msg *protocol.MessageRelay) {
 				peerV.UserAgent = response.UserAgent
 			}
 			peerV.Features = response.Features
+			peerV.BlockchainHeight = response.BlockchainHeight
+			peerV.BlockchainVersion = response.BlockchainVersion
 
 			peer.Backend.Filters.MessageIn(peerV, raw, response)
 

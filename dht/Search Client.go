@@ -296,7 +296,14 @@ func (client *SearchClient) startSearch() {
 		// search for node and it answered?
 		if client.Action == ActionFindNode && result.Node != nil && bytes.Equal(result.SenderID, client.Key) {
 			client.LogStatus("search.startSearch", "result: sender %s: node found!\n", hex.EncodeToString(result.SenderID))
-			client.sendResult(&SearchResult{Key: client.Key, Action: client.Action, SenderID: result.SenderID, TargetNode: result.Node})
+
+			// The node is returned as it answered, if the sender is provided with the message.
+			target := result.Node
+			if result.SenderInfo != nil {
+				target = &Node{ID: result.Node.ID, LastSeen: result.Node.LastSeen, Info: result.SenderInfo}
+			}
+
+			client.sendResult(&SearchResult{Key: client.Key, Action: client.Action, SenderID: result.SenderID, TargetNode: target})
 			return true
 		}
 

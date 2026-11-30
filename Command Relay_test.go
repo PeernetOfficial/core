@@ -197,11 +197,24 @@ func TestRelayReceiveAnnouncement(t *testing.T) {
 	senderPublicKey, senderPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
 	senderKeyPair := testKeyPair(t, senderPrivateKey)
 
+	// The original sender as the request is processed for it.
+	var requester *PeerInfo
+	backend.Filters.IncomingRequest = func(peer *PeerInfo, RequestType int, Key []byte, Info interface{}) {
+		requester = peer
+	}
+
 	// The Relay message as the relay forwards it.
-	announcement := protocol.EncodeAnnouncement(true, &protocol.Requests{FindSelf: true}, 1<<protocol.FeatureIPv4Listen, 0, 0, "test")[0]
+	announcement := protocol.EncodeAnnouncement(true, &protocol.Requests{FindSelf: true}, 1<<protocol.FeatureIPv4Listen, 7, 5, "test")[0]
 	msg := testRelay(t, senderKeyPair, backend.peerPublicKey, relay.PublicKey, senderPublicKey, relay.PublicKey, protocol.CommandAnnouncement, 777, announcement)
 
 	relay.cmdRelay(testForwarded(msg))
+
+	// The original sender is a peer that is reached via the relay, with the blockchain height and version of its Announcement.
+	if requester == nil || !requester.PublicKey.Equal(senderPublicKey) || requester.relayPeer != relay {
+		t.Fatal("the request is not processed for the original sender as it is reached via the relay")
+	} else if requester.BlockchainHeight != 7 || requester.BlockchainVersion != 5 {
+		t.Errorf("blockchain of the original sender: height %d, version %d, expected 7 and 5", requester.BlockchainHeight, requester.BlockchainVersion)
+	}
 
 	if out.responses != 1 || len(out.relays) != 1 {
 		t.Fatalf("%d Responses and %d Relay messages sent, expected 1 and 1", out.responses, len(out.relays))
@@ -363,7 +376,7 @@ func TestRelayReceiveResponse(t *testing.T) {
 	reportedPublicKey, _, _ := ed25519.GenerateKey(rand.Reader)
 	reported := protocol.PeerRecord{PublicKey: reportedPublicKey, Features: 1 << protocol.FeatureIPv4Listen, IPv4: []protocol.PeerRecordAddress{{IP: net.ParseIP("203.0.113.7").To4(), Port: 1001, PortReportedInternal: 1001}}}
 
-	payloads, err := protocol.EncodeResponse(true, []protocol.ResponseRecord{{Type: protocol.ResponseAPeer, Key: key, Closest: []protocol.PeerRecord{reported}, IsLast: true}}, 1<<protocol.FeatureIPv4Listen, 0, 0, "test")
+	payloads, err := protocol.EncodeResponse(true, []protocol.ResponseRecord{{Type: protocol.ResponseAPeer, Key: key, Closest: []protocol.PeerRecord{reported}, IsLast: true}}, 1<<protocol.FeatureIPv4Listen, 7, 5, "test")
 	if err != nil || len(payloads) != 1 {
 		t.Fatalf("encoding response: %d messages, %v", len(payloads), err)
 	}
@@ -399,6 +412,13 @@ func TestRelayReceiveResponse(t *testing.T) {
 	}
 	if virtual := message.Closest[0].Info.(*PeerInfo); !virtual.isVirtual || virtual.traversePeer != nil || virtual.relayPeer != nil {
 		t.Error("the reported peer is not a virtual peer that is contacted directly, without Traverse message")
+	}
+
+	// The sender of the result is the original sender as it is reached via the relay, with the blockchain height and version of its Response.
+	if sender, ok := message.SenderInfo.(*PeerInfo); !ok || !sender.PublicKey.Equal(senderPublicKey) || !sender.isVirtual || sender.relayPeer != relay {
+		t.Error("the sender of the result is not the original sender as it is reached via the relay")
+	} else if sender.BlockchainHeight != 7 || sender.BlockchainVersion != 5 {
+		t.Errorf("blockchain of the sender of the result: height %d, version %d, expected 7 and 5", sender.BlockchainHeight, sender.BlockchainVersion)
 	}
 
 	// The same Relay message a second time: the sequence is no longer valid.

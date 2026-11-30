@@ -234,7 +234,7 @@ func (peer *PeerInfo) cmdResponse(msg *protocol.MessageResponse, connection *Con
 			// The type of the record is the one that answers the request.
 			switch {
 			case info.Action == dht.ActionFindNode && (record.Type == protocol.ResponseASelf || record.Type == protocol.ResponseAPeer):
-				info.QueueResult(&dht.NodeMessage{SenderID: peer.PublicKey, Closest: peer.records2Nodes(record.Closest, connection.IsLocal())})
+				info.QueueResult(&dht.NodeMessage{SenderID: peer.PublicKey, SenderInfo: peer, Closest: peer.records2Nodes(record.Closest, connection.IsLocal())})
 
 			case info.Action == dht.ActionFindBlockchain && record.Type == protocol.ResponseBBlockchain:
 				info.QueueResult(&dht.NodeMessage{SenderID: peer.PublicKey, Closest: peer.records2Nodes(record.Closest, connection.IsLocal()), Storing: peer.storing2Nodes(record.Key, record.Storing, connection.IsLocal())})

@@ -53,3 +53,38 @@ func testSearchTerminate(t *testing.T) {
 		t.Fatal("search for a node: second result")
 	}
 }
+
+// TestSearchNodeSender checks the node that a search for a node returns. It is the node as it was reported, with the Info of the report.
+// If the answer of the node provides the sender, the node is returned with the sender as Info.
+func TestSearchNodeSender(t *testing.T) {
+	for _, senderInfo := range []interface{}{nil, "as it answered"} {
+		target := &Node{ID: testID(t), Info: "as reported"}
+
+		dht := NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20)
+		dht.AddNode(&Node{ID: testID(t)})
+
+		dht.SendRequest = func(request *InformationRequest) {
+			for _, node := range request.Nodes {
+				if string(node.ID) == string(target.ID) {
+					request.QueueResult(&NodeMessage{SenderID: node.ID, SenderInfo: senderInfo})
+				} else {
+					request.QueueResult(&NodeMessage{SenderID: node.ID, Closest: []*Node{target}})
+				}
+			}
+			request.Done()
+		}
+
+		node, err := dht.FindNode(target.ID)
+		if err != nil || node == nil {
+			t.Fatalf("sender %v: node not found: %v", senderInfo, err)
+		}
+
+		expected := interface{}("as reported")
+		if senderInfo != nil {
+			expected = senderInfo
+		}
+		if string(node.ID) != string(target.ID) || node.Info != expected {
+			t.Errorf("sender %v: node %x with Info %v returned, expected the node searched for with Info %v", senderInfo, node.ID, node.Info, expected)
+		}
+	}
+}

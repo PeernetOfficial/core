@@ -157,7 +157,7 @@ func (backend *Backend) IsAmongClosest(publicKey ed25519.PublicKey, count int) b
 	return backend.nodesDHT.IsAmongClosest(count, publicKey)
 }
 
-// FindNode finds a peer via the DHT. A peer that is found answered the lookup. If it answered via a relay only, it is not in the peer list and the returned peer is a virtual one.
+// FindNode finds a peer via the DHT. A peer that is found answered the lookup. If it answered via a relay only, it is not in the peer list and the returned peer is a virtual one that is reached via that relay.
 func (backend *Backend) FindNode(publicKey ed25519.PublicKey, Timeout time.Duration) (node *dht.Node, peer *PeerInfo, err error) {
 	// first check if in the peer list
 	if peer = backend.PeerlistLookup(publicKey); peer != nil {

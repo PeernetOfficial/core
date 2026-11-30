@@ -123,10 +123,11 @@ func (n *shortList) GetUncontacted(count int, useCount bool) (Nodes []*Node) {
 
 // NodeMessage is a message sent by a node
 type NodeMessage struct {
-	SenderID []byte  // Sender of the message
-	Node     *Node   // Node of the information request that sent the message. Set when the message is queued.
-	Closest  []*Node // Closest nodes to the requested key
-	Storing  []*Node // ActionFindBlockchain: Nodes that store the blockchain of the requested key
+	SenderID   []byte      // Sender of the message
+	SenderInfo interface{} // Optional: the sender as it sent the message. A search for a node returns the node with it as Info.
+	Node       *Node       // Node of the information request that sent the message. Set when the message is queued.
+	Closest    []*Node     // Closest nodes to the requested key
+	Storing    []*Node     // ActionFindBlockchain: Nodes that store the blockchain of the requested key
 }
 
 // NodeFilterFunc is called to filter nodes based on the callers choice

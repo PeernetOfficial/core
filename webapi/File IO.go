@@ -239,8 +239,6 @@ func PeerConnectPublicKey(backend *core.Backend, publicKey ed25519.PublicKey, ti
 func FileStartReader(peer *core.PeerInfo, hash []byte, offset, limit uint64, cancelChan <-chan struct{}) (reader io.ReadCloser, fileSize, transferSize uint64, err error) {
 	if peer == nil {
 		return nil, 0, 0, errors.New("peer not provided")
-	} else if !peer.IsConnectionActive() {
-		return nil, 0, 0, errors.New("no valid connection to peer")
 	}
 
 	udtConn, virtualConn, err := peer.FileTransferRequestUDT(hash, offset, limit)
