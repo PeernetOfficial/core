@@ -22,7 +22,7 @@ import (
 func testTransfer(t *testing.T, peer *PeerInfo) (virtualConn *VirtualPacketConn, liteID protocol.LiteID) {
 	rand.Read(liteID[:])
 
-	virtualConn = newVirtualPacketConn(peer)
+	virtualConn = newVirtualPacketConn(peer, false)
 	virtualConn.liteID = liteID
 	if _, registered := peer.Backend.networks.LiteRouter.RegisterLiteID(liteID, peer.PublicKey, &peer.packetKeys, virtualConn, time.Minute, virtualConn.sequenceTerminate); !registered {
 		t.Fatal("Lite ID not registered")

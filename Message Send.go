@@ -153,8 +153,29 @@ func (peer *PeerInfo) sendRelayNoResponse(packet *protocol.PacketRaw, receiverEn
 	})
 }
 
-// sendLiteData sends data of the transfer protocol in a lite packet of the transfer with the Lite ID.
-func (peer *PeerInfo) sendLiteData(data []byte, liteID protocol.LiteID) (err error) {
+// sendLiteData sends data of the transfer protocol in a lite packet of the transfer with the Lite ID. isFile is whether it is a file transfer.
+// To a peer that is reached via a relay, the lite packet is sent in a relay message to the relay, with the LITE flag and for a file transfer the FILE flag.
+// It is encrypted for the peer, with the Lite ID followed by the Peer ID of the relay and the command number of the Relay message as additional authenticated data.
+func (peer *PeerInfo) sendLiteData(data []byte, liteID protocol.LiteID, isFile bool) (err error) {
+	if peer.relayPeer != nil {
+		embeddedPacketRaw, err := protocol.PacketLiteEncryptRelay(peer.Backend.peerKeyPair, peer.PublicKey, peer.relayPeer.PublicKey, liteID, data, &peer.packetKeys)
+		if err != nil {
+			return err
+		}
+
+		flags := uint8(protocol.RelayFlagLite)
+		if isFile {
+			flags |= protocol.RelayFlagFile
+		}
+
+		packetRaw, err := protocol.EncodeRelay(embeddedPacketRaw, peer.PublicKey, flags)
+		if err != nil {
+			return err
+		}
+
+		return peer.relayPeer.send(&protocol.PacketRaw{Command: protocol.CommandRelay, Payload: packetRaw})
+	}
+
 	raw, err := protocol.PacketLiteEncrypt(peer.Backend.peerKeyPair, peer.PublicKey, liteID, data, &peer.packetKeys)
 	if err != nil {
 		return err

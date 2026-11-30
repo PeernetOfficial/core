@@ -103,7 +103,7 @@ A valid store request that is received is kept as listing in memory for 24 hours
 
 ### MTU
 
-The default MTU is set to 1280 bytes (see `internetSafeMTU` constant). This value (and by extension the lower value `TransferMaxEmbedSizeLite` for the transfer of files and blocks) is chosen for safe transfer, not for highest performance. Different environments (IPv4, IPv6, Ethernet, Internet) have different smallest and common supported MTUs. MTU negotiation or detection is currently not implemented.
+The default MTU is set to 1280 bytes (see `internetSafeMTU` constant). This value (and by extension the lower values `TransferMaxEmbedSizeLite` for the transfer of files and blocks, and `TransferMaxEmbedSizeLiteRelay` for a transfer via a relay) is chosen for safe transfer, not for highest performance. Different environments (IPv4, IPv6, Ethernet, Internet) have different smallest and common supported MTUs. MTU negotiation or detection is currently not implemented.
 
 ### Network Listen
 

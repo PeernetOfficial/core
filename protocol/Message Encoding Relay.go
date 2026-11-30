@@ -10,6 +10,7 @@ Offset  Size   Info
 33      ?      Embedded packet. Its size follows from the size of the payload.
 
 The embedded packet has the packet structure without the sender's public key and without the randomized garbage, see PacketEncryptRelay.
+If the LITE flag is set it is a lite packet, see PacketLiteEncryptRelay.
 */
 
 package protocol
@@ -28,7 +29,7 @@ type MessageRelay struct {
 	Forwarded         bool              // FORWARDED: set by the relay. The receiver of a message with the flag is the end receiver.
 	Lite              bool              // LITE: the embedded packet is a lite packet.
 	File              bool              // FILE: the embedded packet belongs to a file transfer.
-	EmbeddedPacketRaw []byte            // Embedded packet. It is decrypted and verified with PacketDecryptRelay.
+	EmbeddedPacketRaw []byte            // Embedded packet. It is decrypted and verified with PacketDecryptRelay, a lite packet with PacketLiteDecryptRelay.
 }
 
 // relayPayloadHeaderSize is the size of the payload without the embedded packet: Peer ID of the other peer (32), flags (1).
@@ -62,7 +63,7 @@ func DecodeRelay(msg *MessageRaw) (result *MessageRelay, err error) {
 	return result, nil
 }
 
-// EncodeRelay encodes a relay message. The embedded packet is created with PacketEncryptRelay; a relay forwards the one it received.
+// EncodeRelay encodes a relay message. The embedded packet is created with PacketEncryptRelay, a lite packet with PacketLiteEncryptRelay; a relay forwards the one it received.
 // peer is the end receiver when sent to the relay, and the original sender when sent by the relay.
 // flags are the flags of the message. A relay passes the flags it received with the FORWARDED flag set.
 func EncodeRelay(embeddedPacketRaw []byte, peer ed25519.PublicKey, flags uint8) (packetRaw []byte, err error) {

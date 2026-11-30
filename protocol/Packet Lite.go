@@ -18,6 +18,10 @@ The data is encrypted and authenticated with ChaCha20-Poly1305 using the packet 
 The peer that requests a transfer chooses the Lite ID: 8 random bytes. It sends the Lite ID in the request, and both peers use it for the lite packets of that transfer.
 A receiver decrypts the 8 bytes at offset 12 of a packet. If they are a Lite ID it has in use, it decodes the packet as a lite packet with the packet key of the other peer of that transfer.
 If they are not, or if the authentication tag does not verify, it decodes the packet as a command packet.
+
+A lite packet embedded in a Relay message has the same structure; its receiver is the end receiver.
+Its additional authenticated data is the Lite ID followed by the Peer ID of the relay and the command number of the Relay message (1 byte).
+The end receiver decodes it with the packet key of the peer named in the Relay message, if the Lite ID is in use for a transfer with that peer.
 */
 
 package protocol
@@ -76,11 +80,37 @@ func PacketLiteEncrypt(sender *KeyPair, receiverPublicKey ed25519.PublicKey, id 
 		return nil, err
 	}
 
-	return packetLiteEncrypt(sender, receiverPublicKey, nonce, id, data, keys)
+	return packetLiteEncrypt(sender, receiverPublicKey, nil, nonce, id, data, keys)
 }
 
-// packetLiteEncrypt encrypts and authenticates a lite packet with the given nonce.
-func packetLiteEncrypt(sender *KeyPair, receiverPublicKey ed25519.PublicKey, nonce []byte, id LiteID, data []byte, keys *PacketKeys) (raw []byte, err error) {
+// PacketLiteEncryptRelay encrypts a lite packet to be embedded in a Relay message. receiverPublicKey is the end receiver.
+// The additional authenticated data is the Lite ID followed by the Peer ID of the relaying peer, which is the peer the Relay message is sent to, and the command number of the Relay message.
+// keys is the cache of the packet keys between the sender and the receiver. It may be nil.
+func PacketLiteEncryptRelay(sender *KeyPair, receiverPublicKey, relayPublicKey ed25519.PublicKey, id LiteID, data []byte, keys *PacketKeys) (raw []byte, err error) {
+	if len(relayPublicKey) != ed25519.PublicKeySize {
+		return nil, errors.New("lite packet: invalid relay peer ID")
+	}
+
+	nonce := make([]byte, packetNonceSize)
+	if _, err = cryptorand.Read(nonce); err != nil {
+		return nil, err
+	}
+
+	return packetLiteEncrypt(sender, receiverPublicKey, relayPublicKey, nonce, id, data, keys)
+}
+
+// packetLiteAdditionalData returns the additional authenticated data of a lite packet: the Lite ID.
+// For a lite packet embedded in a Relay message it is followed by the Peer ID of the relaying peer and the command number of the Relay message (1 byte). relayPublicKey is nil otherwise.
+func packetLiteAdditionalData(id LiteID, relayPublicKey ed25519.PublicKey) (additionalData []byte) {
+	if relayPublicKey == nil {
+		return id[:]
+	}
+
+	return append(id[:], embeddedAdditionalData(relayPublicKey, CommandRelay)...)
+}
+
+// packetLiteEncrypt encrypts and authenticates a lite packet with the given nonce. relayPublicKey is the relaying peer if the lite packet is embedded in a Relay message, otherwise nil.
+func packetLiteEncrypt(sender *KeyPair, receiverPublicKey, relayPublicKey ed25519.PublicKey, nonce []byte, id LiteID, data []byte, keys *PacketKeys) (raw []byte, err error) {
 	if sender == nil {
 		return nil, errors.New("invalid sender key pair")
 	}
@@ -103,13 +133,30 @@ func packetLiteEncrypt(sender *KeyPair, receiverPublicKey ed25519.PublicKey, non
 		return nil, err
 	}
 
-	return aead.Seal(raw, nonce, data, id[:]), nil
+	return aead.Seal(raw, nonce, data, packetLiteAdditionalData(id, relayPublicKey)), nil
 }
 
 // PacketLiteDecrypt decrypts a lite packet of the sender and verifies its authentication tag.
 // receiver is the key pair that the packet is encrypted for.
 // keys is the cache of the packet keys between the receiver and the sender. It may be nil.
 func PacketLiteDecrypt(raw []byte, receiver *KeyPair, senderPublicKey ed25519.PublicKey, keys *PacketKeys) (id LiteID, data []byte, err error) {
+	return packetLiteDecrypt(raw, receiver, senderPublicKey, nil, keys)
+}
+
+// PacketLiteDecryptRelay decrypts a lite packet embedded in a Relay message and verifies its authentication tag.
+// senderPublicKey is the sender of the lite packet: the Peer ID in the Relay message that the relaying peer sent.
+// The additional authenticated data is the Lite ID followed by the Peer ID of the relaying peer, which is the peer that sent the Relay message, and the command number of the Relay message.
+// keys is the cache of the packet keys between the receiver and the sender. It may be nil.
+func PacketLiteDecryptRelay(raw []byte, receiver *KeyPair, senderPublicKey, relayPublicKey ed25519.PublicKey, keys *PacketKeys) (id LiteID, data []byte, err error) {
+	if len(relayPublicKey) != ed25519.PublicKeySize {
+		return id, nil, errors.New("lite packet: invalid relay peer ID")
+	}
+
+	return packetLiteDecrypt(raw, receiver, senderPublicKey, relayPublicKey, keys)
+}
+
+// packetLiteDecrypt decrypts a lite packet and verifies its authentication tag. relayPublicKey is the relaying peer if the lite packet is embedded in a Relay message, otherwise nil.
+func packetLiteDecrypt(raw []byte, receiver *KeyPair, senderPublicKey, relayPublicKey ed25519.PublicKey, keys *PacketKeys) (id LiteID, data []byte, err error) {
 	if receiver == nil {
 		return id, nil, errors.New("invalid receiver key pair")
 	}
@@ -128,7 +175,7 @@ func PacketLiteDecrypt(raw []byte, receiver *KeyPair, senderPublicKey ed25519.Pu
 		return id, nil, err
 	}
 
-	if data, err = aead.Open(nil, raw[:packetNonceSize], raw[packetLiteOffsetData:], id[:]); err != nil {
+	if data, err = aead.Open(nil, raw[:packetNonceSize], raw[packetLiteOffsetData:], packetLiteAdditionalData(id, relayPublicKey)); err != nil {
 		return id, nil, errors.New("invalid authentication tag")
 	}
 
@@ -148,6 +195,21 @@ func (router *LiteRouter) IsPacketLite(raw []byte, receiverPublicKey ed25519.Pub
 // PacketLiteDecode decodes a lite packet. It identifies the transfer by the Lite ID and decrypts the packet with the packet key of the other peer of that transfer.
 // It fails if the Lite ID is not in use or if the authentication tag does not verify. The packet is then to be decoded as a command packet.
 func (router *LiteRouter) PacketLiteDecode(raw []byte, receiver *KeyPair) (packet *PacketLiteRaw, err error) {
+	return router.packetLiteDecode(raw, receiver, nil, nil)
+}
+
+// PacketLiteDecodeRelay decodes a lite packet embedded in a Relay message. senderPublicKey is the peer named in the Relay message and relayPublicKey the relaying peer that sent it.
+// It fails if the Lite ID is not in use for a transfer with the sender or if the authentication tag does not verify.
+func (router *LiteRouter) PacketLiteDecodeRelay(raw []byte, receiver *KeyPair, senderPublicKey, relayPublicKey ed25519.PublicKey) (packet *PacketLiteRaw, err error) {
+	if len(relayPublicKey) != ed25519.PublicKeySize {
+		return nil, errors.New("lite packet: invalid relay peer ID")
+	}
+
+	return router.packetLiteDecode(raw, receiver, senderPublicKey, relayPublicKey)
+}
+
+// packetLiteDecode decodes a lite packet. For one embedded in a Relay message, relayPublicKey is the relaying peer and senderPublicKey the peer named in the Relay message; both are nil otherwise.
+func (router *LiteRouter) packetLiteDecode(raw []byte, receiver *KeyPair, senderPublicKey, relayPublicKey ed25519.PublicKey) (packet *PacketLiteRaw, err error) {
 	if receiver == nil {
 		return nil, errors.New("invalid receiver key pair")
 	}
@@ -160,9 +222,11 @@ func (router *LiteRouter) PacketLiteDecode(raw []byte, receiver *KeyPair) (packe
 	session := router.LookupLiteID(id)
 	if session == nil {
 		return nil, errors.New("packet ID not found")
+	} else if relayPublicKey != nil && !session.PublicKey.Equal(senderPublicKey) {
+		return nil, errors.New("packet ID not in use with the peer")
 	}
 
-	_, data, err := PacketLiteDecrypt(raw, receiver, session.PublicKey, session.keys)
+	_, data, err := packetLiteDecrypt(raw, receiver, session.PublicKey, relayPublicKey, session.keys)
 	if err != nil {
 		return nil, err
 	}

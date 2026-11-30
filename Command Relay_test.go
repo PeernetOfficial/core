@@ -760,3 +760,140 @@ func TestSendRelayNoResponse(t *testing.T) {
 		t.Errorf("%d Traverse messages sent, expected at least 2", traverseCount)
 	}
 }
+
+// TestRelayLiteSend checks the lite packets of a transfer with a peer that is reached via a relay: each is sent in a Relay message to the relay, which names the peer.
+// The message has the LITE flag, and the FILE flag if it is a file transfer. The peer decrypts the lite packet with the Peer ID of the relay; it is not valid as a lite packet sent directly.
+func TestRelayLiteSend(t *testing.T) {
+	backend, network := testBackendLoopback(t)
+	out := testWatchRelay(t, backend)
+
+	relay, _, _ := testPeerSocket(t, backend, network)
+	targetPublicKey, targetPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
+	targetKeyPair := testKeyPair(t, targetPrivateKey)
+
+	virtual := &PeerInfo{Backend: backend, PublicKey: targetPublicKey, isVirtual: true, relayPeer: relay}
+	if size := virtual.transferMaxPacketSize(); size != 1095 {
+		t.Errorf("max data of a lite packet to a peer that is reached via a relay is %d, expected 1095", size)
+	}
+	if size := relay.transferMaxPacketSize(); size != 1196 {
+		t.Errorf("max data of a lite packet to a peer that is connected directly is %d, expected 1196", size)
+	}
+
+	_, liteID := testTransfer(t, virtual)
+
+	for _, test := range []struct {
+		name   string
+		isFile bool
+		flags  uint8
+		data   []byte
+	}{
+		{"block transfer", false, protocol.RelayFlagLite, []byte("data of a block transfer")},
+		{"file transfer", true, protocol.RelayFlagLite | protocol.RelayFlagFile, []byte("data of a file transfer")},
+		{"max data", false, protocol.RelayFlagLite, make([]byte, protocol.TransferMaxEmbedSizeLiteRelay)},
+	} {
+		out.reset()
+		if err := virtual.sendLiteData(test.data, liteID, test.isFile); err != nil {
+			t.Fatalf("%s: %v", test.name, err)
+		}
+
+		if len(out.relays) != 1 {
+			t.Fatalf("%s: %d Relay messages sent, expected 1", test.name, len(out.relays))
+		} else if !out.receivers[0].Equal(relay.PublicKey) || !out.relays[0].Peer.Equal(targetPublicKey) || out.relays[0].Flags != test.flags {
+			t.Fatalf("%s: the Relay message is not sent to the relay, does not name the peer or has the flags %#x, expected %#x", test.name, out.relays[0].Flags, test.flags)
+		}
+
+		embedded := out.relays[0].EmbeddedPacketRaw
+		if id, data, err := protocol.PacketLiteDecryptRelay(embedded, targetKeyPair, backend.peerPublicKey, relay.PublicKey, nil); err != nil || id != liteID || !bytes.Equal(data, test.data) {
+			t.Errorf("%s: lite packet decoded as Lite ID %s with %d bytes of data: %v", test.name, id, len(data), err)
+		}
+		if _, _, err := protocol.PacketLiteDecrypt(embedded, targetKeyPair, backend.peerPublicKey, nil); err == nil {
+			t.Errorf("%s: the lite packet is valid as one sent directly", test.name)
+		}
+	}
+}
+
+// TestRelayLiteReceive checks that the end receiver hands the data of a lite packet embedded in a Relay message with the LITE flag to the transfer,
+// if the Lite ID is in use for a transfer with the peer named in the message and the lite packet is one of that peer via the relay that sent the message.
+// The FILE flag has to be set for a file transfer and not set for a block transfer. Nothing is sent in return.
+func TestRelayLiteReceive(t *testing.T) {
+	backend, network := testBackendLoopback(t)
+	out := testWatchRelay(t, backend)
+
+	relay, _, _ := testPeerSocket(t, backend, network)
+	self := backend.peerPublicKey
+
+	senderPublicKey, senderPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
+	sender := testKeyPair(t, senderPrivateKey)
+	otherPublicKey, otherPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
+	other := testKeyPair(t, otherPrivateKey)
+
+	// A block transfer and a file transfer with the sender, which is reached via the relay.
+	virtual := &PeerInfo{Backend: backend, PublicKey: senderPublicKey, isVirtual: true, relayPeer: relay}
+	transferBlock, liteIDBlock := testTransfer(t, virtual)
+	transferFile, liteIDFile := testTransfer(t, virtual)
+	transferFile.isFile = true
+
+	var liteIDUnknown protocol.LiteID
+	rand.Read(liteIDUnknown[:])
+
+	data := []byte("data of the transfer protocol")
+
+	// lite returns a lite packet of the key pair for this peer with the Lite ID, embedded for the relay with the public key.
+	lite := func(keyPair *protocol.KeyPair, relayPublicKey ed25519.PublicKey, liteID protocol.LiteID) []byte {
+		raw, err := protocol.PacketLiteEncryptRelay(keyPair, self, relayPublicKey, liteID, data, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	direct, err := protocol.PacketLiteEncrypt(sender, self, liteIDBlock, data, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const flagsBlock, flagsFile = protocol.RelayFlagForwarded | protocol.RelayFlagLite, protocol.RelayFlagForwarded | protocol.RelayFlagLite | protocol.RelayFlagFile
+
+	// received returns whether the transfer received the data.
+	received := func(transfer *VirtualPacketConn) bool {
+		select {
+		case got := <-transfer.incomingData:
+			return bytes.Equal(got, data)
+		default:
+			return false
+		}
+	}
+
+	for _, test := range []struct {
+		name     string
+		embedded []byte
+		named    ed25519.PublicKey
+		flags    uint8
+		block    bool // whether the block transfer receives the data
+		file     bool // whether the file transfer receives the data
+	}{
+		{"block transfer", lite(sender, relay.PublicKey, liteIDBlock), senderPublicKey, flagsBlock, true, false},
+		{"file transfer", lite(sender, relay.PublicKey, liteIDFile), senderPublicKey, flagsFile, false, true},
+		{"block transfer, bits 3 to 7 of the flags", lite(sender, relay.PublicKey, liteIDBlock), senderPublicKey, flagsBlock | 0xF8, true, false},
+		{"block transfer with the FILE flag", lite(sender, relay.PublicKey, liteIDBlock), senderPublicKey, flagsFile, false, false},
+		{"file transfer without the FILE flag", lite(sender, relay.PublicKey, liteIDFile), senderPublicKey, flagsBlock, false, false},
+		{"without the LITE flag", lite(sender, relay.PublicKey, liteIDBlock), senderPublicKey, protocol.RelayFlagForwarded, false, false},
+		{"file transfer without the LITE flag", lite(sender, relay.PublicKey, liteIDFile), senderPublicKey, protocol.RelayFlagForwarded | protocol.RelayFlagFile, false, false},
+		{"without the FORWARDED flag", lite(sender, relay.PublicKey, liteIDBlock), senderPublicKey, protocol.RelayFlagLite, false, false},
+		{"lite packet built for another relay", lite(sender, otherPublicKey, liteIDBlock), senderPublicKey, flagsBlock, false, false},
+		{"lite packet as sent directly", direct, senderPublicKey, flagsBlock, false, false},
+		{"another peer is named", lite(sender, relay.PublicKey, liteIDBlock), otherPublicKey, flagsBlock, false, false},
+		{"lite packet of another peer that is named", lite(other, relay.PublicKey, liteIDBlock), otherPublicKey, flagsBlock, false, false},
+		{"lite packet of another peer, the peer of the transfer is named", lite(other, relay.PublicKey, liteIDBlock), senderPublicKey, flagsBlock, false, false},
+		{"Lite ID not in use", lite(sender, relay.PublicKey, liteIDUnknown), senderPublicKey, flagsBlock, false, false},
+	} {
+		out.reset()
+		relay.cmdRelay(testRelayFlags(t, test.embedded, test.named, relay.PublicKey, test.flags))
+
+		if block, file := received(transferBlock), received(transferFile); block != test.block || file != test.file {
+			t.Errorf("%s: data received by the block transfer %t, by the file transfer %t, expected %t and %t", test.name, block, file, test.block, test.file)
+		}
+		if len(out.relays) != 0 || out.responses != 0 {
+			t.Errorf("%s: %d Relay messages and %d Responses sent, expected none", test.name, len(out.relays), out.responses)
+		}
+	}
+}

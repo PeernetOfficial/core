@@ -85,6 +85,9 @@ func DecodeTransfer(msg *MessageRaw) (result *MessageTransfer, err error) {
 // The caller may send bigger payloads but may risk that data packets are simply dropped and never arrive. A MTU negotiation or detection could pimp that.
 const TransferMaxEmbedSizeLite = internetSafeMTU - PacketLiteLengthMin
 
+// TransferMaxEmbedSizeLiteRelay is the max size of the data of the transfer protocol in a lite packet that is embedded in a Relay message.
+const TransferMaxEmbedSizeLiteRelay = internetSafeMTU - PacketLengthMin - relayPayloadHeaderSize - PacketLiteLengthMin
+
 // EncodeTransfer encodes a transfer message. Offset and limit are used for TransferControlRequestStart.
 func EncodeTransfer(control, transferProtocol uint8, hash []byte, liteID LiteID, offset, limit uint64) (packetRaw []byte, err error) {
 	packetSize := transferPayloadHeaderSize

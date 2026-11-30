@@ -3,7 +3,7 @@ File Name:  Command Relay.go
 Copyright:  2026 Kleissner Ventures Ltd
 Author:     Peter Kleissner
 
-A Relay message carries an Announcement or a Response between 2 peers that cannot establish a direct connection.
+A Relay message carries an Announcement, a Response or a lite packet between 2 peers that cannot establish a direct connection.
 The relay sets the FORWARDED flag in the message it forwards. A peer that receives a Relay message with the flag is the end receiver. Otherwise it is the relay.
 
 For now the 2 peers keep no state about each other: a peer that is reached via a relay is not added to the peer list and the routing table, and it is not pinged.
@@ -56,10 +56,14 @@ func (peer *PeerInfo) cmdRelayForward(msg *protocol.MessageRelay) {
 
 // cmdRelayReceive handles the packet embedded in a relay message for this peer. peer is the relay that sent the message, the peer named in the message the original sender.
 // The embedded packet is encrypted for self, with the Peer ID of the relay followed by the command number of the Relay message as additional authenticated data.
-// It must be an Announcement or a Response, in a message without the LITE and the FILE flag. It is processed as if it were sent from the original sender directly.
+// It must be an Announcement or a Response, in a message without the FILE flag. It is processed as if it were sent from the original sender directly.
+// With the LITE flag the embedded packet is a lite packet, see cmdRelayReceiveLite.
 // The original sender is a virtual peer that is reached via the relay: a Response to it is sent in a relay message to the relay, see sendRelay.
 func (peer *PeerInfo) cmdRelayReceive(msg *protocol.MessageRelay) {
-	if msg.Lite || msg.File {
+	if msg.Lite {
+		peer.cmdRelayReceiveLite(msg)
+		return
+	} else if msg.File {
 		return
 	}
 
@@ -107,5 +111,20 @@ func (peer *PeerInfo) cmdRelayReceive(msg *protocol.MessageRelay) {
 
 			peerV.cmdResponse(response, nil)
 		}
+	}
+}
+
+// cmdRelayReceiveLite handles the lite packet embedded in a relay message for this peer. peer is the relay that sent the message, the peer named in the message the original sender.
+// The lite packet is decoded with the packet key of the original sender if its Lite ID is in use for a transfer with that peer.
+// Its additional authenticated data is the Lite ID followed by the Peer ID of the relay and the command number of the Relay message.
+// The FILE flag of the message is set for a file transfer and not set for a block transfer; the message is dropped otherwise.
+func (peer *PeerInfo) cmdRelayReceiveLite(msg *protocol.MessageRelay) {
+	packet, err := peer.Backend.networks.LiteRouter.PacketLiteDecodeRelay(msg.EmbeddedPacketRaw, peer.Backend.peerKeyPair, msg.Peer, peer.PublicKey)
+	if err != nil {
+		return
+	}
+
+	if v, ok := packet.Session.Data.(*VirtualPacketConn); ok && v.isFile == msg.File {
+		v.receiveData(packet.Payload)
 	}
 }

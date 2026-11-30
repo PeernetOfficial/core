@@ -40,7 +40,7 @@ func TestPacketLiteVector(t *testing.T) {
 	} {
 		vector := fromHex(t, test.vector)
 
-		raw, err := packetLiteEncrypt(sender, receiver.PublicKey, nonce, id, []byte(test.data), nil)
+		raw, err := packetLiteEncrypt(sender, receiver.PublicKey, nil, nonce, id, []byte(test.data), nil)
 		if err != nil {
 			t.Fatal(err)
 		} else if !bytes.Equal(raw, vector) {
@@ -347,5 +347,180 @@ func TestLiteRouterExpiry(t *testing.T) {
 		if count := expired[n].Load(); count != expectExpired {
 			t.Errorf("Lite ID %d: expiration called %d times, expected %d", n, count, expectExpired)
 		}
+	}
+}
+
+// TestPacketLiteRelayVector checks the bytes of a lite packet embedded in a Relay message against a test vector that was created independently from the whitepaper.
+// It has the structure of a lite packet; its additional authenticated data is the Lite ID followed by the Peer ID of the relay and the command number of the Relay message.
+// The data of the transfer protocol in it is at most 1095 bytes: the Relay message with it is then a packet of 1232 bytes.
+func TestPacketLiteRelayVector(t *testing.T) {
+	sender := newKeyPair(t, ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, 32)))
+	receiver := newKeyPair(t, ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, 32)))
+	relay := newKeyPair(t, ed25519.NewKeyFromSeed(bytes.Repeat([]byte{3}, 32)))
+
+	nonce := fromHex(t, "000102030405060708090a0b")
+	id := LiteID{1, 2, 3, 4, 5, 6, 7, 8}
+
+	if CommandRelay != 6 {
+		t.Fatalf("command number of the Relay message is %d, expected 6", CommandRelay)
+	}
+
+	for _, test := range []struct {
+		data   string
+		vector string
+	}{
+		{"Peernet", "000102030405060708090a0b1cb04f9f6e9168a4bef8b0490f84d6f26c46afd99cd182e4f812e613c95a0e"},
+		{"", "000102030405060708090a0b1cb04f9f6e9168a4977e3223cb30abe2b2edb578ef78b611"},
+	} {
+		vector := fromHex(t, test.vector)
+
+		raw, err := packetLiteEncrypt(sender, receiver.PublicKey, relay.PublicKey, nonce, id, []byte(test.data), nil)
+		if err != nil {
+			t.Fatal(err)
+		} else if !bytes.Equal(raw, vector) {
+			t.Errorf("lite packet with data %q is\n%x, expected\n%x", test.data, raw, vector)
+		}
+
+		idDecoded, data, err := PacketLiteDecryptRelay(vector, receiver, sender.PublicKey, relay.PublicKey, nil)
+		if err != nil {
+			t.Fatalf("lite packet with data %q: %v", test.data, err)
+		} else if idDecoded != id || string(data) != test.data {
+			t.Errorf("lite packet with data %q decoded as Lite ID %s, data %q", test.data, idDecoded, data)
+		}
+	}
+
+	// The max data: the lite packet in a Relay message in a packet without randomized garbage has the size that is safe to transmit.
+	if TransferMaxEmbedSizeLiteRelay != 1095 {
+		t.Fatalf("max data of a lite packet in a Relay message is %d, expected 1095", TransferMaxEmbedSizeLiteRelay)
+	}
+
+	embedded, err := PacketLiteEncryptRelay(sender, receiver.PublicKey, relay.PublicKey, id, make([]byte, TransferMaxEmbedSizeLiteRelay), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := EncodeRelay(embedded, receiver.PublicKey, RelayFlagLite)
+	if err != nil {
+		t.Fatal(err)
+	} else if size := PacketLengthMin + len(payload); size != 1232 {
+		t.Errorf("packet with a Relay message with the max data of a lite packet has %d bytes, expected 1232", size)
+	}
+}
+
+// TestPacketLiteRelayInvalid verifies that a lite packet embedded in a Relay message is rejected as a lite packet sent directly, via another relay, at another receiver and as a packet of another sender.
+// A lite packet sent directly is rejected as one embedded in a Relay message. The router decodes it if the Lite ID is in use for a transfer with the peer named in the Relay message.
+func TestPacketLiteRelayInvalid(t *testing.T) {
+	sender := generateKeyPair(t)
+	receiver := generateKeyPair(t)
+	relay := generateKeyPair(t)
+	other := generateKeyPair(t)
+
+	id := testLiteID()
+	data := []byte("data of the transfer protocol")
+
+	raw, err := PacketLiteEncryptRelay(sender, receiver.PublicKey, relay.PublicKey, id, data, nil)
+	if err != nil {
+		t.Fatal(err)
+	} else if len(raw) != PacketLiteLengthMin+len(data) {
+		t.Fatalf("lite packet has %d bytes, expected %d", len(raw), PacketLiteLengthMin+len(data))
+	}
+	direct, err := PacketLiteEncrypt(sender, receiver.PublicKey, id, data, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const errorTag = "invalid authentication tag"
+
+	if idDecoded, decoded, err := PacketLiteDecryptRelay(raw, receiver, sender.PublicKey, relay.PublicKey, nil); err != nil || idDecoded != id || !bytes.Equal(decoded, data) {
+		t.Fatalf("lite packet via the relay: Lite ID %s, data %q: %v", idDecoded, decoded, err)
+	}
+
+	for _, test := range []struct {
+		name string
+		err  func() error
+	}{
+		{"decoded as sent directly", func() (err error) { _, _, err = PacketLiteDecrypt(raw, receiver, sender.PublicKey, nil); return }},
+		{"via another relay", func() (err error) {
+			_, _, err = PacketLiteDecryptRelay(raw, receiver, sender.PublicKey, other.PublicKey, nil)
+			return
+		}},
+		{"via the sender as relay", func() (err error) {
+			_, _, err = PacketLiteDecryptRelay(raw, receiver, sender.PublicKey, sender.PublicKey, nil)
+			return
+		}},
+		{"at another receiver", func() (err error) {
+			_, _, err = PacketLiteDecryptRelay(raw, other, sender.PublicKey, relay.PublicKey, nil)
+			return
+		}},
+		{"as packet of another sender", func() (err error) {
+			_, _, err = PacketLiteDecryptRelay(raw, receiver, other.PublicKey, relay.PublicKey, nil)
+			return
+		}},
+		{"in the other direction", func() (err error) {
+			_, _, err = PacketLiteDecryptRelay(raw, sender, receiver.PublicKey, relay.PublicKey, nil)
+			return
+		}},
+		{"sent directly, decoded as via the relay", func() (err error) {
+			_, _, err = PacketLiteDecryptRelay(direct, receiver, sender.PublicKey, relay.PublicKey, nil)
+			return
+		}},
+	} {
+		if err := test.err(); err == nil || err.Error() != errorTag {
+			t.Errorf("lite packet %s: %v, expected %s", test.name, err, errorTag)
+		}
+	}
+
+	// The Peer ID of the relay is required.
+	if _, err := PacketLiteEncryptRelay(sender, receiver.PublicKey, nil, id, data, nil); err == nil {
+		t.Error("lite packet encrypted without the Peer ID of the relay")
+	}
+	if _, _, err := PacketLiteDecryptRelay(direct, receiver, sender.PublicKey, nil, nil); err == nil {
+		t.Error("lite packet decrypted without the Peer ID of the relay")
+	}
+
+	// The router: the Lite ID has to be in use for a transfer with the peer named in the Relay message.
+	router := NewLiteRouter()
+
+	if _, err := router.PacketLiteDecodeRelay(raw, receiver, sender.PublicKey, relay.PublicKey); err == nil {
+		t.Error("Lite ID not in use: packet decoded")
+	}
+
+	session, registered := router.RegisterLiteID(id, sender.PublicKey, &PacketKeys{}, "transfer", time.Minute, nil)
+	if !registered {
+		t.Fatal("Lite ID not registered")
+	}
+
+	if packet, err := router.PacketLiteDecodeRelay(raw, receiver, sender.PublicKey, relay.PublicKey); err != nil {
+		t.Errorf("Lite ID in use: %v", err)
+	} else if packet.ID != id || !bytes.Equal(packet.Payload, data) || packet.Session != session {
+		t.Errorf("Lite ID in use: decoded Lite ID %s, data %q, session of the transfer %t", packet.ID, packet.Payload, packet.Session == session)
+	}
+
+	foreign, err := PacketLiteEncryptRelay(other, receiver.PublicKey, relay.PublicKey, id, data, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, test := range []struct {
+		name     string
+		raw      []byte
+		named    ed25519.PublicKey
+		relay    ed25519.PublicKey
+		expected string
+	}{
+		{"another peer is named", raw, other.PublicKey, relay.PublicKey, "packet ID not in use with the peer"},
+		{"packet of another peer that is named", foreign, other.PublicKey, relay.PublicKey, "packet ID not in use with the peer"},
+		{"packet of another peer, the peer of the transfer is named", foreign, sender.PublicKey, relay.PublicKey, errorTag},
+		{"via another relay", raw, sender.PublicKey, other.PublicKey, errorTag},
+		{"sent directly", direct, sender.PublicKey, relay.PublicKey, errorTag},
+		{"without the Peer ID of the relay", raw, sender.PublicKey, nil, "lite packet: invalid relay peer ID"},
+	} {
+		if _, err := router.PacketLiteDecodeRelay(test.raw, receiver, test.named, test.relay); err == nil || err.Error() != test.expected {
+			t.Errorf("router, %s: %v, expected %s", test.name, err, test.expected)
+		}
+	}
+
+	// A lite packet embedded in a Relay message is not decoded as one that is sent directly.
+	if _, err := router.PacketLiteDecode(raw, receiver); err == nil || err.Error() != errorTag {
+		t.Errorf("router, decoded as sent directly: %v, expected %s", err, errorTag)
 	}
 }
