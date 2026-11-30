@@ -54,6 +54,7 @@ type BlockchainStore struct {
 const (
 	FeatureIPv4Listen = 0 // Sender listens on IPv4
 	FeatureIPv6Listen = 1 // Sender listens on IPv6
+	FeatureRelayFile  = 2 // Sender forwards Relay messages with the FILE flag
 )
 
 // Request record types in the Announcement message. Names as in the whitepaper.

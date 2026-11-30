@@ -35,6 +35,9 @@ EnableUPnP:     true    # Enables support for UPnP.
 # If this setting is invalid, it will prohibit other peers from connecting. If set, it automatically disables UPnP.
 PortForward: 0          # Default not set.
 
+# RelayFile enables forwarding Relay messages with the FILE flag: file transfers between 2 other peers that cannot establish a direct connection.
+RelayFile: false
+
 # Global blockchain cache limits
 CacheMaxBlockchainSize: 8388608       # Max size of one cached blockchain in bytes.
 CacheMaxSize:           1073741824    # Max size of all cached blockchains in bytes. 0 = unlimited.

@@ -34,14 +34,19 @@ func (peer *PeerInfo) cmdRelay(msg *protocol.MessageRelay) {
 }
 
 // cmdRelayForward forwards a relay message to the peer named in it, if that peer is in the peer list. peer is the original sender.
-// The FORWARDED flag is set and the Peer ID in the message is replaced with the one of the original sender. The embedded packet is forwarded unchanged; the relay (self) cannot read it.
+// A message with the FILE flag is forwarded only if file relay is enabled in the config, see RelayFile.
+// The FORWARDED flag is set and the Peer ID in the message is replaced with the one of the original sender. The other flags and the embedded packet are forwarded unchanged; the relay (self) cannot read the embedded packet.
 func (peer *PeerInfo) cmdRelayForward(msg *protocol.MessageRelay) {
+	if msg.File && !peer.Backend.Config.RelayFile {
+		return
+	}
+
 	peerTarget := peer.Backend.PeerlistLookup(msg.Peer)
 	if peerTarget == nil {
 		return
 	}
 
-	payload, err := protocol.EncodeRelay(msg.EmbeddedPacketRaw, peer.PublicKey, true)
+	payload, err := protocol.EncodeRelay(msg.EmbeddedPacketRaw, peer.PublicKey, msg.Flags|protocol.RelayFlagForwarded)
 	if err != nil {
 		return
 	}
@@ -51,9 +56,13 @@ func (peer *PeerInfo) cmdRelayForward(msg *protocol.MessageRelay) {
 
 // cmdRelayReceive handles the packet embedded in a relay message for this peer. peer is the relay that sent the message, the peer named in the message the original sender.
 // The embedded packet is encrypted for self, with the Peer ID of the relay followed by the command number of the Relay message as additional authenticated data.
-// It must be an Announcement or a Response. It is processed as if it were sent from the original sender directly.
+// It must be an Announcement or a Response, in a message without the LITE and the FILE flag. It is processed as if it were sent from the original sender directly.
 // The original sender is a virtual peer that is reached via the relay: a Response to it is sent in a relay message to the relay, see sendRelay.
 func (peer *PeerInfo) cmdRelayReceive(msg *protocol.MessageRelay) {
+	if msg.Lite || msg.File {
+		return
+	}
+
 	senderPublicKey := msg.Peer
 
 	decoded, err := protocol.PacketDecryptRelay(msg.EmbeddedPacketRaw, peer.Backend.peerKeyPair, senderPublicKey, peer.PublicKey, peer.Backend.packetKeys(senderPublicKey))

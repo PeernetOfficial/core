@@ -54,6 +54,9 @@ type Config struct {
 	// If this setting is invalid, it will prohibit other peers from connecting. If set, it automatically disables UPnP.
 	PortForward uint16 `yaml:"PortForward"`
 
+	// RelayFile enables forwarding Relay messages with the FILE flag: file transfers between 2 other peers that cannot establish a direct connection.
+	RelayFile bool `yaml:"RelayFile"`
+
 	// Global blockchain cache limits
 	CacheMaxBlockchainSize uint64 `yaml:"CacheMaxBlockchainSize"` // Max size of one cached blockchain in bytes.
 	CacheMaxSize           uint64 `yaml:"CacheMaxSize"`           // Max size of all cached blockchains in bytes. 0 = unlimited.
