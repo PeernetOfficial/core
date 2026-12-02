@@ -46,7 +46,7 @@ const getBlockRequestHeaderSize = getBlockPayloadHeaderSize + 8 + 2
 type MessageGetBlock struct {
 	*MessageRaw                           // Underlying raw message.
 	Control             uint8             // Control. See GetBlockControlX.
-	TransferProtocol    uint8             // Transfer protocol: 0 = UDT
+	TransferProtocol    uint8             // Transfer protocol: 0 = PDT
 	BlockchainPublicKey ed25519.PublicKey // Peer ID of blockchain to transfer.
 	LiteID              LiteID            // Lite ID of the transfer. It identifies the lite packets of the transfer.
 

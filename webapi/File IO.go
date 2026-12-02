@@ -10,12 +10,12 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/PeernetOfficial/core"
-	"github.com/PeernetOfficial/core/protocol"
 	"github.com/PeernetOfficial/core/warehouse"
 )
 
@@ -78,8 +78,8 @@ func (api *WebapiInstance) apiFileRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Start the reader. If this HTTP request is canceled, r.Context().Done() acts as cancellation signal to the underlying UDT connection.
-	reader, fileSize, transferSize, err := FileStartReader(peer, fileHash, uint64(offset), uint64(limit), r.Context().Done())
+	// Start the reader. If this HTTP request is canceled, r.Context().Done() acts as cancellation signal to the transfer.
+	reader, fileSize, transferSize, err := FileStartReader(peer, fileHash, uint64(offset), limitRemote(limit), r.Context().Done())
 	if reader != nil {
 		defer reader.Close()
 	}
@@ -196,7 +196,7 @@ func (api *WebapiInstance) apiFileView(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// start the reader
-	reader, fileSize, transferSize, err := FileStartReader(peer, fileHash, uint64(offset), uint64(limit), r.Context().Done())
+	reader, fileSize, transferSize, err := FileStartReader(peer, fileHash, uint64(offset), limitRemote(limit), r.Context().Done())
 	if reader != nil {
 		defer reader.Close()
 	}
@@ -210,6 +210,15 @@ func (api *WebapiInstance) apiFileView(w http.ResponseWriter, r *http.Request) {
 
 	// Start sending the data!
 	io.Copy(w, io.LimitReader(reader, int64(transferSize)))
+}
+
+// limitRemote returns the limit of bytes to request from a remote peer for the limit of an API request, in which 0 means the entire file.
+func limitRemote(limit int) (limitRemote uint64) {
+	if limit == 0 {
+		return math.MaxUint64
+	}
+
+	return uint64(limit)
 }
 
 // PeerConnectPublicKey attempts to connect to the peer specified by its public key (= peer ID).
@@ -233,7 +242,7 @@ func PeerConnectPublicKey(backend *core.Backend, publicKey ed25519.PublicKey, ti
 }
 
 // FileStartReader providers a reader to a remote file. The reader must be closed by the caller.
-// File Size is the full file size reported by the remote peer, regardless of the requested offset and limit. Limit is optional (0 means the entire file).
+// File Size is the full file size reported by the remote peer, regardless of the requested offset and limit. Limit is the count of bytes to read from the offset.
 // Transfer Size is the size in bytes that is actually going to be transferred. The reader should be closed after reading that amount.
 // The optional cancelChan can be used to stop the file transfer at any point.
 func FileStartReader(peer *core.PeerInfo, hash []byte, offset, limit uint64, cancelChan <-chan struct{}) (reader io.ReadCloser, fileSize, transferSize uint64, err error) {
@@ -241,7 +250,7 @@ func FileStartReader(peer *core.PeerInfo, hash []byte, offset, limit uint64, can
 		return nil, 0, 0, errors.New("peer not provided")
 	}
 
-	udtConn, virtualConn, err := peer.FileTransferRequestUDT(hash, offset, limit)
+	reader, fileSize, transferSize, _, err = peer.FileTransferRequest(hash, offset, limit)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -249,19 +258,11 @@ func FileStartReader(peer *core.PeerInfo, hash []byte, offset, limit uint64, can
 	if cancelChan != nil {
 		go func() {
 			<-cancelChan
-			udtConn.Close()
+			reader.Close()
 		}()
 	}
 
-	fileSize, transferSize, err = protocol.FileTransferReadHeader(udtConn)
-	if err != nil {
-		udtConn.Close()
-		return nil, 0, 0, err
-	}
-
-	virtualConn.Stats.(*core.FileTransferStats).FileSize = fileSize
-
-	return udtConn, fileSize, transferSize, nil
+	return reader, fileSize, transferSize, nil
 }
 
 // FileReadAll downloads the file from the peer.
@@ -269,7 +270,7 @@ func FileStartReader(peer *core.PeerInfo, hash []byte, offset, limit uint64, can
 // It allocates whatever size is reported by the remote peer. This could lead to an out of memory crash.
 // This function is blocking and may take a long time depending on the remote peer and the network connection.
 func FileReadAll(peer *core.PeerInfo, hash []byte) (data []byte, err error) {
-	reader, _, transferSize, err := FileStartReader(peer, hash, 0, 0, nil)
+	reader, _, transferSize, err := FileStartReader(peer, hash, 0, math.MaxUint64, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -277,7 +278,7 @@ func FileReadAll(peer *core.PeerInfo, hash []byte) (data []byte, err error) {
 
 	// read all data
 	data = make([]byte, transferSize) // Warning: This could lead to an out of memory crash.
-	_, err = reader.Read(data)
+	_, err = io.ReadFull(reader, data)
 
 	// Note: This function does not verify if the returned data matches the hash and expected size.
 

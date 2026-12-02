@@ -34,7 +34,7 @@ func testTransfer(t *testing.T, peer *PeerInfo) (virtualConn *VirtualPacketConn,
 
 // testTransferMessage returns the decoded Transfer message with the control and the Lite ID.
 func testTransferMessage(t *testing.T, control uint8, liteID protocol.LiteID) (msg *protocol.MessageTransfer) {
-	raw, err := protocol.EncodeTransfer(control, protocol.TransferProtocolUDT, make([]byte, protocol.HashSize), liteID, 0, 0)
+	raw, err := protocol.EncodeTransfer(control, protocol.TransferProtocolPDT, make([]byte, protocol.HashSize), liteID, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,14 +120,14 @@ func TestGetBlockEnd(t *testing.T) {
 		var liteIDUnknown protocol.LiteID
 		rand.Read(liteIDUnknown[:])
 
-		other.cmdGetBlock(testGetBlockMessage(t, test.control, protocol.TransferProtocolUDT, peer.PublicKey, liteID1), nil)
-		peer.cmdGetBlock(testGetBlockMessage(t, test.control, protocol.TransferProtocolUDT, peer.PublicKey, liteIDUnknown), nil)
+		other.cmdGetBlock(testGetBlockMessage(t, test.control, protocol.TransferProtocolPDT, peer.PublicKey, liteID1), nil)
+		peer.cmdGetBlock(testGetBlockMessage(t, test.control, protocol.TransferProtocolPDT, peer.PublicKey, liteIDUnknown), nil)
 
 		if transfer1.IsTerminated() || transfer2.IsTerminated() {
 			t.Fatalf("%s of another peer and with another Lite ID: transfer terminated %t, other transfer %t", test.name, transfer1.IsTerminated(), transfer2.IsTerminated())
 		}
 
-		peer.cmdGetBlock(testGetBlockMessage(t, test.control, protocol.TransferProtocolUDT, peer.PublicKey, liteID1), nil)
+		peer.cmdGetBlock(testGetBlockMessage(t, test.control, protocol.TransferProtocolPDT, peer.PublicKey, liteID1), nil)
 
 		if !transfer1.IsTerminated() || transfer1.GetTerminateReason() != test.reason {
 			t.Errorf("%s of the peer of the transfer: terminated %t, reason %d, expected reason %d", test.name, transfer1.IsTerminated(), transfer1.GetTerminateReason(), test.reason)
@@ -138,34 +138,34 @@ func TestGetBlockEnd(t *testing.T) {
 	}
 }
 
-// TestGetBlockTransferProtocol checks that a request for blocks with a transfer protocol other than UDT starts no transfer, and that one with UDT does.
+// TestGetBlockTransferProtocol checks that a request for blocks with a transfer protocol other than PDT starts no transfer, and that one with PDT does.
 func TestGetBlockTransferProtocol(t *testing.T) {
 	testRootPeers(t)
 
 	backend, network := testBackendLive(t, 3)
 	peer, _, _ := testPeerSocket(t, backend, network)
 
-	var liteIDOther, liteIDUDT protocol.LiteID
+	var liteIDOther, liteIDPDT protocol.LiteID
 	rand.Read(liteIDOther[:])
-	rand.Read(liteIDUDT[:])
+	rand.Read(liteIDPDT[:])
 
 	peer.cmdGetBlock(testGetBlockMessage(t, protocol.GetBlockControlRequestStart, 1, backend.peerPublicKey, liteIDOther), nil)
-	peer.cmdGetBlock(testGetBlockMessage(t, protocol.GetBlockControlRequestStart, protocol.TransferProtocolUDT, backend.peerPublicKey, liteIDUDT), nil)
+	peer.cmdGetBlock(testGetBlockMessage(t, protocol.GetBlockControlRequestStart, protocol.TransferProtocolPDT, backend.peerPublicKey, liteIDPDT), nil)
 
-	for deadline := time.Now().Add(5 * time.Second); peer.liteTransfer(liteIDUDT) == nil; time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(5 * time.Second); peer.liteTransfer(liteIDPDT) == nil; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatalf("transfer protocol UDT: no transfer started")
+			t.Fatalf("transfer protocol PDT: no transfer started")
 		}
 	}
 	if peer.liteTransfer(liteIDOther) != nil {
 		t.Errorf("transfer protocol 1: transfer started")
 	}
 
-	peer.liteTransfer(liteIDUDT).Terminate(3)
+	peer.liteTransfer(liteIDPDT).Terminate(3)
 }
 
 // TestFileRequestNotAvailable checks that a file request returns with an error when the peer does not store the file: the peer answers Not available with the Lite ID of the request.
-// The request returns before the time that the peer waits for the first lite packet.
+// The request returns within a second.
 func TestFileRequestNotAvailable(t *testing.T) {
 	testRootPeers(t)
 
@@ -204,17 +204,17 @@ func TestFileRequestNotAvailable(t *testing.T) {
 
 	done := make(chan error)
 	go func() {
-		_, _, err := peerB.FileTransferRequestUDT(hash, 0, 0)
+		_, _, _, _, err := peerB.FileTransferRequest(hash, 0, 100)
 		done <- err
 	}()
 
 	select {
 	case err := <-done:
-		if err == nil {
-			t.Errorf("no error returned")
+		if err != errTransferNotAvailable {
+			t.Errorf("the file request returned the error %v, expected %v", err, errTransferNotAvailable)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatalf("the file request did not return within 5s")
+	case <-time.After(time.Second):
+		t.Fatalf("the file request did not return within a second")
 	}
 
 	sentMutex.Lock()

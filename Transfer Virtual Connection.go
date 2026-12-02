@@ -10,10 +10,32 @@ If either the downstream transfer protocol or upstream Peernet messages indicate
 package core
 
 import (
+	"crypto/ed25519"
+	"errors"
+	"io"
 	"sync"
 	"sync/atomic"
 
+	"github.com/PeernetOfficial/core/pdt"
 	"github.com/PeernetOfficial/core/protocol"
+)
+
+// Reasons why a transfer ended at this peer. See GetTerminateReason.
+const (
+	TransferEndTerminate    = 2    // The other peer of the transfer sent Terminate.
+	TransferEndExpired      = 3    // The Lite ID of the transfer expired: no lite packet of the transfer was received for the time of the timeout.
+	TransferEndNotAvailable = 404  // The other peer of the transfer sent Not available.
+	TransferEndComplete     = 1000 // The data of the transfer is complete: at the peer that serves it all data is acknowledged, at the peer that requested it all data is received.
+	TransferEndLocal        = 1001 // This peer ended the transfer before the data was complete.
+)
+
+// The errors that reading and writing the data of a transfer return after the transfer ended for the reason.
+var (
+	errTransferTerminate    = errors.New("transfer: terminated by the other peer")
+	errTransferExpired      = errors.New("transfer: no lite packet received in time")
+	errTransferNotAvailable = errors.New("transfer: not available at the other peer")
+	errTransferEnded        = errors.New("transfer: ended")
+	errTransferDataAfterEnd = errors.New("transfer: data after the end")
 )
 
 // VirtualPacketConn is a virtual connection.
@@ -29,14 +51,17 @@ type VirtualPacketConn struct {
 	// isFile is whether it is a file transfer. Otherwise it is a block transfer.
 	isFile bool
 
-	// data channel
-	incomingData chan []byte
-	outgoingData chan []byte
+	// What the messages of the transfer name: the hash of the file of a file transfer, the public key of the blockchain of a block transfer.
+	fileHash            []byte
+	blockchainPublicKey ed25519.PublicKey
+
+	// The peer that serves the transfer has the sender of its data, the peer that requested it the receiver.
+	sender   *pdt.Sender
+	receiver *pdt.Receiver
 
 	// internal data
-	closed            bool
-	terminationSignal chan struct{} // The termination signal shall be used by the underlying protocol to detect upstream termination.
-	reason            int           // Reason why it was closed
+	closed bool
+	reason int // Reason why it was closed
 	sync.Mutex
 }
 
@@ -44,30 +69,28 @@ type VirtualPacketConn struct {
 // isFile is whether it is a file transfer; otherwise it is a block transfer.
 func newVirtualPacketConn(peer *PeerInfo, isFile bool) (v *VirtualPacketConn) {
 	v = &VirtualPacketConn{
-		Peer:              peer,
-		isFile:            isFile,
-		incomingData:      make(chan []byte, 512),
-		outgoingData:      make(chan []byte),
-		terminationSignal: make(chan struct{}),
+		Peer:   peer,
+		isFile: isFile,
 	}
 
 	atomic.AddInt32(&peer.transfers, 1)
 
-	go v.writeForward()
-
 	return
 }
 
-// writeForward forwards outgoing data in lite packets
-func (v *VirtualPacketConn) writeForward() {
-	for {
-		select {
-		case data := <-v.outgoingData:
-			v.Peer.sendLiteData(data, v.liteID, v.isFile)
+// sendLite sends a data packet or an acknowledgment packet of the transfer in a lite packet. One that is not sent is a lost packet to the transfer.
+func (v *VirtualPacketConn) sendLite(raw []byte) {
+	v.Peer.sendLiteData(raw, v.liteID, v.isFile)
+}
 
-		case <-v.terminationSignal:
-			return
-		}
+// sendTerminate sends Terminate with the Lite ID of the transfer to the other peer of the transfer.
+func (v *VirtualPacketConn) sendTerminate() {
+	sequence := atomic.AddUint32(&v.Peer.messageSequence, 1)
+
+	if v.isFile {
+		v.Peer.sendTransfer(protocol.TransferControlTerminate, protocol.TransferProtocolPDT, v.fileHash, v.liteID, 0, 0, sequence)
+	} else {
+		v.Peer.sendGetBlock(protocol.GetBlockControlTerminate, v.blockchainPublicKey, v.liteID, 0, nil, sequence)
 	}
 }
 
@@ -83,37 +106,87 @@ func (peer *PeerInfo) liteTransfer(liteID protocol.LiteID) (v *VirtualPacketConn
 }
 
 // receiveData receives incoming data via an external message. Non-blocking.
+// It is an acknowledgment packet at the peer that serves the transfer, and a data packet at the peer that requested it.
+// The peer that requested the transfer acknowledges data packets after the data is complete, until the Lite ID expires.
 func (v *VirtualPacketConn) receiveData(data []byte) {
-	if v.IsTerminated() {
-		return
-	}
-
-	// pass the data on
-	select {
-	case v.incomingData <- data:
-	case <-v.terminationSignal:
-	default:
-		// packet lost
+	if v.sender != nil {
+		// An acknowledgment packet that ends the transfer ends the writing of the data with its error, and finish ends the transfer.
+		v.sender.ReceiveAck(data)
+	} else if v.receiver != nil {
+		if err := v.receiver.ReceiveData(data); err != nil {
+			v.end(err)
+		} else if v.receiver.Complete() {
+			v.terminate(TransferEndComplete, errTransferEnded)
+		}
 	}
 }
 
-// Terminate closes the connection. Do not call this function manually. Use the underlying protocol's function to close the connection.
-// Reason: 404 = Remote peer does not store file (upstream), 2 = Remote termination signal (upstream), 3 = Sequence invalidation or expiration (upstream), 1000+ = Transfer protocol indicated closing (downstream)
-func (v *VirtualPacketConn) Terminate(reason int) (err error) {
+// terminate ends the transfer at this peer with the reason. Reading and writing the data of the transfer return the error, unless the data is complete.
+// It returns false if the transfer ended before.
+func (v *VirtualPacketConn) terminate(reason int, err error) (ended bool) {
 	v.Lock()
 	defer v.Unlock()
 
 	if v.closed { // if already closed, take no action
-		return
+		return false
 	}
 
 	v.closed = true
 	v.reason = reason
-	close(v.terminationSignal)
 
 	atomic.AddInt32(&v.Peer.transfers, -1)
 
-	return
+	if v.sender != nil {
+		v.sender.End(err)
+	}
+	if v.receiver != nil {
+		v.receiver.End(err)
+	}
+
+	return true
+}
+
+// end ends the transfer at this peer for a reason of its own, with the error. It sends Terminate to the other peer of the transfer, unless the transfer ended before.
+// At the peer that requested the transfer, a transfer whose data is complete ends as complete.
+func (v *VirtualPacketConn) end(err error) {
+	if v.receiver != nil && v.receiver.Complete() {
+		v.terminate(TransferEndComplete, errTransferEnded)
+	} else if v.terminate(TransferEndLocal, err) {
+		v.sendTerminate()
+	}
+}
+
+// finish is called by the peer that serves the transfer when the writing of the data ended: with all data written, or with an error.
+// With all data written it waits until all data is acknowledged or the transfer ended. A transfer whose data was not written to its end is ended with Terminate.
+func (v *VirtualPacketConn) finish(errWrite error) (err error) {
+	if errWrite == nil {
+		if errWrite = v.sender.Close(); errWrite == nil {
+			v.terminate(TransferEndComplete, errTransferEnded)
+			return nil
+		}
+	}
+
+	v.end(errWrite)
+
+	return errWrite
+}
+
+// Terminate ends the transfer at this peer with the reason, see TransferEndX. It sends no message to the other peer of the transfer.
+func (v *VirtualPacketConn) Terminate(reason int) (err error) {
+	switch reason {
+	case TransferEndTerminate:
+		err = errTransferTerminate
+	case TransferEndExpired:
+		err = errTransferExpired
+	case TransferEndNotAvailable:
+		err = errTransferNotAvailable
+	default:
+		err = errTransferEnded
+	}
+
+	v.terminate(reason, err)
+
+	return nil
 }
 
 // IsTerminated checks if the connection is terminated
@@ -123,24 +196,59 @@ func (v *VirtualPacketConn) IsTerminated() bool {
 
 // sequenceTerminate is a wrapper for sequenece termination (invalidation or expiration)
 func (v *VirtualPacketConn) sequenceTerminate() {
-	v.Terminate(3)
-}
-
-// Close provides a Close function to be called by the underlying transfer protocol.
-// Do not call the function manually; otherwise the underlying transfer protocol may not have time to send a termination message (and the remote peer would subsequently try to reconnect).
-// Rather, use the underlying transfer protocol's close function.
-func (v *VirtualPacketConn) Close(reason int) (err error) {
-	return v.Terminate(reason)
-}
-
-// CloseLinger is to be called by the underlying transfer protocol when it will close the socket soon after lingering around.
-// Lingering happens to resend packets at the end of transfer, when it is not immediately known whether the remote peer received all packets.
-func (v *VirtualPacketConn) CloseLinger(reason int) (err error) {
-	v.reason = reason
-	return nil
+	v.Terminate(TransferEndExpired)
 }
 
 // GetTerminateReason returns the termination reason. 0 = Not yet terminated.
 func (v *VirtualPacketConn) GetTerminateReason() int {
 	return v.reason
+}
+
+// SenderStats returns the statistics of the sender of the data of the transfer. ok is false at the peer that requested the transfer.
+func (v *VirtualPacketConn) SenderStats() (stats pdt.SenderStats, ok bool) {
+	if v.sender == nil {
+		return stats, false
+	}
+
+	return v.sender.Stats(), true
+}
+
+// ReceiverStats returns the statistics of the receiver of the data of the transfer. ok is false at the peer that serves the transfer.
+func (v *VirtualPacketConn) ReceiverStats() (stats pdt.ReceiverStats, ok bool) {
+	if v.receiver == nil {
+		return stats, false
+	}
+
+	return v.receiver.Stats(), true
+}
+
+// transferReader reads the data of a transfer at the peer that requested it.
+type transferReader struct {
+	v *VirtualPacketConn
+}
+
+// Read reads the data of the transfer in order. It returns io.EOF after the last byte, and the error of the transfer if it ended before.
+func (reader transferReader) Read(p []byte) (n int, err error) {
+	return reader.v.receiver.Read(p)
+}
+
+// Close ends the reading. If the data of the transfer is not complete, it ends the transfer.
+func (reader transferReader) Close() (err error) {
+	reader.v.end(io.ErrClosedPipe)
+
+	return reader.v.receiver.Close()
+}
+
+// readEnd reads the end of the data of the transfer. If data follows instead, it ends the transfer and returns an error.
+func (reader transferReader) readEnd() (err error) {
+	var data [1]byte
+
+	if n, err := reader.Read(data[:]); n > 0 {
+		reader.v.end(errTransferDataAfterEnd)
+		return errTransferDataAfterEnd
+	} else if err != io.EOF {
+		return err
+	}
+
+	return nil
 }

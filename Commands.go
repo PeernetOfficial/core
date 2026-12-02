@@ -295,8 +295,8 @@ func (backend *Backend) SendChatAll(text string) {
 
 // cmdTransfer handles an incoming transfer message
 func (peer *PeerInfo) cmdTransfer(msg *protocol.MessageTransfer, connection *Connection) {
-	// Only UDT protocol is currently supported for file transfer.
-	if msg.TransferProtocol != protocol.TransferProtocolUDT {
+	// Only PDT protocol is currently supported for file transfer.
+	if msg.TransferProtocol != protocol.TransferProtocolPDT {
 		return
 	}
 
@@ -313,25 +313,22 @@ func (peer *PeerInfo) cmdTransfer(msg *protocol.MessageTransfer, connection *Con
 			// File not available.
 			peer.sendTransfer(protocol.TransferControlNotAvailable, msg.TransferProtocol, msg.Hash, msg.LiteID, 0, 0, msg.Sequence)
 			return
-		} else if msg.Limit > 0 && fileSize < msg.Offset+msg.Limit {
-			// If the read limit is out of bounds, this request is considered invalid and silently discarded.
-			return
 		}
 
-		// Create a local UDT client to connect to the remote UDT server and serve the file!
-		go peer.startFileTransferUDT(msg.Hash, fileSize, msg.Offset, msg.Limit, msg.LiteID)
+		// Serve the file!
+		go peer.startFileTransfer(msg.Hash, fileSize, msg.Offset, msg.Limit, msg.LiteID)
 
 	case protocol.TransferControlNotAvailable:
 		// The transfer with the Lite ID is terminated if the sender is the other peer of that transfer.
 		if v := peer.liteTransfer(msg.LiteID); v != nil {
-			v.Terminate(404)
+			v.Terminate(TransferEndNotAvailable)
 			return
 		}
 
 	case protocol.TransferControlTerminate:
 		// The transfer with the Lite ID is terminated if the sender is the other peer of that transfer.
 		if v := peer.liteTransfer(msg.LiteID); v != nil {
-			v.Terminate(2)
+			v.Terminate(TransferEndTerminate)
 			return
 		}
 
@@ -340,8 +337,8 @@ func (peer *PeerInfo) cmdTransfer(msg *protocol.MessageTransfer, connection *Con
 
 // cmdGetBlock handles an incoming block message
 func (peer *PeerInfo) cmdGetBlock(msg *protocol.MessageGetBlock, connection *Connection) {
-	// Only UDT protocol is currently supported for block transfer.
-	if msg.TransferProtocol != protocol.TransferProtocolUDT {
+	// Only PDT protocol is currently supported for block transfer.
+	if msg.TransferProtocol != protocol.TransferProtocolPDT {
 		return
 	}
 
@@ -359,20 +356,20 @@ func (peer *PeerInfo) cmdGetBlock(msg *protocol.MessageGetBlock, connection *Con
 			return
 		}
 
-		// Create a local UDT client to connect to the remote UDT server and serve the blocks!
+		// Serve the blocks!
 		go peer.startBlockTransfer(msg.BlockchainPublicKey, height, read, msg.TargetBlocks, msg.LiteID)
 
 	case protocol.GetBlockControlNotAvailable:
 		// The transfer with the Lite ID is terminated if the sender is the other peer of that transfer.
 		if v := peer.liteTransfer(msg.LiteID); v != nil {
-			v.Terminate(404)
+			v.Terminate(TransferEndNotAvailable)
 			return
 		}
 
 	case protocol.GetBlockControlTerminate:
 		// The transfer with the Lite ID is terminated if the sender is the other peer of that transfer.
 		if v := peer.liteTransfer(msg.LiteID); v != nil {
-			v.Terminate(2)
+			v.Terminate(TransferEndTerminate)
 			return
 		}
 

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/PeernetOfficial/core/dht"
+	"github.com/PeernetOfficial/core/pdt"
 	"github.com/PeernetOfficial/core/protocol"
 )
 
@@ -512,7 +513,7 @@ func TestSendRelay(t *testing.T) {
 			t.Errorf("Get Block with control %d: embedded packet has command %d sequence %d: %v", control, decoded.Command, decoded.Sequence, err)
 		}
 
-		if err := virtual.sendTransfer(control, protocol.TransferProtocolUDT, make([]byte, protocol.HashSize), liteID, 0, 0, 200+uint32(control)); err != nil {
+		if err := virtual.sendTransfer(control, protocol.TransferProtocolPDT, make([]byte, protocol.HashSize), liteID, 0, 0, 200+uint32(control)); err != nil {
 			t.Fatalf("Transfer with control %d: %v", control, err)
 		} else if len(out.relays) != 1 || out.relays[0].Flags != protocol.RelayFlagFile {
 			t.Fatalf("Transfer with control %d: %d Relay messages sent, expected 1 with the FILE flag", control, len(out.relays))
@@ -879,10 +880,15 @@ func TestRelayLiteReceive(t *testing.T) {
 	transferFile, liteIDFile := testTransfer(t, virtual)
 	transferFile.isFile = true
 
+	// This peer requested the two transfers: it has a receiver for the data of each. The acknowledgment packets of the receivers are not sent.
+	transferBlock.receiver = pdt.NewReceiver(func(raw []byte) {})
+	transferFile.receiver = pdt.NewReceiver(func(raw []byte) {})
+	receivedBlock, receivedFile := uint64(0), uint64(0)
+
 	var liteIDUnknown protocol.LiteID
 	rand.Read(liteIDUnknown[:])
 
-	data := []byte("data of the transfer protocol")
+	data := pdt.EncodeData(false, 0, 0, []byte("data of the transfer protocol"))
 
 	// lite returns a lite packet of the key pair for this peer with the Lite ID, embedded for the relay with the public key.
 	lite := func(keyPair *protocol.KeyPair, relayPublicKey ed25519.PublicKey, liteID protocol.LiteID) []byte {
@@ -899,14 +905,12 @@ func TestRelayLiteReceive(t *testing.T) {
 
 	const flagsBlock, flagsFile = protocol.RelayFlagForwarded | protocol.RelayFlagLite, protocol.RelayFlagForwarded | protocol.RelayFlagLite | protocol.RelayFlagFile
 
-	// received returns whether the transfer received the data.
-	received := func(transfer *VirtualPacketConn) bool {
-		select {
-		case got := <-transfer.incomingData:
-			return bytes.Equal(got, data)
-		default:
-			return false
-		}
+	// received returns whether the transfer received the data since the last call: the count of data packets that its receiver received is 1 above the count before.
+	received := func(transfer *VirtualPacketConn, count *uint64) bool {
+		stats, _ := transfer.ReceiverStats()
+		before := *count
+		*count = stats.PacketsReceived
+		return stats.PacketsReceived == before+1
 	}
 
 	for _, test := range []struct {
@@ -935,7 +939,7 @@ func TestRelayLiteReceive(t *testing.T) {
 		out.reset()
 		relay.cmdRelay(testRelayFlags(t, test.embedded, test.named, relay.PublicKey, test.flags))
 
-		if block, file := received(transferBlock), received(transferFile); block != test.block || file != test.file {
+		if block, file := received(transferBlock, &receivedBlock), received(transferFile, &receivedFile); block != test.block || file != test.file {
 			t.Errorf("%s: data received by the block transfer %t, by the file transfer %t, expected %t and %t", test.name, block, file, test.block, test.file)
 		}
 		if len(out.relays) != 0 || out.responses != 0 {
