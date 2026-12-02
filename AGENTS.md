@@ -37,7 +37,7 @@ Rules for AI agents working in this repository.
 
 ## Code conventions
 
-- Go file names are capitalized words separated by spaces (`Network Detection.go`, `Transfer UDT.go`); match that for new files. Tests are `*_test.go` next to the code.
+- Go file names are capitalized words separated by spaces (`Network Detection.go`, `Transfer File.go`); match that for new files. Tests are `*_test.go` next to the code.
 - Every Go file starts with the header block:
   ```
   /*
