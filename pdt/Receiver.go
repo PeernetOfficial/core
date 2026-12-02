@@ -39,6 +39,12 @@ var (
 	errLastSize      = errors.New("data packet: LAST flag with another size of the data of the transfer")
 )
 
+// ReceiverStats are the statistics of a receiver.
+type ReceiverStats struct {
+	PacketsReceived uint64 // Count of data packets received.
+	AcksSent        uint64 // Count of acknowledgment packets sent.
+}
+
 // segment is data held ahead of the reader, from the offset start to before the offset end.
 type segment struct {
 	start uint64
@@ -63,6 +69,9 @@ type Receiver struct {
 	highestTime time.Time   // When the data packet with the highest packet number was received.
 	unacked     int         // Count of data packets received since the last acknowledgment packet.
 	timer       *time.Timer // Runs out maxAckDelay after the first data packet that is not acknowledged.
+
+	packetsReceived uint64
+	acksSent        uint64
 }
 
 // NewReceiver returns the receiver of a transfer. send sends an acknowledgment packet to the server; it is called while the receiver is locked and must not call the receiver.
@@ -82,6 +91,8 @@ func (r *Receiver) ReceiveData(raw []byte) (err error) {
 
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
+
+	r.packetsReceived++
 
 	if r.complete {
 		// Every data packet that arrives after the data is complete is acknowledged.
@@ -236,6 +247,7 @@ func (r *Receiver) sendAck() {
 	}
 
 	r.unacked = 0
+	r.acksSent++
 	r.send(raw)
 }
 
@@ -301,6 +313,14 @@ func (r *Receiver) Complete() (complete bool) {
 	defer r.mutex.Unlock()
 
 	return r.complete
+}
+
+// Stats returns the statistics of the receiver.
+func (r *Receiver) Stats() (stats ReceiverStats) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+
+	return ReceiverStats{PacketsReceived: r.packetsReceived, AcksSent: r.acksSent}
 }
 
 // End ends the transfer with an error, which Read returns. It has no effect if the data is complete.

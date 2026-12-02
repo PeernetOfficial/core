@@ -1118,3 +1118,40 @@ func testReceiverRandom(t *testing.T) {
 
 	receiver.expectReadError("after the last byte", io.EOF)
 }
+
+func TestReceiverRandomBytes(t *testing.T) { synctest.Test(t, testReceiverRandomBytes) }
+
+// testReceiverRandomBytes checks that random bytes as data packets deliver no data to the reader: they are ignored, dropped, or end the transfer with an error.
+func testReceiverRandomBytes(t *testing.T) {
+	random := testRandom(t, 23)
+	receiver := newTestReceiver(t)
+	read := receiver.startRead("random bytes", 100)
+	ended := 0
+
+	for n := 0; n < 20000; n++ {
+		// Half of them have about the size of a data packet without data.
+		size := random.Intn(1300)
+		if random.Intn(2) == 0 {
+			size = random.Intn(40)
+		}
+
+		// A new receiver follows each one that ended.
+		if err := receiver.ReceiveData(testBytes(random, size)); err != nil {
+			if data, errRead := read.result(); len(data) != 0 || errRead != err {
+				t.Fatalf("ReceiveData returned the error %v: Read returned %d bytes and the error %v", err, len(data), errRead)
+			}
+
+			ended++
+			receiver = newTestReceiver(t)
+			read = receiver.startRead("random bytes", 100)
+		}
+	}
+
+	read.expectWaiting("random bytes")
+
+	if total, _, segments := receiver.held(); total != 0 || segments != 0 {
+		t.Fatalf("the receiver holds %d bytes in %d segments", total, segments)
+	} else if ended == 0 {
+		t.Fatalf("none of the random data packets ended a transfer")
+	}
+}
