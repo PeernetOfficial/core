@@ -27,12 +27,16 @@ import (
 )
 
 // testBackendLive returns a backend with one network on the loopback address. It receives and processes packets until the test ends.
-// Its blockchain has the given height.
+// Its blockchain has the given height. It has 2 workers for command packets and 2 for lite packets, the default of a peer.
 func testBackendLive(t *testing.T, height int) (backend *Backend, network *Network) {
+	return testBackendWorkers(t, height, 2)
+}
+
+// testBackendWorkers returns a backend as testBackendLive does, with the count of workers for command packets and the same count for lite packets.
+func testBackendWorkers(t *testing.T, height, workers int) (backend *Backend, network *Network) {
 	backend, network = testBackendLoopback(t)
 	backend.UserBlockchain = testBlockchain(t, backend.peerPrivateKey, height)
-	backend.networks.rawPacketsIncoming = make(chan networkWire, 1000)
-	backend.networks.litePacketsIncoming = make(chan networkWire, 1000)
+	backend.networks.startWorkers(workers, workers)
 
 	t.Cleanup(func() {
 		network.isTerminated = true
@@ -40,8 +44,6 @@ func testBackendLive(t *testing.T, height int) (backend *Backend, network *Netwo
 	})
 
 	go network.Listen()
-	go backend.networks.packetWorker()
-	go backend.networks.packetWorkerLite()
 
 	return backend, network
 }

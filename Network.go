@@ -123,7 +123,7 @@ func (network *Network) Listen() {
 
 		// A packet with a Lite ID that is in use is decoded as a lite packet.
 		if network.networkGroup.LiteRouter.IsPacketLite(buffer[:length], network.backend.peerPublicKey) {
-			network.networkGroup.litePacketsIncoming <- networkWire{network: network, sender: sender, raw: buffer[:length], receiverKeyPair: network.backend.peerKeyPair, unicast: true}
+			network.networkGroup.workerQueue(network.networkGroup.litePacketsIncoming, sender) <- networkWire{network: network, sender: sender, raw: buffer[:length], receiverKeyPair: network.backend.peerKeyPair, unicast: true}
 			continue
 		}
 
@@ -132,14 +132,14 @@ func (network *Network) Listen() {
 			continue
 		}
 
-		// send the packet to a channel which is processed by multiple workers.
-		network.networkGroup.rawPacketsIncoming <- networkWire{network: network, sender: sender, raw: buffer[:length], receiverKeyPair: network.backend.peerKeyPair, unicast: true}
+		// send the packet to the queue of the worker that processes the packets of the sender.
+		network.networkGroup.workerQueue(network.networkGroup.rawPacketsIncoming, sender) <- networkWire{network: network, sender: sender, raw: buffer[:length], receiverKeyPair: network.backend.peerKeyPair, unicast: true}
 	}
 }
 
-// packetWorker handles incoming packets.
-func (nets *Networks) packetWorker() {
-	for packet := range nets.rawPacketsIncoming {
+// packetWorker handles the incoming packets of its queue.
+func (nets *Networks) packetWorker(queue chan networkWire) {
+	for packet := range queue {
 		// The packet keys of a peer in the peer list are cached. They are the keys for packets that are encrypted for the key pair of this peer.
 		var keys *protocol.PacketKeys
 		if packet.receiverKeyPair == nets.backend.peerKeyPair {
@@ -410,13 +410,13 @@ func (backend *Backend) FeatureSupport() (feature byte) {
 	return feature
 }
 
-// Handles incoming lite packets. A packet that does not verify as a lite packet is decoded as a command packet.
-func (nets *Networks) packetWorkerLite() {
-	for wire := range nets.litePacketsIncoming {
+// Handles the incoming lite packets of its queue. A packet that does not verify as a lite packet is decoded as a command packet.
+func (nets *Networks) packetWorkerLite(queue chan networkWire) {
+	for wire := range queue {
 		packet, err := nets.LiteRouter.PacketLiteDecode(wire.raw, wire.receiverKeyPair)
 		if err != nil {
 			if len(wire.raw) >= protocol.PacketLengthMin {
-				nets.rawPacketsIncoming <- wire
+				nets.workerQueue(nets.rawPacketsIncoming, wire.sender) <- wire
 			}
 			continue
 		}

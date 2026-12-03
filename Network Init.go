@@ -35,18 +35,13 @@ func (backend *Backend) initNetwork() {
 	rand.Seed(time.Now().UnixNano()) // we are not using "crypto/rand" for speed tradeoff
 
 	// start listen workers
-	if backend.Config.ListenWorkers == 0 {
+	if backend.Config.ListenWorkers <= 0 {
 		backend.Config.ListenWorkers = 2
 	}
-	if backend.Config.ListenWorkersLite == 0 {
+	if backend.Config.ListenWorkersLite <= 0 {
 		backend.Config.ListenWorkersLite = 2
 	}
-	for n := 0; n < backend.Config.ListenWorkers; n++ {
-		go backend.networks.packetWorker()
-	}
-	for n := 0; n < backend.Config.ListenWorkersLite; n++ {
-		go backend.networks.packetWorkerLite()
-	}
+	backend.networks.startWorkers(backend.Config.ListenWorkers, backend.Config.ListenWorkersLite)
 
 	// check if user specified where to listen
 	if len(backend.Config.Listen) > 0 {
