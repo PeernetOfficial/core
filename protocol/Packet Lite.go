@@ -272,24 +272,29 @@ func NewLiteRouter() (router *LiteRouter) {
 	return
 }
 
-// autoDeleteExpired deletes all IDs that are expired.
+// autoDeleteExpired deletes all IDs that are expired, every 4 seconds.
 func (router *LiteRouter) autoDeleteExpired() {
 	for {
 		time.Sleep(4 * time.Second)
-		now := time.Now()
+		router.deleteExpired()
+	}
+}
 
-		router.Lock()
-		for id, info := range router.ids {
-			if info.expires.Before(now) {
-				delete(router.ids, id)
+// deleteExpired deletes all IDs that are expired.
+func (router *LiteRouter) deleteExpired() {
+	now := time.Now()
 
-				if info.invalidateFunc != nil {
-					go info.invalidateFunc()
-				}
+	router.Lock()
+	for id, info := range router.ids {
+		if info.expires.Before(now) {
+			delete(router.ids, id)
+
+			if info.invalidateFunc != nil {
+				go info.invalidateFunc()
 			}
 		}
-		router.Unlock()
 	}
+	router.Unlock()
 }
 
 // LookupLiteID returns the session of the Lite ID. It is nil if the Lite ID is not in use.

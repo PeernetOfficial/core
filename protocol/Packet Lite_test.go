@@ -13,6 +13,7 @@ import (
 	mathrand "math/rand"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -295,59 +296,86 @@ func TestLiteRouter(t *testing.T) {
 
 // TestLiteRouterExpiry checks when a Lite ID ends to be in use. A new Lite ID expires after the timeout for the first lite packet.
 // A lite packet that verifies extends it by the timeout for the next one; a packet that does not verify does not extend it.
-func TestLiteRouterExpiry(t *testing.T) {
+// It runs on the clock of a bubble and removes the expired Lite IDs itself.
+func TestLiteRouterExpiry(t *testing.T) { synctest.Test(t, testLiteRouterExpiry) }
+
+func testLiteRouterExpiry(t *testing.T) {
 	sender := generateKeyPair(t)
 	receiver := generateKeyPair(t)
 	other := generateKeyPair(t)
 
-	router := NewLiteRouter()
+	router := &LiteRouter{ids: make(map[LiteID]*LiteSession)}
 
-	timeoutFirst := time.Duration(100+mathrand.Intn(400)) * time.Millisecond
-	t.Logf("timeout for the first lite packet %s", timeoutFirst)
+	timeoutFirst := time.Duration(1+mathrand.Intn(20000)) * time.Millisecond
+	timeout := timeoutFirst + time.Duration(1+mathrand.Intn(60000))*time.Millisecond
+	t.Logf("timeout for the first lite packet %s, for the next one %s", timeoutFirst, timeout)
 
 	var expired [3]atomic.Int32
 	var sessions [3]*LiteSession
 
-	// 0: no lite packet. 1: one lite packet that verifies. 2: one lite packet of another peer.
+	// 0: no lite packet. 1: lite packets that verify. 2: one lite packet of another peer.
 	for n := range sessions {
-		session, err := router.NewLiteID(sender.PublicKey, nil, nil, timeoutFirst, time.Minute, func() { expired[n].Add(1) })
+		session, err := router.NewLiteID(sender.PublicKey, nil, nil, timeoutFirst, timeout, func() { expired[n].Add(1) })
 		if err != nil {
 			t.Fatal(err)
 		}
 		sessions[n] = session
 	}
 
-	valid, err := PacketLiteEncrypt(sender, receiver.PublicKey, sessions[1].ID, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := router.PacketLiteDecode(valid, receiver); err != nil {
-		t.Fatal(err)
+	// receive lets the router decode a lite packet of the peer with the Lite ID.
+	receive := func(from *KeyPair, id LiteID) (err error) {
+		raw, err := PacketLiteEncrypt(from, receiver.PublicKey, id, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = router.PacketLiteDecode(raw, receiver)
+		return err
 	}
 
-	foreign, err := PacketLiteEncrypt(other, receiver.PublicKey, sessions[2].ID, nil, nil)
-	if err != nil {
+	// expect removes the expired Lite IDs and fails the test unless the Lite IDs are in use as given, and the expiration of each one that is not was called once.
+	expect := func(name string, inUse ...bool) {
+		t.Helper()
+
+		router.deleteExpired()
+		synctest.Wait()
+
+		for n, expectInUse := range inUse {
+			if inUse := router.LookupLiteID(sessions[n].ID) != nil; inUse != expectInUse {
+				t.Errorf("%s: Lite ID %d in use %t, expected %t", name, n, inUse, expectInUse)
+			}
+			expectExpired := int32(1)
+			if expectInUse {
+				expectExpired = 0
+			}
+			if count := expired[n].Load(); count != expectExpired {
+				t.Errorf("%s: Lite ID %d: expiration called %d times, expected %d", name, n, count, expectExpired)
+			}
+		}
+	}
+
+	if err := receive(sender, sessions[1].ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := router.PacketLiteDecode(foreign, receiver); err == nil {
+	if err := receive(other, sessions[2].ID); err == nil {
 		t.Fatal("lite packet of another peer decoded")
 	}
 
-	// The router removes expired Lite IDs every 4 seconds.
-	time.Sleep(4*time.Second + timeoutFirst + 500*time.Millisecond)
+	time.Sleep(timeoutFirst)
+	expect("at the timeout for the first lite packet", true, true, true)
 
-	for n, expect := range []bool{false, true, false} {
-		if inUse := router.LookupLiteID(sessions[n].ID) != nil; inUse != expect {
-			t.Errorf("Lite ID %d in use %t, expected %t", n, inUse, expect)
-		}
-		expectExpired := int32(1)
-		if expect {
-			expectExpired = 0
-		}
-		if count := expired[n].Load(); count != expectExpired {
-			t.Errorf("Lite ID %d: expiration called %d times, expected %d", n, count, expectExpired)
-		}
+	time.Sleep(time.Nanosecond)
+	expect("after the timeout for the first lite packet", false, true, false)
+
+	// The second lite packet extends the Lite ID from the time it is received.
+	if err := receive(sender, sessions[1].ID); err != nil {
+		t.Fatal(err)
 	}
+
+	time.Sleep(timeout)
+	expect("at the timeout for the next lite packet", false, true, false)
+
+	time.Sleep(time.Nanosecond)
+	expect("after the timeout for the next lite packet", false, false, false)
 }
 
 // TestPacketLiteRelayVector checks the bytes of a lite packet embedded in a Relay message against a test vector that was created independently from the whitepaper.
