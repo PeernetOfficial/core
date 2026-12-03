@@ -18,13 +18,13 @@ import (
 	"io"
 )
 
-// fileTransferHeaderSize is the size of the header of a file transfer.
-const fileTransferHeaderSize = 24
+// FileTransferHeaderSize is the size of the header of a file transfer.
+const FileTransferHeaderSize = 24
 
 // FileTransferWriteHeader starts writing the header for a file transfer.
 func FileTransferWriteHeader(writer io.Writer, fileSize, offset, transferSize uint64) (err error) {
 	// Send the header: Total File Size, Offset and Transfer Size.
-	header := make([]byte, fileTransferHeaderSize)
+	header := make([]byte, FileTransferHeaderSize)
 	binary.LittleEndian.PutUint64(header[0:8], fileSize)
 	binary.LittleEndian.PutUint64(header[8:16], offset)
 	binary.LittleEndian.PutUint64(header[16:24], transferSize)
@@ -40,7 +40,7 @@ func FileTransferWriteHeader(writer io.Writer, fileSize, offset, transferSize ui
 // FileTransferReadHeader starts reading the header for a file transfer. It will only read the header and keeps the connection open.
 func FileTransferReadHeader(reader io.Reader) (fileSize, offset, transferSize uint64, err error) {
 	// read the header
-	header := make([]byte, fileTransferHeaderSize)
+	header := make([]byte, FileTransferHeaderSize)
 	if _, err = io.ReadFull(reader, header); err != nil {
 		return 0, 0, 0, err
 	}

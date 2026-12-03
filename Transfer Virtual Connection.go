@@ -13,6 +13,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -64,8 +65,11 @@ type VirtualPacketConn struct {
 	receiver *pdt.Receiver
 
 	// internal data
-	closed bool
-	reason int // Reason why it was closed
+	closed        bool
+	reason        int       // Reason why it was closed
+	ended         time.Time // When the transfer ended at this peer
+	dataSize      uint64    // Size of the data of the transfer, if known
+	dataSizeKnown bool
 	sync.Mutex
 }
 
@@ -138,6 +142,7 @@ func (v *VirtualPacketConn) terminate(reason int, err error) (ended bool) {
 
 	v.closed = true
 	v.reason = reason
+	v.ended = time.Now()
 
 	atomic.AddInt32(&v.Peer.transfers, -1)
 
@@ -207,6 +212,46 @@ func (v *VirtualPacketConn) sequenceTerminate() {
 // GetTerminateReason returns the termination reason. 0 = Not yet terminated.
 func (v *VirtualPacketConn) GetTerminateReason() int {
 	return v.reason
+}
+
+// Ended returns when the transfer ended at this peer. It is the zero time while the transfer runs.
+func (v *VirtualPacketConn) Ended() (ended time.Time) {
+	v.Lock()
+	defer v.Unlock()
+
+	return v.ended
+}
+
+// BytesTransferred returns the count of bytes of the data of the transfer that arrived at the peer that requested it:
+// the bytes acknowledged at the peer that serves the transfer, the bytes received at the peer that requested it.
+func (v *VirtualPacketConn) BytesTransferred() (count uint64) {
+	if v.sender != nil {
+		return v.sender.Stats().BytesAcknowledged
+	} else if v.receiver != nil {
+		return v.receiver.Stats().BytesReceived
+	}
+
+	return 0
+}
+
+// DataSize returns the size of the data of the transfer, which for a file transfer is the header and the file data.
+// known is false while this peer does not know the size: at the peer that requested a file transfer until it has read the header, and for a block transfer.
+func (v *VirtualPacketConn) DataSize() (size uint64, known bool) {
+	v.Lock()
+	defer v.Unlock()
+
+	return v.dataSize, v.dataSizeKnown
+}
+
+// setFileDataSize sets the size of the data of a file transfer: the header and the file data of the given size.
+func (v *VirtualPacketConn) setFileDataSize(transferSize uint64) {
+	v.Lock()
+	defer v.Unlock()
+
+	v.dataSize, v.dataSizeKnown = math.MaxUint64, true
+	if transferSize <= math.MaxUint64-protocol.FileTransferHeaderSize {
+		v.dataSize = protocol.FileTransferHeaderSize + transferSize
+	}
 }
 
 // SenderStats returns the statistics of the sender of the data of the transfer. ok is false at the peer that requested the transfer.

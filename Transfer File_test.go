@@ -308,10 +308,14 @@ func TestFileTransfer(t *testing.T) {
 			t.Fatalf("%s: reading the data of the transfer after Close returned the error %v, expected %v", test.name, err, io.ErrClosedPipe)
 		}
 
-		// The statistics: when the transfer started, what the peer that serves the transfer knows of the request, and that all data is acknowledged and received.
+		// The statistics: when the transfer started and ended, the size of its data, what the peer that serves the transfer knows of the request, and that all data is acknowledged and received.
 		for _, transfer := range []*VirtualPacketConn{transferA, transferB} {
 			if transfer.Started.Before(before) || transfer.Started.After(time.Now()) {
 				t.Errorf("%s: the transfer started %s, the request was made after %s", test.name, transfer.Started, before)
+			} else if ended := transfer.Ended(); ended.Before(transfer.Started) || ended.After(time.Now()) {
+				t.Errorf("%s: the transfer ended %s, it started %s", test.name, ended, transfer.Started)
+			} else if size, known := transfer.DataSize(); !known || size != 24+test.transferSize || transfer.BytesTransferred() != size {
+				t.Errorf("%s: size of the data %d, known %t, and %d bytes transferred. Expected %d.", test.name, size, known, transfer.BytesTransferred(), 24+test.transferSize)
 			}
 		}
 
@@ -365,6 +369,18 @@ func TestFileTransferClose(t *testing.T) {
 
 	if transferA.IsTerminated() || transferB.IsTerminated() {
 		t.Fatalf("the transfer ended before the reader is closed: at the peer that requested %t, at the peer that serves %t", transferA.IsTerminated(), transferB.IsTerminated())
+	} else if !transferA.Ended().IsZero() || !transferB.Ended().IsZero() {
+		t.Fatalf("the transfer has the end time %s at the peer that requested and %s at the peer that serves before the reader is closed", transferA.Ended(), transferB.Ended())
+	}
+
+	// Both peers know the size of the data. The peer that requested received at least the header and the bytes read, and a part of the data is acknowledged at the peer that serves.
+	for _, transfer := range []*VirtualPacketConn{transferA, transferB} {
+		if size, known := transfer.DataSize(); !known || size != 24+uint64(len(network.file)) || transfer.BytesTransferred() == 0 || transfer.BytesTransferred() >= size {
+			t.Fatalf("size of the data %d, known %t, and %d bytes transferred. Expected the size %d and a part of it transferred.", size, known, transfer.BytesTransferred(), 24+len(network.file))
+		}
+	}
+	if transferred := transferA.BytesTransferred(); transferred < 24+uint64(len(data)) {
+		t.Fatalf("%d bytes transferred at the peer that requested, expected at least the header and the %d bytes read", transferred, len(data))
 	}
 
 	if err = reader.Close(); err != nil {

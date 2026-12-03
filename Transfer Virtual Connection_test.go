@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -224,5 +225,27 @@ func TestFileRequestNotAvailable(t *testing.T) {
 	}
 	if sentB[0].Control != protocol.TransferControlNotAvailable || sentB[0].LiteID != sentA[0].LiteID || !bytes.Equal(sentB[0].Hash, hash) {
 		t.Errorf("answer with control %d, Lite ID %s, hash %x, expected control 1, Lite ID %s, hash %x", sentB[0].Control, sentB[0].LiteID, sentB[0].Hash, sentA[0].LiteID, hash)
+	}
+}
+
+// TestTransferFileDataSize checks the size of the data of a file transfer: the header and the file data. It is not known before it is set, and the highest size if the sum is above it.
+func TestTransferFileDataSize(t *testing.T) {
+	for _, test := range []struct{ transferSize, expected uint64 }{
+		{0, 24},
+		{1000, 1024},
+		{math.MaxUint64 - 25, math.MaxUint64 - 1},
+		{math.MaxUint64 - 24, math.MaxUint64},
+		{math.MaxUint64 - 23, math.MaxUint64},
+		{math.MaxUint64, math.MaxUint64},
+	} {
+		v := &VirtualPacketConn{}
+		if size, known := v.DataSize(); size != 0 || known {
+			t.Fatalf("size of the data %d, known %t, before it is set", size, known)
+		}
+
+		v.setFileDataSize(test.transferSize)
+		if size, known := v.DataSize(); size != test.expected || !known {
+			t.Errorf("file data of %d bytes: size of the data %d, known %t. Expected %d.", test.transferSize, size, known, test.expected)
+		}
 	}
 }

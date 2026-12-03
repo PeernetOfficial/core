@@ -695,6 +695,16 @@ func TestBlockDownloadClose(t *testing.T) {
 	testTransferEnded(t, "peer that requested", transferA, TransferEndLocal)
 	testTransferEnded(t, "peer that serves", transferB, TransferEndTerminate)
 	network.watchB.expectTerminate(t, "peer that serves", 0, transferB)
+
+	// The size of the data of a block transfer is not known. The first block was received.
+	for _, transfer := range []*VirtualPacketConn{transferA, transferB} {
+		if size, known := transfer.DataSize(); known || size != 0 || transfer.Ended().IsZero() {
+			t.Errorf("size of the data %d, known %t, end time %s", size, known, transfer.Ended())
+		}
+	}
+	if transferred := transferA.BytesTransferred(); transferred < 30000 {
+		t.Errorf("%d bytes transferred at the peer that requested, expected at least the first block", transferred)
+	}
 }
 
 // TestBlockTransferReadError checks a peer that cannot read a block below the height it sent: it ends the transfer with Terminate. The other peer reads an error, and no end of the data.

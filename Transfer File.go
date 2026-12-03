@@ -44,6 +44,7 @@ func (peer *PeerInfo) startFileTransfer(hash []byte, fileSize uint64, offset, li
 	virtualConn := newVirtualPacketConn(peer, true)
 	virtualConn.fileHash = hash
 	virtualConn.Stats = &FileTransferStats{Hash: hash, Direction: DirectionOut, FileSize: fileSize, Offset: offset, Limit: transferSize}
+	virtualConn.setFileDataSize(transferSize)
 
 	if virtualConn.sender, err = pdt.NewSender(int(peer.transferMaxPacketSize()), virtualConn.sendLite); err != nil {
 		virtualConn.terminate(TransferEndLocal, err)
@@ -120,6 +121,8 @@ func (v *VirtualPacketConn) readFileHeader(offset, limit uint64) (reader *fileTr
 		transfer.Close()
 		return nil, 0, err
 	}
+
+	v.setFileDataSize(transferSize)
 
 	return &fileTransferReader{transfer: transfer, remaining: transferSize}, fileSize, nil
 }
