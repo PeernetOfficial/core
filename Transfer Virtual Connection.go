@@ -15,6 +15,7 @@ import (
 	"io"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/PeernetOfficial/core/pdt"
 	"github.com/PeernetOfficial/core/protocol"
@@ -41,6 +42,9 @@ var (
 // VirtualPacketConn is a virtual connection.
 type VirtualPacketConn struct {
 	Peer *PeerInfo
+
+	// Started is when the transfer started at this peer.
+	Started time.Time
 
 	// Stats are maintained by the caller
 	Stats interface{}
@@ -69,8 +73,9 @@ type VirtualPacketConn struct {
 // isFile is whether it is a file transfer; otherwise it is a block transfer.
 func newVirtualPacketConn(peer *PeerInfo, isFile bool) (v *VirtualPacketConn) {
 	v = &VirtualPacketConn{
-		Peer:   peer,
-		isFile: isFile,
+		Peer:    peer,
+		Started: time.Now(),
+		isFile:  isFile,
 	}
 
 	atomic.AddInt32(&peer.transfers, 1)

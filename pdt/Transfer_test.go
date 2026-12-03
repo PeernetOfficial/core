@@ -372,8 +372,8 @@ func (link *testLink) expectData(result testTransferResult, data []byte) {
 		link.t.Fatalf("Close returned the error %v and Read the error %v, expected none and io.EOF", result.errWrite, result.errRead)
 	} else if !bytes.Equal(result.received, data) {
 		link.t.Fatalf("the %d bytes read are not the %d bytes written", len(result.received), len(data))
-	} else if result.sender.BytesAcknowledged != uint64(len(data)) {
-		link.t.Fatalf("%d bytes are acknowledged, %d were written", result.sender.BytesAcknowledged, len(data))
+	} else if result.sender.BytesAcknowledged != uint64(len(data)) || result.receiver.BytesReceived != uint64(len(data)) {
+		link.t.Fatalf("%d bytes are acknowledged and %d received, %d were written", result.sender.BytesAcknowledged, result.receiver.BytesReceived, len(data))
 	} else if link.windowExceeded != 0 {
 		link.t.Fatalf("%d data packets were sent beyond the congestion window", link.windowExceeded)
 	} else if result.receiverMax > 1048576 {

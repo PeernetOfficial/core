@@ -43,6 +43,7 @@ var (
 type ReceiverStats struct {
 	PacketsReceived uint64 // Count of data packets received.
 	AcksSent        uint64 // Count of acknowledgment packets sent.
+	BytesReceived   uint64 // Count of bytes of data received. A byte that is received more than once counts once.
 }
 
 // segment is data held ahead of the reader, from the offset start to before the offset end.
@@ -72,6 +73,7 @@ type Receiver struct {
 
 	packetsReceived uint64
 	acksSent        uint64
+	bytesReceived   uint64
 }
 
 // NewReceiver returns the receiver of a transfer. send sends an acknowledgment packet to the server; it is called while the receiver is locked and must not call the receiver.
@@ -162,8 +164,14 @@ func (r *Receiver) place(start, end uint64, data []byte) (placed bool) {
 			return false
 		}
 		r.segments = slices.Insert(r.segments, first, segment{start: start, end: end})
+		r.bytesReceived += end - start
 	} else {
+		// The bytes that the segments did not hold are new.
 		merged := segment{start: min(start, r.segments[first].start), end: max(end, r.segments[next-1].end)}
+		r.bytesReceived += merged.end - merged.start
+		for _, held := range r.segments[first:next] {
+			r.bytesReceived -= held.end - held.start
+		}
 		r.segments = slices.Replace(r.segments, first, next, merged)
 	}
 
@@ -320,7 +328,7 @@ func (r *Receiver) Stats() (stats ReceiverStats) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 
-	return ReceiverStats{PacketsReceived: r.packetsReceived, AcksSent: r.acksSent}
+	return ReceiverStats{PacketsReceived: r.packetsReceived, AcksSent: r.acksSent, BytesReceived: r.bytesReceived}
 }
 
 // End ends the transfer with an error, which Read returns. It has no effect if the data is complete.

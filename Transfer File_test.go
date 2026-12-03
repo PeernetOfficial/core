@@ -272,6 +272,8 @@ func TestFileTransfer(t *testing.T) {
 		var data []byte
 		var err, errRead error
 
+		before := time.Now()
+
 		testWait(t, test.name, 10*time.Second, func() {
 			if reader, fileSize, transferSize, transferA, err = network.peerB.FileTransferRequest(network.hash, test.offset, test.limit); err == nil {
 				data, errRead = io.ReadAll(reader)
@@ -299,7 +301,13 @@ func TestFileTransfer(t *testing.T) {
 			t.Fatalf("%s: reading the data of the transfer after Close returned the error %v, expected %v", test.name, err, io.ErrClosedPipe)
 		}
 
-		// The statistics: what the peer that serves the transfer knows of the request, and that all data is acknowledged.
+		// The statistics: when the transfer started, what the peer that serves the transfer knows of the request, and that all data is acknowledged and received.
+		for _, transfer := range []*VirtualPacketConn{transferA, transferB} {
+			if transfer.Started.Before(before) || transfer.Started.After(time.Now()) {
+				t.Errorf("%s: the transfer started %s, the request was made after %s", test.name, transfer.Started, before)
+			}
+		}
+
 		statsA, statsB := transferA.Stats.(*FileTransferStats), transferB.Stats.(*FileTransferStats)
 		if statsA.Direction != DirectionIn || statsA.FileSize != size || statsA.Offset != test.offset || statsA.Limit != test.limit || !bytes.Equal(statsA.Hash, network.hash) {
 			t.Errorf("%s: statistics %+v of the peer that requested", test.name, statsA)
@@ -314,8 +322,8 @@ func TestFileTransfer(t *testing.T) {
 
 		if !isSender || !isReceiver || isSenderA || isReceiverB {
 			t.Errorf("%s: sender at the peer that serves %t, at the peer that requested %t; receiver at the peer that requested %t, at the peer that serves %t", test.name, isSender, isSenderA, isReceiver, isReceiverB)
-		} else if sender.BytesAcknowledged != 24+test.transferSize || sender.PacketsSent == 0 || receiver.PacketsReceived == 0 || receiver.AcksSent == 0 {
-			t.Errorf("%s: %d bytes acknowledged, expected %d. Sender %+v, receiver %+v.", test.name, sender.BytesAcknowledged, 24+test.transferSize, sender, receiver)
+		} else if sender.BytesAcknowledged != 24+test.transferSize || receiver.BytesReceived != 24+test.transferSize || sender.PacketsSent == 0 || receiver.PacketsReceived == 0 || receiver.AcksSent == 0 {
+			t.Errorf("%s: %d bytes acknowledged and %d received, expected %d. Sender %+v, receiver %+v.", test.name, sender.BytesAcknowledged, receiver.BytesReceived, 24+test.transferSize, sender, receiver)
 		}
 
 		// The peer that requested sent the request, the other peer no message.

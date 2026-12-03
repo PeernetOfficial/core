@@ -208,6 +208,15 @@ func (receiver *testReceiver) held() (total, inOrder uint64, segments int) {
 	return total, receiver.inOrderEnd() - receiver.readOffset, len(receiver.segments)
 }
 
+// expectReceived fails unless the statistics of the receiver have the count of bytes received.
+func (receiver *testReceiver) expectReceived(what string, expected uint64) {
+	receiver.t.Helper()
+
+	if stats := receiver.Stats(); stats.BytesReceived != expected {
+		receiver.t.Fatalf("%s: %d bytes received, expected %d", what, stats.BytesReceived, expected)
+	}
+}
+
 func TestReceiverAckCount(t *testing.T) { synctest.Test(t, testReceiverAckCount) }
 
 // testReceiverAckCount checks that the receiver sends an acknowledgment packet when it has received 10 data packets since the last one it sent.
@@ -486,7 +495,8 @@ func testReceiverRanges(t *testing.T) {
 
 func TestReceiverDataTwice(t *testing.T) { synctest.Test(t, testReceiverDataTwice) }
 
-// testReceiverDataTwice checks that data which arrives more than once, in data packets that divide it differently and overlap, is returned once and in order.
+// testReceiverDataTwice checks that data which arrives more than once, in data packets that divide it differently and overlap, is returned once and in order,
+// and that each byte counts once as received.
 func testReceiverDataTwice(t *testing.T) {
 	random := testRandom(t, 15)
 	receiver := newTestReceiver(t)
@@ -498,14 +508,20 @@ func testReceiverDataTwice(t *testing.T) {
 		number++
 	}
 
+	receiver.expectReceived("no data packet received", 0)
+
 	receive(100, 200, false) // ahead of the reader
 	receive(100, 200, false) // the same data again
+	receiver.expectReceived("the same data twice", 100)
 	receive(150, 300, false) // overlaps the end of the data held
 	receive(50, 120, false)  // overlaps its start
 	receive(120, 180, false) // within it
+	receiver.expectReceived("data that overlaps the data held", 250)
 	receive(400, 500, false) // a second piece
 	receive(600, 700, false) // a third piece
+	receiver.expectReceived("three pieces", 450)
 	receive(250, 650, false) // covers the second piece and joins all three
+	receiver.expectReceived("three pieces joined", 650)
 
 	if total, inOrder, segments := receiver.held(); total != 650 || inOrder != 0 || segments != 1 {
 		t.Fatalf("the receiver holds %d bytes in %d segments, %d of them next in order. Expected 650 bytes in 1 segment, none next in order.", total, segments, inOrder)
@@ -524,6 +540,7 @@ func testReceiverDataTwice(t *testing.T) {
 
 	time.Sleep(25 * time.Millisecond)
 	receiver.expectAck("data that was read", 25*time.Millisecond, Range{0, 11})
+	receiver.expectReceived("data that was read", 700)
 
 	receive(700, 1000, true) // the end
 	receive(0, 1000, true)   // all data in one data packet, after the data is complete
@@ -534,6 +551,7 @@ func testReceiverDataTwice(t *testing.T) {
 
 	receiver.expectRead("the bytes 300 to 1000", data[300:])
 	receiver.expectReadError("after the last byte", io.EOF)
+	receiver.expectReceived("after the last byte", 1000)
 }
 
 func TestReceiverLast(t *testing.T) { synctest.Test(t, testReceiverLast) }
@@ -737,12 +755,14 @@ func testReceiverRead(t *testing.T) {
 	receiver.receive(7, 0, data, true)
 	time.Sleep(time.Second)
 	receiver.expectNoAck("data packets after End")
+	receiver.expectReceived("data packets after End", 300)
 
 	// End with data that was not read.
 	receiver = newTestReceiver(t)
 	receiver.receive(0, 0, data[0:100], false)
 	receiver.End(errEnd)
 	receiver.expectReadError("End with 100 bytes not read", errEnd)
+	receiver.expectReceived("End with 100 bytes not read", 100)
 
 	// Close: a Read that waits and every Read after it return io.ErrClosedPipe. Data packets are ignored.
 	receiver = newTestReceiver(t)
@@ -853,6 +873,7 @@ func testReceiverBufferFull(t *testing.T) {
 	receiver.receive(1052, 2*megabyte, data[2*megabyte:2*megabyte+1000], false)
 	time.Sleep(time.Second)
 	receiver.expectNoAck("data packets for a full buffer")
+	receiver.expectReceived("data packets for a full buffer", megabyte)
 
 	// A data packet without data holds nothing and is acknowledged.
 	receiver.receive(1053, 2*megabyte, nil, false)
@@ -937,6 +958,7 @@ func testReceiverSegments(t *testing.T) {
 	receiver.receive(1027, 2052, data[2052:2053], false)
 	time.Sleep(time.Second)
 	receiver.expectNoAck("a 1025th segment")
+	receiver.expectReceived("a 1025th segment", 1025)
 
 	// Data that touches a segment adds none: right behind one, right in front of one, between two.
 	receiver.receive(1028, 2049, data[2049:2050], false)
