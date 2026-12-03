@@ -203,6 +203,13 @@ func (network *testFileNetwork) contact(t *testing.T) {
 		reader.Close()
 	})
 
+	// B ends the transfer when the acknowledgment of A arrives.
+	for deadline := time.Now().Add(5 * time.Second); atomic.LoadInt32(&network.peerA.transfers) != 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("first request: the transfer did not end at the peer that serves")
+		}
+	}
+
 	network.watchA.take()
 }
 
