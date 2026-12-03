@@ -13,8 +13,8 @@ import (
 	"sync/atomic"
 
 	"github.com/PeernetOfficial/core/blockchain"
+	"github.com/PeernetOfficial/core/pdt"
 	"github.com/PeernetOfficial/core/protocol"
-	"github.com/PeernetOfficial/core/udt"
 )
 
 // storedBlockchain returns the version and height of the blockchain if the peer stores it with a block: its own blockchain, or a copy in the blockchain cache.
@@ -68,32 +68,25 @@ func (backend *Backend) storedBlocks(publicKey ed25519.PublicKey, version uint64
 }
 
 // startBlockTransfer starts the transfer of blocks of a blockchain of the given height. read returns the block with the number.
+// It returns when all data is acknowledged, or when the transfer ended before.
 func (peer *PeerInfo) startBlockTransfer(BlockchainPublicKey ed25519.PublicKey, height uint64, read func(blockNumber uint64) (raw []byte, found bool), TargetBlocks []protocol.BlockRange, liteID protocol.LiteID) (err error) {
 	virtualConn := newVirtualPacketConn(peer, false)
+	virtualConn.blockchainPublicKey = BlockchainPublicKey
 	virtualConn.Stats = &BlockTransferStats{BlockchainPublicKey: BlockchainPublicKey, Direction: DirectionOut, TargetBlocks: TargetBlocks}
+
+	if virtualConn.sender, err = pdt.NewSender(int(peer.transferMaxPacketSize()), virtualConn.sendLite); err != nil {
+		virtualConn.terminate(TransferEndLocal, err)
+		return err
+	}
 
 	// Use the Lite ID indicated by the remote peer. A request with a Lite ID that is in use is ignored.
 	virtualConn.liteID = liteID
 	if _, registered := peer.Backend.networks.LiteRouter.RegisterLiteID(liteID, peer.PublicKey, &peer.packetKeys, virtualConn, transferTimeout, virtualConn.sequenceTerminate); !registered {
-		virtualConn.Terminate(3)
+		virtualConn.Terminate(TransferEndExpired)
 		return errors.New("lite ID in use")
 	}
 
-	udtConfig := udt.DefaultConfig()
-	udtConfig.MaxPacketSize = peer.transferMaxPacketSize()
-	udtConfig.MaxFlowWinSize = maxFlowWinSize
-
-	// start UDT sender
-	// Set streaming to true, otherwise udtSocket.Read returns the error "Message truncated" in case the reader has a smaller buffer.
-	udtConn, err := udt.DialUDT(udtConfig, virtualConn, virtualConn.incomingData, virtualConn.outgoingData, virtualConn.terminationSignal, true)
-	if err != nil {
-		return err
-	}
-
-	defer udtConn.Close()
-	virtualConn.Stats.(*BlockTransferStats).UDTConn = udtConn
-
-	return sendBlocks(udtConn, read, height, TargetBlocks)
+	return virtualConn.finish(sendBlocks(virtualConn.sender, read, height, TargetBlocks))
 }
 
 // sendBlocks writes the height of the blockchain to the writer, followed by the requested blocks below that height, in the order of the request. read returns the block with the number.
@@ -121,56 +114,46 @@ func sendBlocks(writer io.Writer, read func(blockNumber uint64) (raw []byte, fou
 
 // BlockTransferRequest requests blocks of the blockchain in the given version from the peer.
 // The peer sends the height of the blockchain that it stores, followed by the requested blocks below that height, in the order of the request. See BlockDownload for reading them.
-// The caller must call udtConn.Close() when done. Do not use any of the closing functions of virtualConn.
-func (peer *PeerInfo) BlockTransferRequest(BlockchainPublicKey ed25519.PublicKey, BlockchainVersion uint64, TargetBlocks []protocol.BlockRange) (udtConn *udt.UDTSocket, virtualConn *VirtualPacketConn, err error) {
+// The caller must close the reader. Closing it before all data was read ends the transfer.
+func (peer *PeerInfo) BlockTransferRequest(BlockchainPublicKey ed25519.PublicKey, BlockchainVersion uint64, TargetBlocks []protocol.BlockRange) (reader io.ReadCloser, virtualConn *VirtualPacketConn, err error) {
 	virtualConn = newVirtualPacketConn(peer, false)
+	virtualConn.blockchainPublicKey = BlockchainPublicKey
+	virtualConn.receiver = pdt.NewReceiver(virtualConn.sendLite)
 	virtualConn.Stats = &BlockTransferStats{BlockchainPublicKey: BlockchainPublicKey, Direction: DirectionIn, TargetBlocks: TargetBlocks}
 
 	// New Lite ID. The transfer is terminated if the first lite packet does not appear within transferTimeoutFirst.
 	liteID, err := peer.Backend.networks.LiteRouter.NewLiteID(peer.PublicKey, &peer.packetKeys, virtualConn, transferTimeoutFirst, transferTimeout, virtualConn.sequenceTerminate)
 	if err != nil {
-		virtualConn.Terminate(3)
+		virtualConn.Terminate(TransferEndExpired)
 		return nil, nil, err
 	}
 	virtualConn.liteID = liteID.ID
 
-	udtConfig := udt.DefaultConfig()
-	udtConfig.MaxPacketSize = peer.transferMaxPacketSize()
-	udtConfig.MaxFlowWinSize = maxFlowWinSize
-
-	// start UDT receiver
-	udtListener := udt.ListenUDT(udtConfig, virtualConn, virtualConn.incomingData, virtualConn.outgoingData, virtualConn.terminationSignal)
-
 	// request block transfer
 	err = peer.sendGetBlock(protocol.GetBlockControlRequestStart, BlockchainPublicKey, virtualConn.liteID, BlockchainVersion, TargetBlocks, atomic.AddUint32(&peer.messageSequence, 1))
 	if err != nil {
-		udtListener.Close()
+		virtualConn.terminate(TransferEndLocal, err)
 		return nil, nil, err
 	}
 
-	// accept the connection
-	udtConn, err = udtListener.Accept()
-	if err != nil {
-		udtListener.Close()
-		return nil, nil, err
-	}
-	virtualConn.Stats.(*BlockTransferStats).UDTConn = udtConn
-
-	// We do not close the UDT listener here. It should automatically close after udtConn is closed.
-
-	return udtConn, virtualConn, nil
+	return transferReader{virtualConn}, virtualConn, nil
 }
 
 // BlockDownload downloads the requested blocks of the blockchain in the given version from the remote peer. It returns the height of the blockchain that the remote peer stores.
 // The callback is called for each block: the requested blocks below that height, in the order of the request. The blocks are not verified. The download ends if the callback returns an error.
 func (peer *PeerInfo) BlockDownload(BlockchainPublicKey ed25519.PublicKey, BlockchainVersion uint64, TargetBlocks []protocol.BlockRange, callback func(data []byte, blockNumber uint64) (err error)) (height uint64, err error) {
-	conn, _, err := peer.BlockTransferRequest(BlockchainPublicKey, BlockchainVersion, TargetBlocks)
+	conn, virtualConn, err := peer.BlockTransferRequest(BlockchainPublicKey, BlockchainVersion, TargetBlocks)
 	if err != nil {
 		return 0, err
 	}
 	defer conn.Close()
 
-	return receiveBlocks(conn, TargetBlocks, callback)
+	if height, err = receiveBlocks(conn, TargetBlocks, callback); err != nil {
+		return height, err
+	}
+
+	// The data of the transfer ends with the last block.
+	return height, transferReader{virtualConn}.readEnd()
 }
 
 // receiveBlocks reads the height of the blockchain from the reader, followed by the requested blocks below that height, in the order of the request. The callback is called for each block.
@@ -202,5 +185,4 @@ type BlockTransferStats struct {
 	BlockchainPublicKey ed25519.PublicKey     // Target blockchain
 	Direction           int                   // Direction of the data transfer
 	TargetBlocks        []protocol.BlockRange // List of blocks to transfer
-	UDTConn             *udt.UDTSocket        // Underlying UDT connection
 }

@@ -207,7 +207,7 @@ func (peer *PeerInfo) sendTransfer(control, transferProtocol uint8, hash []byte,
 
 // sendGetBlock sends a get block message
 func (peer *PeerInfo) sendGetBlock(control uint8, blockchainPublicKey ed25519.PublicKey, liteID protocol.LiteID, blockchainVersion uint64, targetBlocks []protocol.BlockRange, sequenceNumber uint32) (err error) {
-	packetRaw, err := protocol.EncodeGetBlock(control, protocol.TransferProtocolUDT, blockchainPublicKey, liteID, blockchainVersion, targetBlocks)
+	packetRaw, err := protocol.EncodeGetBlock(control, protocol.TransferProtocolPDT, blockchainPublicKey, liteID, blockchainVersion, targetBlocks)
 	if err != nil {
 		return err
 	}

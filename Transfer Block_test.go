@@ -22,16 +22,21 @@ import (
 	"time"
 
 	"github.com/PeernetOfficial/core/blockchain"
+	"github.com/PeernetOfficial/core/pdt"
 	"github.com/PeernetOfficial/core/protocol"
 )
 
 // testBackendLive returns a backend with one network on the loopback address. It receives and processes packets until the test ends.
-// Its blockchain has the given height.
+// Its blockchain has the given height. It has 2 workers for command packets and 2 for lite packets, the default of a peer.
 func testBackendLive(t *testing.T, height int) (backend *Backend, network *Network) {
+	return testBackendWorkers(t, height, 2)
+}
+
+// testBackendWorkers returns a backend as testBackendLive does, with the count of workers for command packets and the same count for lite packets.
+func testBackendWorkers(t *testing.T, height, workers int) (backend *Backend, network *Network) {
 	backend, network = testBackendLoopback(t)
 	backend.UserBlockchain = testBlockchain(t, backend.peerPrivateKey, height)
-	backend.networks.rawPacketsIncoming = make(chan networkWire, 1000)
-	backend.networks.litePacketsIncoming = make(chan networkWire, 1000)
+	backend.networks.startWorkers(workers, workers)
 
 	t.Cleanup(func() {
 		network.isTerminated = true
@@ -39,8 +44,6 @@ func testBackendLive(t *testing.T, height int) (backend *Backend, network *Netwo
 	})
 
 	go network.Listen()
-	go backend.networks.packetWorker()
-	go backend.networks.packetWorkerLite()
 
 	return backend, network
 }
@@ -290,7 +293,7 @@ func TestSendBlocksWriteError(t *testing.T) {
 
 // TestBlockRequestRefused checks that a block request returns with an error when the peer answers Not available:
 // the peer has no block, it is asked for a blockchain other than its own, or for a version of its blockchain other than the one it has.
-// The request returns before the time that the peer waits for the first lite packet.
+// The request returns within a second.
 func TestBlockRequestRefused(t *testing.T) {
 	testRootPeers(t)
 
@@ -302,14 +305,14 @@ func TestBlockRequestRefused(t *testing.T) {
 
 	otherPublicKey, _, _ := ed25519.GenerateKey(rand.Reader)
 
-	if _, err := testBlockRequest(t, "peer without a block", peerB, backendB.peerPublicKey, 0, protocol.BlockRange{Offset: 0, Limit: 1}, 5*time.Second); err == nil {
-		t.Errorf("peer without a block: no error returned")
+	if _, err := testBlockRequest(t, "peer without a block", peerB, backendB.peerPublicKey, 0, protocol.BlockRange{Offset: 0, Limit: 1}, time.Second); err != errTransferNotAvailable {
+		t.Errorf("peer without a block: the error %v returned, expected %v", err, errTransferNotAvailable)
 	}
-	if _, err := testBlockRequest(t, "other blockchain", peerB, otherPublicKey, 0, protocol.BlockRange{Offset: 0, Limit: 1}, 5*time.Second); err == nil {
-		t.Errorf("other blockchain: no error returned")
+	if _, err := testBlockRequest(t, "other blockchain", peerB, otherPublicKey, 0, protocol.BlockRange{Offset: 0, Limit: 1}, time.Second); err != errTransferNotAvailable {
+		t.Errorf("other blockchain: the error %v returned, expected %v", err, errTransferNotAvailable)
 	}
-	if blocks, err := testBlockRequest(t, "other version", peerC, backendC.peerPublicKey, 1, protocol.BlockRange{Offset: 0, Limit: 1}, 5*time.Second); err == nil {
-		t.Errorf("other version: no error returned, %d blocks received", len(blocks))
+	if blocks, err := testBlockRequest(t, "other version", peerC, backendC.peerPublicKey, 1, protocol.BlockRange{Offset: 0, Limit: 1}, time.Second); err != errTransferNotAvailable {
+		t.Errorf("other version: the error %v returned, expected %v, %d blocks received", err, errTransferNotAvailable, len(blocks))
 	}
 }
 
@@ -375,8 +378,8 @@ func TestBlockRequestNoAnswer(t *testing.T) {
 	backend, network := testBackendLive(t, 0)
 	peer, _, _ := testPeerSocket(t, backend, network)
 
-	if _, err := testBlockRequest(t, "silent peer", peer, peer.PublicKey, 0, protocol.BlockRange{Offset: 0, Limit: 1}, 15*time.Second); err == nil {
-		t.Errorf("silent peer: no error returned")
+	if _, err := testBlockRequest(t, "silent peer", peer, peer.PublicKey, 0, protocol.BlockRange{Offset: 0, Limit: 1}, 15*time.Second); err != errTransferExpired {
+		t.Errorf("silent peer: the error %v returned, expected %v", err, errTransferExpired)
 	}
 }
 
@@ -624,7 +627,7 @@ func TestBlockRequestNotAvailable(t *testing.T) {
 	liteIDOther[0] ^= 1
 
 	notAvailable := func(liteID protocol.LiteID, sequence uint32) {
-		payload, err := protocol.EncodeGetBlock(protocol.GetBlockControlNotAvailable, protocol.TransferProtocolUDT, peer.PublicKey, liteID, 0, nil)
+		payload, err := protocol.EncodeGetBlock(protocol.GetBlockControlNotAvailable, protocol.TransferProtocolPDT, peer.PublicKey, liteID, 0, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -654,5 +657,181 @@ func TestBlockRequestNotAvailable(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("Not available with the Lite ID of the request: the request did not return")
+	}
+}
+
+// TestBlockDownloadClose checks that a peer whose callback ends a block download before the data is complete ends the transfer: it sends Terminate with the Lite ID, which ends the transfer at the other peer.
+// The blocks are larger than what the peer that requested holds for the reader, so the data is not complete when the first block is read.
+func TestBlockDownloadClose(t *testing.T) {
+	network := testFilePeers(t, 1, 0)
+	testBlockchainAppendSize(t, network.backendB, 50, 30000, 30000)
+	key := network.backendB.peerPublicKey
+
+	var count int
+	var err error
+
+	testWait(t, "download", 10*time.Second, func() {
+		_, err = network.peerB.BlockDownload(key, 0, []protocol.BlockRange{{Offset: 0, Limit: 50}}, func(data []byte, blockNumber uint64) error {
+			count++
+			return errTestOther
+		})
+	})
+
+	if err != errTestOther || count != 1 {
+		t.Fatalf("the download returned the error %v after %d blocks, expected the error of the callback after 1", err, count)
+	}
+
+	// The peer that requested sent the request and Terminate.
+	transfers, getBlocks := network.watchA.take()
+	if len(transfers) != 0 || len(getBlocks) != 2 || getBlocks[0].Control != protocol.GetBlockControlRequestStart {
+		t.Fatalf("%d Transfer and %d Get Block messages sent, expected the request and Terminate", len(transfers), len(getBlocks))
+	} else if getBlocks[1].Control != protocol.GetBlockControlTerminate || getBlocks[1].LiteID != getBlocks[0].LiteID || !getBlocks[1].BlockchainPublicKey.Equal(key) {
+		t.Fatalf("Get Block message with control %d, Lite ID %s and public key %x sent. Expected Terminate with the Lite ID %s and the public key %x.", getBlocks[1].Control, getBlocks[1].LiteID, getBlocks[1].BlockchainPublicKey, getBlocks[0].LiteID, key)
+	}
+
+	transferA := testTransferOf(t, "peer that requested", network.backendA, getBlocks[0].LiteID)
+	transferB := testTransferOf(t, "peer that serves", network.backendB, transferA.liteID)
+
+	testTransferEnded(t, "peer that requested", transferA, TransferEndLocal)
+	testTransferEnded(t, "peer that serves", transferB, TransferEndTerminate)
+	network.watchB.expectTerminate(t, "peer that serves", 0, transferB)
+}
+
+// TestBlockTransferReadError checks a peer that cannot read a block below the height it sent: it ends the transfer with Terminate. The other peer reads an error, and no end of the data.
+func TestBlockTransferReadError(t *testing.T) {
+	network := testFilePeers(t, 1, 0)
+	network.contact(t)
+	key := network.backendB.peerPublicKey
+
+	transferA := testRequestedTransfer(t, network.peerB, false)
+	transferA.blockchainPublicKey = key
+	targets := []protocol.BlockRange{{Offset: 0, Limit: 5}}
+
+	// Blocks 0 to 2 are read, block 3 is not found.
+	chain := [][]byte{testBlockData(0, 2000), testBlockData(1, 2000), testBlockData(2, 2000)}
+	read := func(blockNumber uint64) (raw []byte, found bool) {
+		if blockNumber >= uint64(len(chain)) {
+			return nil, false
+		}
+		return chain[blockNumber], true
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- network.peerA.startBlockTransfer(key, 5, read, targets, transferA.liteID) }()
+
+	var blocks [][]byte
+	var err error
+
+	testWait(t, "blocks", 10*time.Second, func() {
+		_, err = receiveBlocks(transferReader{transferA}, targets, func(data []byte, blockNumber uint64) error {
+			blocks = append(blocks, data)
+			return nil
+		})
+	})
+
+	if err != errTransferTerminate || len(blocks) > len(chain) {
+		t.Fatalf("%d blocks read with the error %v, expected at most %d and the error %v", len(blocks), err, len(chain), errTransferTerminate)
+	}
+	for n, block := range blocks {
+		if !bytes.Equal(block, chain[n]) {
+			t.Errorf("block %d differs", n)
+		}
+	}
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatalf("the peer that serves returned no error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the peer that serves did not return")
+	}
+
+	transferB := testTransferOf(t, "peer that serves", network.backendB, transferA.liteID)
+	network.watchB.expectTerminate(t, "peer that serves", 1, transferB)
+	network.watchA.expectTerminate(t, "peer that requested", 0, transferA)
+	testTransferEnded(t, "peer that serves", transferB, TransferEndLocal)
+	testTransferEnded(t, "peer that requested", transferA, TransferEndTerminate)
+}
+
+// TestBlockDownloadEnd checks that a block download returns when the data of the transfer ended with the last block. The request is for blocks 0 and 1.
+// If data follows the last block, the download returns an error. Terminate is sent if the data of the transfer is not complete then.
+func TestBlockDownloadEnd(t *testing.T) {
+	server := testTransferServerNew(t)
+	key := server.peer.PublicKey
+	chain := [][]byte{testBlockData(0, 300), testBlockData(1, 300)}
+
+	// data returns the height followed by the first blocks and the bytes.
+	data := func(height uint64, blocks int, more []byte) []byte {
+		var buffer bytes.Buffer
+		protocol.BlockTransferWriteHeight(&buffer, height)
+		for n := 0; n < blocks; n++ {
+			buffer.Write(chain[n])
+		}
+		buffer.Write(more)
+		return buffer.Bytes()
+	}
+
+	for _, test := range []struct {
+		name      string
+		packets   [][]byte // The data packets of the answer
+		later     [][]byte // Data packets that follow 200 ms later
+		err       error    // The error that the download returns
+		blocks    int      // The count of blocks that the callback is called with
+		terminate int      // The count of Terminate messages sent
+		reason    int      // The reason the transfer ended with
+	}{
+		{name: "two blocks", packets: [][]byte{pdt.EncodeData(true, 0, 0, data(2, 2, nil))}, blocks: 2, reason: TransferEndComplete},
+		{name: "height above the blocks requested", packets: [][]byte{pdt.EncodeData(true, 0, 0, data(100, 2, nil))}, blocks: 2, reason: TransferEndComplete},
+		{name: "height 1", packets: [][]byte{pdt.EncodeData(true, 0, 0, data(1, 1, nil))}, blocks: 1, reason: TransferEndComplete},
+		{name: "end of the data in a later data packet", packets: [][]byte{pdt.EncodeData(false, 0, 0, data(2, 2, nil))}, later: [][]byte{pdt.EncodeData(true, 1, 608, nil)}, blocks: 2, reason: TransferEndComplete},
+		{name: "data after the last block", packets: [][]byte{pdt.EncodeData(false, 0, 0, data(2, 2, []byte{1}))}, err: errTransferDataAfterEnd, blocks: 2, terminate: 1, reason: TransferEndLocal},
+		{name: "data after the last block, data complete", packets: [][]byte{pdt.EncodeData(true, 0, 0, data(2, 2, []byte{1}))}, err: errTransferDataAfterEnd, blocks: 2, reason: TransferEndComplete},
+		{name: "block after the height", packets: [][]byte{pdt.EncodeData(false, 0, 0, data(1, 2, nil))}, err: errTransferDataAfterEnd, blocks: 1, terminate: 1, reason: TransferEndLocal},
+	} {
+		var blocks [][]byte
+		var err error
+		done := make(chan struct{})
+
+		go func() {
+			defer close(done)
+
+			_, err = server.peer.BlockDownload(key, 0, []protocol.BlockRange{{Offset: 0, Limit: 2}}, func(data []byte, blockNumber uint64) error {
+				blocks = append(blocks, data)
+				return nil
+			})
+		}()
+
+		liteID := server.watch.request(t, test.name)
+		server.send(liteID, test.packets...)
+
+		// The download does not return before the end of the data of the transfer is read.
+		if test.later != nil {
+			select {
+			case <-done:
+				t.Fatalf("%s: the download returned before the data of the transfer ended", test.name)
+			case <-time.After(200 * time.Millisecond):
+			}
+			server.send(liteID, test.later...)
+		}
+
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: the download did not return", test.name)
+		}
+
+		if err != test.err || len(blocks) != test.blocks {
+			t.Fatalf("%s: the download returned the error %v after %d blocks, expected the error %v after %d", test.name, err, len(blocks), test.err, test.blocks)
+		}
+		for n, block := range blocks {
+			if !bytes.Equal(block, chain[n]) {
+				t.Errorf("%s: block %d differs", test.name, n)
+			}
+		}
+
+		transfer := testTransferOf(t, test.name, server.backend, liteID)
+		server.watch.expectTerminate(t, test.name, test.terminate, transfer)
+		testTransferEnded(t, test.name, transfer, test.reason)
 	}
 }

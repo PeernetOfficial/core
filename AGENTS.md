@@ -4,7 +4,7 @@ Rules for AI agents working in this repository.
 
 ## What this repo is
 
-`github.com/PeernetOfficial/core` — the Peernet core library in Go. It is the reference implementation of the Peernet protocol: connectivity, Kademlia DHT, per-user blockchain, warehouse (file storage), UDT transfers, encryption, search. Every Peernet client (first of all the reference client `Cmd`) builds on it. Public on GitHub; `origin` is the source of truth.
+`github.com/PeernetOfficial/core` — the Peernet core library in Go. It is the reference implementation of the Peernet protocol: connectivity, Kademlia DHT, per-user blockchain, warehouse (file storage), PDT transfers, encryption, search. Every Peernet client (first of all the reference client `Cmd`) builds on it. Public on GitHub; `origin` is the source of truth.
 
 ## Hard rules
 
@@ -20,7 +20,7 @@ Rules for AI agents working in this repository.
 
 | Path | Purpose |
 |---|---|
-| `*.go` (root, package `core`) | Backend: init, config, network listen/detect, Kademlia, connections, ping, message sending, block/UDT transfers, bootstrap. Entry point is `Init` in `Peernet.go`. |
+| `*.go` (root, package `core`) | Backend: init, config, network listen/detect, Kademlia, connections, ping, message sending, block/file transfers, bootstrap. Entry point is `Init` in `Peernet.go`. |
 | `protocol/` | Wire format: packet and message encoding, commands, hashes, sequences. |
 | `dht/` | Kademlia routing table, node search client, information requests. |
 | `blockchain/` | Per-user blockchain: blocks, records (files, profile, tags). |
@@ -28,7 +28,7 @@ Rules for AI agents working in this repository.
 | `merkle/` | Merkle tree and fragments. |
 | `search/` | Local search index, term normalization, text-to-hash. |
 | `store/` | Key-value store backends (memory, pogreb, pebble). |
-| `udt/` | UDT transport implementation (own copy; `udt/packet/` has the packet types). |
+| `pdt/` | Peernet Data Transfer protocol: data packet and acknowledgment packet, receiver, sender with loss detection and congestion control. |
 | `upnp/`, `reuseport/`, `sanitize/`, `system/` | UPnP port mapping, socket reuse, filename sanitizing, package file reading. |
 | `webapi/` | HTTP API on top of the backend; also exports high-level functions clients call directly. |
 | `Config Default.yaml` | Default config template written on first run; localhost paths only. |
@@ -37,7 +37,7 @@ Rules for AI agents working in this repository.
 
 ## Code conventions
 
-- Go file names are capitalized words separated by spaces (`Network Detection.go`, `Transfer UDT.go`); match that for new files. Tests are `*_test.go` next to the code.
+- Go file names are capitalized words separated by spaces (`Network Detection.go`, `Transfer File.go`); match that for new files. Tests are `*_test.go` next to the code.
 - Every Go file starts with the header block:
   ```
   /*

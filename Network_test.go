@@ -25,13 +25,13 @@ import (
 
 // testPacketWorker lets the packet worker process the incoming packets and returns when it is done.
 func testPacketWorker(backend *Backend, packets ...networkWire) {
-	backend.networks.rawPacketsIncoming = make(chan networkWire, len(packets))
+	queue := make(chan networkWire, len(packets))
 	for _, packet := range packets {
-		backend.networks.rawPacketsIncoming <- packet
+		queue <- packet
 	}
-	close(backend.networks.rawPacketsIncoming)
+	close(queue)
 
-	backend.networks.packetWorker()
+	backend.networks.packetWorker(queue)
 }
 
 // testPacket returns the packet as the sender transmits it to the receiver.

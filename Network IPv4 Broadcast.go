@@ -88,8 +88,8 @@ func (network *Network) BroadcastIPv4Listen() {
 			continue
 		}
 
-		// send the packet to a channel which is processed by multiple workers.
-		network.networkGroup.rawPacketsIncoming <- networkWire{network: network, sender: sender.(*net.UDPAddr), raw: buffer[:length], receiverKeyPair: ipv4BroadcastKeyPair, unicast: false}
+		// send the packet to the queue of the worker that processes the packets of the sender.
+		network.networkGroup.workerQueue(network.networkGroup.rawPacketsIncoming, sender.(*net.UDPAddr)) <- networkWire{network: network, sender: sender.(*net.UDPAddr), raw: buffer[:length], receiverKeyPair: ipv4BroadcastKeyPair, unicast: false}
 	}
 }
 

@@ -11,7 +11,9 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"io"
+	"math"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -117,7 +119,13 @@ func TestRelayBlockDownload(t *testing.T) {
 		}
 	}
 
-	// The request is one Relay message without the LITE flag; the lite packets go in both directions.
+	// The request is one Relay message without the LITE flag; the lite packets go in both directions. The acknowledgment packet of the last data packet is under way when the download returns.
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if _, _, _, atB, _ := net.counts(); atB >= 2 {
+			break
+		}
+	}
+
 	atR, lite, file, atB, _ := net.counts()
 	t.Logf("Relay messages at the relay: %d, with LITE %d, with FILE %d; at B: %d", atR, lite, file, atB)
 	if file != 0 || atR-lite != 1 || lite < 2 || atB < 2 {
@@ -145,21 +153,14 @@ func testRelayFileRequest(t *testing.T, name string, peer *PeerInfo, hash []byte
 	go func() {
 		defer close(done)
 
-		udtConn, _, errR := peer.FileTransferRequestUDT(hash, 0, 0)
+		reader, _, _, _, errR := peer.FileTransferRequest(hash, 0, math.MaxUint64)
 		if errR != nil {
 			err = errR
 			return
 		}
-		defer udtConn.Close()
+		defer reader.Close()
 
-		_, transferSize, errR := protocol.FileTransferReadHeader(udtConn)
-		if errR != nil {
-			err = errR
-			return
-		}
-
-		data = make([]byte, transferSize)
-		_, err = io.ReadFull(udtConn, data)
+		data, err = io.ReadAll(reader)
 	}()
 
 	select {
@@ -250,6 +251,17 @@ func TestRelayFileTransfer(t *testing.T) {
 		t.Errorf("relay without a connection: returned after %s, expected at once", elapsed)
 	}
 
+	// The same holds for a block request. No transfer is running with the peer after the two requests.
+	start = time.Now()
+	if _, _, err := peer.BlockTransferRequest(peer.PublicKey, 0, []protocol.BlockRange{{Offset: 0, Limit: 1}}); err == nil {
+		t.Error("block request, relay without a connection: no error returned")
+	} else if elapsed := time.Since(start); elapsed > transferTimeoutFirst/2 {
+		t.Errorf("block request, relay without a connection: returned after %s, expected at once", elapsed)
+	}
+	if count := atomic.LoadInt32(&peer.transfers); count != 0 {
+		t.Errorf("relay without a connection: %d transfers are running with the peer", count)
+	}
+
 	// A block transfer through the same relay is not affected.
 	if _, _, err := testBlockDownload(t, "blockchain without a block", net.peerB, net.backendB.peerPublicKey, 0, []protocol.BlockRange{{Offset: 0, Limit: 1}}, 10*time.Second); err == nil {
 		t.Error("blockchain without a block: no error returned")
@@ -281,11 +293,11 @@ func TestRelayReceiveRequest(t *testing.T) {
 	var liteID protocol.LiteID
 	rand.Read(liteID[:])
 
-	getBlock, err := protocol.EncodeGetBlock(protocol.GetBlockControlRequestStart, protocol.TransferProtocolUDT, unknown, liteID, 0, []protocol.BlockRange{{Offset: 0, Limit: 1}})
+	getBlock, err := protocol.EncodeGetBlock(protocol.GetBlockControlRequestStart, protocol.TransferProtocolPDT, unknown, liteID, 0, []protocol.BlockRange{{Offset: 0, Limit: 1}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	transfer, err := protocol.EncodeTransfer(protocol.TransferControlRequestStart, protocol.TransferProtocolUDT, make([]byte, protocol.HashSize), liteID, 0, 0)
+	transfer, err := protocol.EncodeTransfer(protocol.TransferControlRequestStart, protocol.TransferProtocolPDT, make([]byte, protocol.HashSize), liteID, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

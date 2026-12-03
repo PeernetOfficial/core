@@ -14,7 +14,7 @@ Control = 0: Request Start
 42      8      Offset to start reading in the file
 50      8      Limit of bytes to read at the offset
 
-Offset + limit must not exceed the file size. The file data is sent in lite packets.
+The file data is sent in lite packets.
 
 */
 
@@ -30,7 +30,7 @@ import (
 type MessageTransfer struct {
 	*MessageRaw             // Underlying raw message.
 	Control          uint8  // Control. See TransferControlX.
-	TransferProtocol uint8  // Transfer protocol: 0 = UDT
+	TransferProtocol uint8  // Transfer protocol: 0 = PDT
 	Hash             []byte // Hash of the file to transfer.
 	LiteID           LiteID // Lite ID of the transfer. It identifies the lite packets of the transfer.
 	Offset           uint64 // Offset to start reading at. Only TransferControlRequestStart.
@@ -38,13 +38,13 @@ type MessageTransfer struct {
 }
 
 const (
-	TransferControlRequestStart = 0 // Request start transfer of file. Data at byte 42 is the offset and the limit to read, each 8 bytes. Limit may be 0 to indicate entire file.
+	TransferControlRequestStart = 0 // Request start transfer of file. Data at byte 42 is the offset and the limit to read, each 8 bytes.
 	TransferControlNotAvailable = 1 // Requested file not available
 	TransferControlTerminate    = 2 // Terminate
 )
 
 const (
-	TransferProtocolUDT = 0 // UDT in lite packets.
+	TransferProtocolPDT = 0 // PDT in lite packets.
 )
 
 // Size of a Transfer message up to the Lite ID, and of one that requests a transfer.

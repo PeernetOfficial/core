@@ -9,6 +9,7 @@ Temporary download code to provide dummy results for testing. To be replaced!
 package webapi
 
 import (
+	"math"
 	"os"
 	"time"
 
@@ -42,7 +43,7 @@ func (info *downloadInfo) Download() {
 	//fmt.Printf("Download start of %s\n", hex.EncodeToString(info.hash))
 
 	// try to download the entire file
-	reader, fileSize, transferSize, err := FileStartReader(info.peer, info.hash, 0, 0, nil)
+	reader, fileSize, transferSize, err := FileStartReader(info.peer, info.hash, 0, math.MaxUint64, nil)
 	if reader != nil {
 		defer reader.Close()
 	}
