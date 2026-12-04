@@ -218,73 +218,54 @@ func (blockchain *Blockchain) IterateDeleteRecord(callbackFile func(file *BlockR
 			return 0, 0, StatusCorruptBlock
 		}
 
-		// loop through all file records in this block
-		var newFileRecords []BlockRecordFile
-
-		if callbackFile == nil {
-			newFileRecords = filesD
-		} else {
-			for n := range filesD {
-				switch callbackFile(&filesD[n]) {
-				case 0: // no action on record
-					newFileRecords = append(newFileRecords, filesD[n])
-
-				case 1: // delete record
-					refactorBlock = true
-					refactorBlockchain = true
-
-				case 2: // replace record
-					newFileRecords = append(newFileRecords, filesD[n])
-					refactorBlock = true
-					refactorBlockchain = true
-
-				case 3: // error blockchain corrupt
-					return 0, 0, StatusCorruptBlockRecord
-				}
-			}
-		}
-
-		// loop through all other (non-file) records in this block
+		// Loop through the records of this block in their order. A record that is kept stays as it is, with its date.
 		var newRecordsRaw []BlockRecordRaw
+		fileIndex := 0
 
 		for n := range block.RecordsRaw {
-			// File records were already handled in above loop.
-			if block.RecordsRaw[n].Type == RecordTypeFile {
-				continue
+			record := block.RecordsRaw[n]
+			deleteAction := 0
+
+			if record.Type == RecordTypeFile {
+				file := &filesD[fileIndex]
+				fileIndex++
+
+				if callbackFile != nil {
+					if deleteAction = callbackFile(file); deleteAction == 2 {
+						// The record is encoded again from the file. It keeps its date.
+						encoded, err := encodeBlockRecordFiles([]BlockRecordFile{*file})
+						if err != nil {
+							return 0, 0, StatusCorruptBlock
+						}
+
+						encoded[0].Date = record.Date
+						record = encoded[0]
+					}
+				}
+			} else if callbackOther != nil {
+				deleteAction = callbackOther(&record)
 			}
 
-			if callbackOther == nil {
-				newRecordsRaw = append(newRecordsRaw, block.RecordsRaw[n])
-			} else {
-				switch callbackOther(&block.RecordsRaw[n]) {
-				case 0: // no action on record
-					newRecordsRaw = append(newRecordsRaw, block.RecordsRaw[n])
+			switch deleteAction {
+			case 0: // no action on record
+				newRecordsRaw = append(newRecordsRaw, record)
 
-				case 1: // delete record
-					refactorBlock = true
-					refactorBlockchain = true
+			case 1: // delete record
+				refactorBlock = true
+				refactorBlockchain = true
 
-				case 2: // replace record
-					newRecordsRaw = append(newRecordsRaw, block.RecordsRaw[n])
-					refactorBlock = true
-					refactorBlockchain = true
+			case 2: // replace record
+				newRecordsRaw = append(newRecordsRaw, record)
+				refactorBlock = true
+				refactorBlockchain = true
 
-				case 3: // error blockchain corrupt
-					return 0, 0, StatusCorruptBlockRecord
-				}
+			case 3: // error blockchain corrupt
+				return 0, 0, StatusCorruptBlockRecord
 			}
 		}
 
 		// If refactor, re-calculate the block. All later blocks need to be re-encoded due to change of previous block hash. The version number needs to change.
 		if refactorBlock {
-			// re-encode the block
-			filesRecords, err := encodeBlockRecordFiles(newFileRecords)
-			if err != nil {
-				return 0, 0, StatusCorruptBlock
-			}
-
-			newRecordsRaw = append(newRecordsRaw, filesRecords...)
-
 			if len(newRecordsRaw) > 0 {
 				blockchainNew = append(blockchainNew, Block{OwnerPublicKey: blockchain.publicKey, RecordsRaw: newRecordsRaw, BlockchainVersion: refactorVersion, Number: uint64(len(blockchainNew))})
 			}

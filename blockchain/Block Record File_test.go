@@ -323,3 +323,92 @@ func TestFileRecordRebuild(t *testing.T) {
 
 	testFileRecordsEqual(t, listed, files[1:])
 }
+
+// TestRebuildRecords checks that the records that remain when a blockchain is rebuilt are the records as they were, with their dates and in their order.
+func TestRebuildRecords(t *testing.T) {
+	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	chain := testChain(t, privateKey, 1, 10)
+
+	files := []BlockRecordFile{
+		testFileRecord(TagFromText(TagName, "a.txt"), TagFromText(TagFolder, "documents/sub folder")),
+		testFileRecord(TagFromText(TagName, "b.txt"), TagFromText(TagFolder, "documents/sub folder")),
+		testFileRecord(TagFromText(TagName, "c.txt"), TagFromText(TagFolder, "documents/sub folder"), BlockRecordFileTag{Type: 1000, Data: []byte{1, 2, 3}}),
+	}
+	filesRaw, err := encodeBlockRecordFiles(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profileRaw, err := encodeBlockRecordProfile([]BlockRecordProfile{ProfileFieldFromText(ProfileName, "Name"), ProfileFieldFromText(ProfileEmail, "Email"), {Type: 1000, Data: []byte{4, 5, 6}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// One block with file records and other records in turn. Each record has a date of its own, in the past.
+	records := []BlockRecordRaw{filesRaw[0], profileRaw[0], filesRaw[1], profileRaw[1], filesRaw[2], profileRaw[2]}
+	for n := range records {
+		records[n].Date = time.Unix(1700000000+int64(mathrand.Intn(100000000)), 0)
+	}
+
+	if _, _, status := chain.Append(records); status != StatusOK {
+		t.Fatalf("appending the block: status %d", status)
+	}
+
+	// expect checks the records of block 1 against the records given by their index in the block that was appended.
+	expect := func(name string, version uint64, indexes ...int) {
+		t.Helper()
+
+		if _, _, chainVersion := chain.Header(); chainVersion != version {
+			t.Fatalf("%s: blockchain version %d, expected %d", name, chainVersion, version)
+		}
+
+		block, err := decodeBlock(testChainBlock(t, chain, 1), chain.publicKey)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		} else if len(block.RecordsRaw) != len(indexes) {
+			t.Fatalf("%s: the block has %d records, expected %d", name, len(block.RecordsRaw), len(indexes))
+		}
+
+		for n, index := range indexes {
+			if record := block.RecordsRaw[n]; record.Type != records[index].Type || !bytes.Equal(record.Data, records[index].Data) {
+				t.Errorf("%s: record %d of the block is not record %d of the block that was appended", name, n, index)
+			} else if !record.Date.Equal(records[index].Date) {
+				t.Errorf("%s: record %d of the block has the date %s, expected %s", name, n, record.Date.UTC(), records[index].Date.UTC())
+			}
+		}
+	}
+
+	expect("as appended", 0, 0, 1, 2, 3, 4, 5)
+
+	if _, _, deleted, status := chain.DeleteFiles([]uuid.UUID{files[1].ID}); status != StatusOK || len(deleted) != 1 {
+		t.Fatalf("deleting a file: status %d, %d files deleted", status, len(deleted))
+	}
+	expect("a file deleted", 1, 0, 1, 3, 4, 5)
+
+	if _, _, status := chain.ProfileDelete([]uint16{ProfileName}); status != StatusOK {
+		t.Fatalf("deleting a profile field: status %d", status)
+	}
+	expect("a profile field deleted", 2, 0, 3, 4, 5)
+
+	// A file record that is replaced is encoded again from the file and keeps its date and its place.
+	_, _, status := chain.IterateDeleteRecord(func(file *BlockRecordFile) (deleteAction int) {
+		if file.ID == files[2].ID {
+			file.Tags = []BlockRecordFileTag{TagFromText(TagName, "renamed.txt")}
+			return 2
+		}
+		return 0
+	}, nil)
+	if status != StatusOK {
+		t.Fatalf("replacing a file record: status %d", status)
+	}
+
+	files[2].Tags = []BlockRecordFileTag{TagFromText(TagName, "renamed.txt")}
+	if filesRaw, err = encodeBlockRecordFiles(files[2:]); err != nil {
+		t.Fatal(err)
+	}
+	records[4].Data = filesRaw[0].Data
+	expect("a file record replaced", 3, 0, 3, 4, 5)
+}
