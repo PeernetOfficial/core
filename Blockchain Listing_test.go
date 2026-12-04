@@ -381,7 +381,7 @@ func TestAnnouncementResponseCached(t *testing.T) {
 		t.Helper()
 
 		announcement := &protocol.MessageAnnouncement{MessageRaw: &protocol.MessageRaw{}, Features: 1 << protocol.FeatureIPv4Listen}
-		announcement.FindBlockchain = [][]byte{other}
+		announcement.FindBlockchain = testFindKeys(5, other)
 
 		records = nil
 		requester.cmdAnouncement(announcement, nil)
@@ -502,7 +502,7 @@ func TestAnnouncementResponseListing(t *testing.T) {
 		{"blockchain without listing", unknown, 0, false},
 	} {
 		announcement := &protocol.MessageAnnouncement{MessageRaw: &protocol.MessageRaw{}, Features: 1<<protocol.FeatureIPv4Listen | 1<<protocol.FeatureIPv6Listen, UserAgent: userAgent}
-		announcement.FindBlockchain = [][]byte{test.key}
+		announcement.FindBlockchain = testFindKeys(5, test.key)
 
 		records = nil
 		requester.cmdAnouncement(announcement, nil)
@@ -560,7 +560,7 @@ func TestAnnouncementResponseListing(t *testing.T) {
 
 	// With the first packet at its largest, the size is the one the limit of 2 storing peers is computed from: 1232 bytes.
 	announcement := &protocol.MessageAnnouncement{MessageRaw: &protocol.MessageRaw{}, Features: 1<<protocol.FeatureIPv4Listen | 1<<protocol.FeatureIPv6Listen}
-	announcement.FindBlockchain = [][]byte{other}
+	announcement.FindBlockchain = testFindKeys(5, other)
 	requester.cmdAnouncement(announcement, nil)
 
 	packets, err := protocol.EncodeResponse(true, records, 0, 0, 0, userAgent)
@@ -593,7 +593,7 @@ func TestAnnouncementResponseListingLocal(t *testing.T) {
 		{"192.168.1.9", 1},
 	} {
 		announcement := &protocol.MessageAnnouncement{MessageRaw: &protocol.MessageRaw{}, Features: 1 << protocol.FeatureIPv4Listen}
-		announcement.FindBlockchain = [][]byte{key}
+		announcement.FindBlockchain = testFindKeys(5, key)
 
 		records = nil
 		requester.cmdAnouncement(announcement, &Connection{backend: backend, Network: network, Address: &net.UDPAddr{IP: net.ParseIP(test.ip), Port: 112}})
@@ -605,6 +605,67 @@ func TestAnnouncementResponseListingLocal(t *testing.T) {
 			if len(storing.IPv4) != 1 || storing.IPv4[0].IP.String() != "192.168.1.4" {
 				t.Fatalf("announcement from %s: unexpected address of the storing peer", test.ip)
 			}
+		}
+	}
+}
+
+// TestAnnouncementResponseStoringLimit checks the count of storing peers in the response to B_FIND_BLOCKCHAIN: at most as many as the limit of the request and at most 2.
+// For the own blockchain the peer itself is one of them.
+func TestAnnouncementResponseStoringLimit(t *testing.T) {
+	backend := testListingBackend(t, 1)
+	self := backend.peerPublicKey
+	now := time.Now()
+
+	other, _, _ := ed25519.GenerateKey(rand.Reader)
+
+	for n := 0; n < 3; n++ {
+		peer := testStoringPeerNew(t, backend, "203.0.113.1")
+		peer.store(self, 1, 1, now)
+		peer.store(other, 1, 1, now)
+	}
+
+	var records []protocol.ResponseRecord
+	backend.Filters.MessageOutResponse = func(peer *PeerInfo, packet *protocol.PacketRaw, recordsOut []protocol.ResponseRecord) {
+		records = recordsOut
+	}
+
+	requester := testPeerConnections(t, backend)
+
+	for _, test := range []struct {
+		key      ed25519.PublicKey
+		limit    uint8
+		expected int
+	}{
+		{self, 1, 1},
+		{self, 2, 2},
+		{self, 3, 2},
+		{self, 255, 2},
+		{other, 1, 1},
+		{other, 2, 2},
+		{other, 3, 2},
+		{other, 255, 2},
+	} {
+		announcement := &protocol.MessageAnnouncement{MessageRaw: &protocol.MessageRaw{}, Features: 1 << protocol.FeatureIPv4Listen}
+		announcement.FindBlockchain = testFindKeys(test.limit, test.key)
+
+		records = nil
+		requester.cmdAnouncement(announcement, nil)
+
+		storing := make(map[[ed25519.PublicKeySize]byte]struct{})
+		count := 0
+		for _, record := range records {
+			for _, peer := range record.Storing {
+				storing[publicKey2Array(peer.PublicKey)] = struct{}{}
+				count++
+			}
+		}
+
+		// Each storing peer is reported once.
+		if count != test.expected || len(storing) != test.expected {
+			t.Fatalf("limit %d: %d storing peers, %d different ones, expected %d", test.limit, count, len(storing), test.expected)
+		}
+		if _, ok := storing[publicKey2Array(self)]; ok != test.key.Equal(self) {
+			t.Fatalf("limit %d: the peer lists itself: %t", test.limit, ok)
 		}
 	}
 }

@@ -205,7 +205,10 @@ func (nets *Networks) autoMulticastBroadcast() {
 // It returns the announcement as it was sent, nil if none was sent.
 func (backend *Backend) contactArbitraryPeer(publicKey ed25519.PublicKey, address *peerAddress, traversePeer *PeerInfo, findSelf bool) (announcement *protocol.PacketRaw) {
 	_, blockchainHeight, blockchainVersion := backend.UserBlockchain.Header()
-	requests := &protocol.Requests{FindSelf: findSelf}
+	requests := &protocol.Requests{}
+	if findSelf {
+		requests.FindSelf = bootstrapAcceptContacts
+	}
 	packets := protocol.EncodeAnnouncement(true, requests, backend.FeatureSupport(), blockchainHeight, blockchainVersion, backend.userAgent)
 	if len(packets) == 0 {
 		return nil

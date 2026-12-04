@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-// MaxClosest is maximum number of closest peers accepted from a response record in a search for a node. A response record carries at most 5.
+// MaxClosest is maximum number of closest peers accepted from a response record in a search for a node. It is the limit to request from a node.
 // In a search for the nodes that store a blockchain, gamma closest peers are accepted from a node in total.
 const MaxClosest = 5
 

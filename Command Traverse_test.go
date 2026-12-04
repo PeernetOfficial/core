@@ -130,7 +130,7 @@ func TestTraverseForwardRootPeer(t *testing.T) {
 		target.Features = 1 << protocol.FeatureIPv4Listen
 
 		// The Traverse message as the original sender creates it.
-		announcement := protocol.EncodeAnnouncement(true, &protocol.Requests{FindSelf: true}, 1<<protocol.FeatureIPv4Listen, 0, 0, "test")
+		announcement := protocol.EncodeAnnouncement(true, &protocol.Requests{FindSelf: 5}, 1<<protocol.FeatureIPv4Listen, 0, 0, "test")
 		msg := testTraverse(t, testKeyPair(t, senderPrivateKey), targetPublicKey, backend.peerPublicKey, senderPublicKey, protocol.CommandAnnouncement, announcement[0])
 
 		traverseCount = 0
@@ -167,7 +167,7 @@ func TestTraverseReceiveAnswer(t *testing.T) {
 	relay, _ := backend.PeerlistAdd(relayPublicKey, connectionRelay)
 
 	// The Traverse message as the relay forwards it. The address of the original sender is a local one, which is used since the message is received via a local connection.
-	announcement := protocol.EncodeAnnouncement(true, &protocol.Requests{FindSelf: true}, 1<<protocol.FeatureIPv4Listen, 0, 0, "test")
+	announcement := protocol.EncodeAnnouncement(true, &protocol.Requests{FindSelf: 5}, 1<<protocol.FeatureIPv4Listen, 0, 0, "test")
 	msg := testTraverse(t, testKeyPair(t, senderPrivateKey), backend.peerPublicKey, relayPublicKey, relayPublicKey, protocol.CommandAnnouncement, announcement[0])
 	msg.IPv4, msg.PortIPv4 = net.ParseIP("10.0.0.7").To4(), 1001
 
@@ -206,7 +206,7 @@ func TestTraverseForwardSender(t *testing.T) {
 	target, _ := backend.PeerlistAdd(targetPublicKey, &Connection{backend: backend, Network: network, Address: addressTarget, PortInternal: uint16(addressTarget.Port)})
 	target.Features = 1 << protocol.FeatureIPv4Listen
 
-	announcement := protocol.EncodeAnnouncement(true, &protocol.Requests{FindSelf: true}, 1<<protocol.FeatureIPv4Listen, 0, 0, "test")[0]
+	announcement := protocol.EncodeAnnouncement(true, &protocol.Requests{FindSelf: 5}, 1<<protocol.FeatureIPv4Listen, 0, 0, "test")[0]
 
 	// An embedded packet of the minimum size whose sender's public key does not decrypt to the sender of the Traverse message.
 	random := make([]byte, protocol.PacketLengthMinEmbedded)
@@ -263,7 +263,7 @@ func TestTraverseReceiveInvalid(t *testing.T) {
 
 	otherPublicKey, _, _ := ed25519.GenerateKey(rand.Reader)
 
-	announcement := protocol.EncodeAnnouncement(true, &protocol.Requests{FindSelf: true}, 1<<protocol.FeatureIPv4Listen, 0, 0, "test")[0]
+	announcement := protocol.EncodeAnnouncement(true, &protocol.Requests{FindSelf: 5}, 1<<protocol.FeatureIPv4Listen, 0, 0, "test")[0]
 
 	tests := []struct {
 		name     string

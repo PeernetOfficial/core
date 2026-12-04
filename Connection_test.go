@@ -348,7 +348,7 @@ func TestSendTraverseVirtualPeer(t *testing.T) {
 		addresses := []*peerAddress{{IP: addressTarget.IP, Port: uint16(addressTarget.Port), PortInternal: uint16(addressTarget.Port)}}
 		virtual := &PeerInfo{Backend: backend, PublicKey: targetPublicKey, isVirtual: true, targetAddresses: addresses, traversePeer: test.traversePeer}
 
-		virtual.sendAnnouncement(true, &protocol.Requests{FindPeer: [][]byte{targetPublicKey}}, nil)
+		virtual.sendAnnouncement(true, &protocol.Requests{FindPeer: testFindKeys(5, targetPublicKey)}, nil)
 
 		traverse.check(t, test.name, test.expectedCount, reporting, targetPublicKey)
 		testExpectAnnouncement(t, test.name, backend, socketTarget, targetPrivateKey)
@@ -365,7 +365,7 @@ func TestSendTraverseKnownPeer(t *testing.T) {
 	socketTarget, addressTarget := testSocket(t)
 	target, _ := backend.PeerlistAdd(targetPublicKey, &Connection{backend: backend, Network: network, Address: addressTarget, PortInternal: uint16(addressTarget.Port)})
 
-	target.sendAnnouncement(true, &protocol.Requests{FindSelf: true}, &bootstrapFindSelf{})
+	target.sendAnnouncement(true, &protocol.Requests{FindSelf: 5}, &bootstrapFindSelf{})
 
 	traverse.check(t, "peer in the peer list", 0, nil, targetPublicKey)
 	testExpectAnnouncement(t, "peer in the peer list", backend, socketTarget, targetPrivateKey)
@@ -428,7 +428,7 @@ func TestSendExternalPort(t *testing.T) {
 		}},
 		{"virtual peer of a peer record", func(publicKey ed25519.PublicKey, address *peerAddress) (uint8, uint32, int) {
 			virtual := &PeerInfo{Backend: backend, PublicKey: publicKey, isVirtual: true, targetAddresses: []*peerAddress{address}, traversePeer: reporting}
-			virtual.sendAnnouncement(true, &protocol.Requests{FindPeer: [][]byte{publicKey}}, nil)
+			virtual.sendAnnouncement(true, &protocol.Requests{FindPeer: testFindKeys(5, publicKey)}, nil)
 			return protocol.CommandAnnouncement, 0, 1
 		}},
 		{"answer to a received Traverse message", func(publicKey ed25519.PublicKey, address *peerAddress) (uint8, uint32, int) {

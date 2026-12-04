@@ -20,6 +20,9 @@ const beta = 5        // Count of closest nodes that must have answered for a lo
 const gamma = 20      // Count of closest nodes that must have answered for a lookup in DHT B to end (γ in the whitepaper)
 const bucketSize = 20 // Count of nodes per bucket (k in the whitepaper)
 
+// limitFindBlockchain is the limit of B_FIND_BLOCKCHAIN in a lookup for a blockchain: the number of storing peers requested from each peer.
+const limitFindBlockchain = 2
+
 // bucketRefreshTime is the interval of the routing table refresh.
 const bucketRefreshTime = 5 * time.Minute
 
@@ -36,7 +39,7 @@ func (backend *Backend) initKademlia() {
 				peer.sendAnnouncementFindPeer(request)
 
 			case dht.ActionFindBlockchain:
-				peer.sendAnnouncement(false, &protocol.Requests{FindBlockchain: [][]byte{request.Key}}, request)
+				peer.sendAnnouncement(false, &protocol.Requests{FindBlockchain: []protocol.FindKey{{Key: request.Key, Limit: limitFindBlockchain}}}, request)
 			}
 		}
 	}
@@ -123,12 +126,12 @@ func (backend *Backend) bootstrapKademlia() {
 
 // Future sendAnnouncementX: If it detects that announcements are sent out to the same peer within 50ms it should activate a wait-and-group scheme.
 
-// sendAnnouncementFindPeer sends A_FIND_PEER for the requested key, or A_FIND_SELF if the key is self.
+// sendAnnouncementFindPeer sends A_FIND_PEER for the requested key, or A_FIND_SELF if the key is self. The limit is the count of closest peers that the lookup accepts from a peer.
 func (peer *PeerInfo) sendAnnouncementFindPeer(request *dht.InformationRequest) {
 	if bytes.Equal(request.Key, peer.Backend.peerPublicKey) {
-		peer.sendAnnouncement(false, &protocol.Requests{FindSelf: true}, request)
+		peer.sendAnnouncement(false, &protocol.Requests{FindSelf: dht.MaxClosest}, request)
 	} else {
-		peer.sendAnnouncement(false, &protocol.Requests{FindPeer: [][]byte{request.Key}}, request)
+		peer.sendAnnouncement(false, &protocol.Requests{FindPeer: []protocol.FindKey{{Key: request.Key, Limit: dht.MaxClosest}}}, request)
 	}
 }
 

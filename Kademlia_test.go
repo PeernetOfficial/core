@@ -106,7 +106,7 @@ func TestFindBlockchainRequest(t *testing.T) {
 
 	select {
 	case message := <-out:
-		if !message.receiver.Equal(peer.PublicKey) || message.requests == nil || len(message.requests.FindBlockchain) != 1 || !bytes.Equal(message.requests.FindBlockchain[0], key) || message.requests.FindSelf || len(message.requests.FindPeer) != 0 || len(message.requests.StoreBlockchain) != 0 {
+		if !message.receiver.Equal(peer.PublicKey) || message.requests == nil || len(message.requests.FindBlockchain) != 1 || !bytes.Equal(message.requests.FindBlockchain[0].Key, key) || message.requests.FindBlockchain[0].Limit != limitFindBlockchain || message.requests.FindSelf != 0 || len(message.requests.FindPeer) != 0 || len(message.requests.StoreBlockchain) != 0 {
 			t.Fatalf("unexpected Announcement: %+v", message.requests)
 		}
 	case <-time.After(time.Second):
@@ -120,6 +120,32 @@ func TestFindBlockchainRequest(t *testing.T) {
 	case <-search.TerminateSignal:
 	case <-time.After(time.Second):
 		t.Fatal("the lookup did not end")
+	}
+}
+
+// TestFindPeerLimit checks the limit of the requests that a lookup for a peer sends: the count of closest peers that the lookup accepts from a peer.
+func TestFindPeerLimit(t *testing.T) {
+	backend, network := testBackendLoopback(t)
+
+	var out []*protocol.Requests
+	backend.Filters.MessageOutAnnouncement = func(receiverPublicKey ed25519.PublicKey, peer *PeerInfo, packet *protocol.PacketRaw, requests *protocol.Requests) {
+		out = append(out, requests)
+	}
+
+	peer, _, _ := testPeerSocket(t, backend, network)
+	key, _, _ := ed25519.GenerateKey(rand.Reader)
+
+	peer.sendAnnouncementFindPeer(&dht.InformationRequest{Key: key})
+	peer.sendAnnouncementFindPeer(&dht.InformationRequest{Key: backend.peerPublicKey})
+
+	if len(out) != 2 {
+		t.Fatalf("%d Announcements, expected 2", len(out))
+	}
+	if out[0].FindSelf != 0 || len(out[0].FindPeer) != 1 || !bytes.Equal(out[0].FindPeer[0].Key, key) || out[0].FindPeer[0].Limit != dht.MaxClosest || dht.MaxClosest != 5 {
+		t.Fatalf("lookup for a peer: requests %+v", out[0])
+	}
+	if out[1].FindSelf != dht.MaxClosest || len(out[1].FindPeer) != 0 {
+		t.Fatalf("lookup for the own Peer ID: requests %+v", out[1])
 	}
 }
 

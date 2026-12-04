@@ -25,9 +25,10 @@ func testKey(t *testing.T) ed25519.PublicKey {
 	return publicKey
 }
 
-func testKeys(t *testing.T, count int) (keys [][]byte) {
+// testKeys returns count keys of a find request with the limit.
+func testKeys(t *testing.T, limit uint8, count int) (keys []FindKey) {
 	for n := 0; n < count; n++ {
-		keys = append(keys, []byte(testKey(t)))
+		keys = append(keys, FindKey{Key: testKey(t), Limit: limit})
 	}
 	return keys
 }
@@ -101,12 +102,12 @@ func TestAnnouncementHeader(t *testing.T) {
 func TestSelfReportedPorts(t *testing.T) {
 	// The packet layer writes the ports into the payload header; the offsets must match the decoder.
 	for _, sendUA := range []bool{false, true} {
-		packets := EncodeAnnouncement(sendUA, &Requests{FindSelf: true}, 0, 0, 0, "Test Client/1.0")
+		packets := EncodeAnnouncement(sendUA, &Requests{FindSelf: 5}, 0, 0, 0, "Test Client/1.0")
 		packet := PacketRaw{Command: CommandAnnouncement, Payload: packets[0]}
 		packet.SetSelfReportedPorts(20001, 443)
 
 		result := decodeAll(t, [][]byte{packet.Payload})[0]
-		if result.PortInternal != 20001 || result.PortExternal != 443 || !result.FindSelf || sendUA && result.UserAgent != "Test Client/1.0" {
+		if result.PortInternal != 20001 || result.PortExternal != 443 || result.FindSelf != 5 || sendUA && result.UserAgent != "Test Client/1.0" {
 			t.Fatalf("self reported ports mismatch: %+v", result)
 		}
 	}
@@ -114,9 +115,9 @@ func TestSelfReportedPorts(t *testing.T) {
 
 func TestAnnouncementRequests(t *testing.T) {
 	requests := &Requests{
-		FindSelf:        true,
-		FindPeer:        testKeys(t, 2),
-		FindBlockchain:  testKeys(t, 1),
+		FindSelf:        7,
+		FindPeer:        testKeys(t, 5, 2),
+		FindBlockchain:  testKeys(t, 20, 1),
 		StoreBlockchain: []BlockchainStore{{PublicKey: testKey(t), Version: 2, Height: 12, Time: 1795000000}},
 	}
 	for n := range requests.StoreBlockchain[0].Signature {
@@ -132,14 +133,17 @@ func TestAnnouncementRequests(t *testing.T) {
 	}
 
 	// The records in the payload: type (1), size of data (2), data. The types are the numbers of the whitepaper.
+	// The data of a find request starts with the limit (1), the keys follow at 1 + 32 * n.
 	expected := []struct {
 		recordType uint8
 		size       int
+		limit      uint8
+		keys       []FindKey
 	}{
-		{0, 0},      // A_FIND_SELF
-		{1, 2 * 32}, // A_FIND_PEER
-		{2, 32},     // B_FIND_BLOCKCHAIN
-		{3, 116},    // B_STORE_BLOCKCHAIN
+		{0, 1, 7, nil},                           // A_FIND_SELF
+		{1, 1 + 2*32, 5, requests.FindPeer},      // A_FIND_PEER
+		{2, 1 + 32, 20, requests.FindBlockchain}, // B_FIND_BLOCKCHAIN
+		{3, 116, 0, nil},                         // B_STORE_BLOCKCHAIN
 	}
 	offset := announcementPayloadHeaderSize + 1
 	for n, record := range expected {
@@ -148,6 +152,16 @@ func TestAnnouncementRequests(t *testing.T) {
 		}
 		if recordType, size := packets[0][offset], int(binary.LittleEndian.Uint16(packets[0][offset+1:offset+3])); recordType != record.recordType || size != record.size {
 			t.Fatalf("record %d: type %d with %d bytes data, expected type %d with %d bytes", n, recordType, size, record.recordType, record.size)
+		}
+		if data := packets[0][offset+recordHeaderSize:]; record.limit > 0 {
+			if data[0] != record.limit {
+				t.Fatalf("record %d: limit %d at offset 0 of the data, expected %d", n, data[0], record.limit)
+			}
+			for k, find := range record.keys {
+				if !bytes.Equal(data[1+32*k:1+32*k+32], find.Key) {
+					t.Fatalf("record %d: key %d is not at offset %d of the data", n, k, 1+32*k)
+				}
+			}
 		}
 		offset += recordHeaderSize + record.size
 	}
@@ -162,16 +176,16 @@ func TestAnnouncementRequests(t *testing.T) {
 	}
 
 	result := decodeAll(t, packets)[0]
-	if !result.FindSelf || len(result.FindPeer) != 2 || len(result.FindBlockchain) != 1 || len(result.StoreBlockchain) != 1 {
+	if result.FindSelf != 7 || len(result.FindPeer) != 2 || len(result.FindBlockchain) != 1 || len(result.StoreBlockchain) != 1 {
 		t.Fatal("record counts mismatch")
 	}
 	for n := range requests.FindPeer {
-		if !bytes.Equal(result.FindPeer[n], requests.FindPeer[n]) {
-			t.Fatal("A_FIND_PEER key mismatch")
+		if !bytes.Equal(result.FindPeer[n].Key, requests.FindPeer[n].Key) || result.FindPeer[n].Limit != 5 {
+			t.Fatal("A_FIND_PEER key or limit mismatch")
 		}
 	}
-	if !bytes.Equal(result.FindBlockchain[0], requests.FindBlockchain[0]) {
-		t.Fatal("B_FIND_BLOCKCHAIN key mismatch")
+	if !bytes.Equal(result.FindBlockchain[0].Key, requests.FindBlockchain[0].Key) || result.FindBlockchain[0].Limit != 20 {
+		t.Fatal("B_FIND_BLOCKCHAIN key or limit mismatch")
 	}
 	if got := result.StoreBlockchain[0]; !got.PublicKey.Equal(store.PublicKey) || got.Version != 2 || got.Height != 12 || got.Time != 1795000000 || got.Signature != store.Signature {
 		t.Fatal("B_STORE_BLOCKCHAIN mismatch")
@@ -180,23 +194,95 @@ func TestAnnouncementRequests(t *testing.T) {
 
 func TestAnnouncementSplit(t *testing.T) {
 	// 5000 keys = 160000 bytes: must be split over records (max 65535 bytes data) and messages (max ~65 KB)
-	keys := testKeys(t, 5000)
-	packets := EncodeAnnouncement(true, &Requests{FindPeer: keys}, 0, 0, 0, "Test Client/1.0")
-	if len(packets) < 3 {
-		t.Fatalf("expected at least 3 packets, got %d", len(packets))
+	// With the lengths 0 to 31 of the User Agent, the space left in a message is at each remainder of the key size once.
+	keys := testKeys(t, 5, 5000)
+
+	for userAgent := 0; userAgent < 32; userAgent++ {
+		packets := EncodeAnnouncement(true, &Requests{FindPeer: keys}, 0, 0, 0, string(bytes.Repeat([]byte{'a'}, userAgent)))
+		if len(packets) < 3 {
+			t.Fatalf("User Agent of %d bytes: expected at least 3 packets, got %d", userAgent, len(packets))
+		}
+
+		var decoded []FindKey
+		for _, packet := range packets {
+			if len(packet) > messagePayloadMax {
+				t.Fatalf("User Agent of %d bytes: message of %d bytes", userAgent, len(packet))
+			}
+		}
+		for _, result := range decodeAll(t, packets) {
+			decoded = append(decoded, result.FindPeer...)
+		}
+		if len(decoded) != len(keys) {
+			t.Fatalf("User Agent of %d bytes: expected %d keys, got %d", userAgent, len(keys), len(decoded))
+		}
+		for n := range keys {
+			if !bytes.Equal(decoded[n].Key, keys[n].Key) || decoded[n].Limit != 5 {
+				t.Fatalf("User Agent of %d bytes: key %d mismatch", userAgent, n)
+			}
+		}
+	}
+}
+
+// TestAnnouncementLimit checks the limit of the find requests: keys of one limit share a request record, the limit is the first byte of its data,
+// and a request with the limit 0 is skipped when decoding.
+func TestAnnouncementLimit(t *testing.T) {
+	// Keys with the limits 5, 5, 20, 255 are 3 request records.
+	keys := append(append(testKeys(t, 5, 2), testKeys(t, 20, 1)...), testKeys(t, 255, 1)...)
+	packets := EncodeAnnouncement(false, &Requests{FindBlockchain: keys}, 0, 0, 0, "")
+	if len(packets) != 1 || packets[0][announcementPayloadHeaderSize] != 3 {
+		t.Fatalf("%d packets with %d records, expected 1 with 3", len(packets), packets[0][announcementPayloadHeaderSize])
 	}
 
-	var decoded [][]byte
-	for _, result := range decodeAll(t, packets) {
-		decoded = append(decoded, result.FindPeer...)
+	offset := announcementPayloadHeaderSize + 1
+	for n, expected := range []struct {
+		limit uint8
+		size  int
+	}{{5, 1 + 2*32}, {20, 1 + 32}, {255, 1 + 32}} {
+		if recordType, size, limit := packets[0][offset], int(binary.LittleEndian.Uint16(packets[0][offset+1:offset+3])), packets[0][offset+3]; recordType != RequestBFindBlockchain || size != expected.size || limit != expected.limit {
+			t.Fatalf("record %d: type %d with %d bytes data and limit %d, expected %d bytes and limit %d", n, recordType, size, limit, expected.size, expected.limit)
+		}
+		offset += recordHeaderSize + expected.size
 	}
-	if len(decoded) != len(keys) {
-		t.Fatalf("expected %d keys, got %d", len(keys), len(decoded))
+
+	result := decodeAll(t, packets)[0]
+	if len(result.FindBlockchain) != len(keys) || result.FindSelf != 0 || len(result.FindPeer) != 0 {
+		t.Fatalf("decoded requests %+v", result.Requests)
 	}
 	for n := range keys {
-		if !bytes.Equal(decoded[n], keys[n]) {
-			t.Fatalf("key %d mismatch", n)
+		if !bytes.Equal(result.FindBlockchain[n].Key, keys[n].Key) || result.FindBlockchain[n].Limit != keys[n].Limit {
+			t.Fatalf("key %d: limit %d, expected %d", n, result.FindBlockchain[n].Limit, keys[n].Limit)
 		}
+	}
+
+	// A request with the limit 0 is skipped. The requests after it are decoded.
+	key := testKey(t)
+	raw := append(make([]byte, announcementPayloadHeaderSize), 5)
+	raw = append(raw, RequestAFindSelf, 1, 0, 0)
+	raw = append(append(raw, RequestAFindPeer, 33, 0, 0), testKey(t)...)
+	raw = append(append(raw, RequestBFindBlockchain, 33, 0, 0), testKey(t)...)
+	raw = append(raw, RequestAFindPeer, 1, 0, 0)
+	raw = append(append(raw, RequestAFindPeer, 33, 0, 3), key...)
+
+	result = decodeAll(t, [][]byte{raw})[0]
+	if result.FindSelf != 0 || len(result.FindBlockchain) != 0 || len(result.FindPeer) != 1 || !bytes.Equal(result.FindPeer[0].Key, key) || result.FindPeer[0].Limit != 3 {
+		t.Fatalf("requests with the limit 0: decoded %+v", result.Requests)
+	}
+
+	// An announcement whose find requests all have the limit 0 has no requests.
+	raw[announcementPayloadHeaderSize] = 4
+	if result = decodeAll(t, [][]byte{raw})[0]; !result.Requests.IsEmpty() {
+		t.Fatalf("requests with the limit 0 only: decoded %+v", result.Requests)
+	}
+
+	// An announcement with A_FIND_SELF has a request.
+	if (&Requests{FindSelf: 1}).IsEmpty() || !(&Requests{}).IsEmpty() {
+		t.Fatal("IsEmpty: A_FIND_SELF is not counted as request")
+	}
+
+	// Of several A_FIND_SELF records the highest limit counts.
+	raw = append(make([]byte, announcementPayloadHeaderSize), 3, RequestAFindSelf, 1, 0, 3, RequestAFindSelf, 1, 0, 9, RequestAFindSelf, 1, 0, 0)
+	if result = decodeAll(t, [][]byte{raw})[0]; result.FindSelf != 9 {
+		t.Fatalf("several A_FIND_SELF records: limit %d, expected 9", result.FindSelf)
 	}
 }
 
@@ -206,7 +292,7 @@ func TestAnnouncementUnknownRecord(t *testing.T) {
 		recordType uint8
 		size       int
 	}{{200, 5}, {4, 32}, {5, 48}, {6, 41}} {
-		packets := EncodeAnnouncement(false, &Requests{FindSelf: true}, 0, 0, 0, "")
+		packets := EncodeAnnouncement(false, &Requests{FindSelf: 5}, 0, 0, 0, "")
 		raw := packets[0]
 
 		// append a record of the unknown type, then a known A_FIND_PEER record
@@ -214,11 +300,11 @@ func TestAnnouncementUnknownRecord(t *testing.T) {
 		raw = append(raw, unknown.recordType, byte(unknown.size), 0)
 		raw = append(raw, bytes.Repeat([]byte{0xFF}, unknown.size)...)
 		key := testKey(t)
-		raw = append(raw, RequestAFindPeer, 32, 0)
+		raw = append(raw, RequestAFindPeer, 33, 0, 5)
 		raw = append(raw, key...)
 
 		result := decodeAll(t, [][]byte{raw})[0]
-		if !result.FindSelf || len(result.FindPeer) != 1 || !bytes.Equal(result.FindPeer[0], key) || len(result.FindBlockchain) != 0 || len(result.StoreBlockchain) != 0 {
+		if result.FindSelf != 5 || len(result.FindPeer) != 1 || !bytes.Equal(result.FindPeer[0].Key, key) || len(result.FindBlockchain) != 0 || len(result.StoreBlockchain) != 0 {
 			t.Fatalf("record of unknown type %d was not skipped correctly", unknown.recordType)
 		}
 	}
@@ -226,10 +312,18 @@ func TestAnnouncementUnknownRecord(t *testing.T) {
 
 func TestAnnouncementInvalid(t *testing.T) {
 	invalid := [][]byte{
-		make([]byte, announcementPayloadHeaderSize), // missing count byte
+		make([]byte, announcementPayloadHeaderSize),                                              // missing count byte
 		append(make([]byte, announcementPayloadHeaderSize), 1),                                   // count 1 but no record
 		append(make([]byte, announcementPayloadHeaderSize), 1, RequestAFindPeer, 32, 0, 1, 2, 3), // record data overflow
 		append(make([]byte, announcementPayloadHeaderSize), 1, RequestAFindPeer, 3, 0, 1, 2, 3),  // key list not a multiple of 32
+		// find request without limit: no data, or keys only
+		append(make([]byte, announcementPayloadHeaderSize), 1, RequestAFindSelf, 0, 0),
+		append(make([]byte, announcementPayloadHeaderSize), 1, RequestAFindPeer, 0, 0),
+		append(make([]byte, announcementPayloadHeaderSize), 1, RequestBFindBlockchain, 0, 0),
+		append(append(make([]byte, announcementPayloadHeaderSize), 1, RequestAFindPeer, 32, 0), make([]byte, 32)...),
+		append(append(make([]byte, announcementPayloadHeaderSize), 1, RequestBFindBlockchain, 64, 0), make([]byte, 64)...),
+		// A_FIND_SELF with data after the limit
+		append(make([]byte, announcementPayloadHeaderSize), 1, RequestAFindSelf, 2, 0, 5, 0),
 		// list of blockchain records not a multiple of 116
 		append(append(make([]byte, announcementPayloadHeaderSize), 1, RequestBStoreBlockchain, 32, 0), make([]byte, 32)...),
 		append(append(make([]byte, announcementPayloadHeaderSize), 1, RequestBStoreBlockchain, 48, 0), make([]byte, 48)...),
