@@ -107,7 +107,7 @@ func TestFindBlockchainRequest(t *testing.T) {
 
 	select {
 	case message := <-out:
-		if !message.receiver.Equal(peer.PublicKey) || message.requests == nil || len(message.requests.FindBlockchain) != 1 || !bytes.Equal(message.requests.FindBlockchain[0].Key, key) || message.requests.FindBlockchain[0].Limit != limitFindBlockchain || message.requests.FindSelf != 0 || len(message.requests.FindPeer) != 1 || !bytes.Equal(message.requests.FindPeer[0].Key, key) || message.requests.FindPeer[0].Limit != gamma || gamma != 20 || len(message.requests.StoreBlockchain) != 0 {
+		if !message.receiver.Equal(peer.PublicKey) || message.requests == nil || len(message.requests.FindBlockchain) != 1 || !bytes.Equal(message.requests.FindBlockchain[0].Key, key) || message.requests.FindBlockchain[0].Limit != limitFindBlockchain || limitFindBlockchain != 5 || message.requests.FindSelf != 0 || len(message.requests.FindPeer) != 1 || !bytes.Equal(message.requests.FindPeer[0].Key, key) || message.requests.FindPeer[0].Limit != gamma || gamma != 20 || len(message.requests.StoreBlockchain) != 0 {
 			t.Fatalf("unexpected Announcement: %+v", message.requests)
 		}
 	case <-time.After(time.Second):
@@ -189,7 +189,7 @@ func TestResponseBlockchain(t *testing.T) {
 	closeKey, _ := newKey()
 	closestPeer := []protocol.PeerRecord{{PublicKey: closeKey, IPv4: testRecordAddresses(112, "203.0.113.10")}}
 
-	recordBlockchain := protocol.ResponseRecord{Type: protocol.ResponseBBlockchain, Key: blockchainKey, Closest: closest, IsLast: true, Storing: []protocol.StoringPeer{
+	recordBlockchain := protocol.ResponseRecord{Type: protocol.ResponseBBlockchain, Key: blockchainKey, IsLast: true, Storing: []protocol.StoringPeer{
 		storing(sender.PublicKey, senderPrivateKey, blockchainKey, 1, 0),                           // the sender itself, without an address
 		storing(reportedKey, reportedPrivateKey, blockchainKey, 2, -3600, "203.0.113.2"),           // a peer that is not in the peer list
 		storing(known.PublicKey, knownPrivateKey, blockchainKey, 3, 0, "203.0.113.3"),              // a peer of the peer list
@@ -203,7 +203,7 @@ func TestResponseBlockchain(t *testing.T) {
 	recordPeer := protocol.ResponseRecord{Type: protocol.ResponseAPeer, Key: blockchainKey, Closest: closestPeer, IsLast: true}
 	recordPeerOtherKey := protocol.ResponseRecord{Type: protocol.ResponseAPeer, Key: otherKey, Closest: closest, IsLast: true}
 	recordSelf := protocol.ResponseRecord{Type: protocol.ResponseASelf, Closest: closest, IsLast: true}
-	recordOtherKey := protocol.ResponseRecord{Type: protocol.ResponseBBlockchain, Key: otherKey, Closest: closest, IsLast: true}
+	recordOtherKey := protocol.ResponseRecord{Type: protocol.ResponseBBlockchain, Key: otherKey, IsLast: true}
 
 	// responseKey hands the records to cmdResponse as a response message to an information request of the action for the key, and returns the results queued.
 	// last is whether it is the last response message.

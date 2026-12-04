@@ -21,7 +21,7 @@ const gamma = 20      // Count of closest nodes that must have answered for a lo
 const bucketSize = 20 // Count of nodes per bucket (k in the whitepaper)
 
 // limitFindBlockchain is the limit of B_FIND_BLOCKCHAIN in a lookup for a blockchain: the number of storing peers requested from each peer.
-const limitFindBlockchain = 2
+const limitFindBlockchain = 5
 
 // bucketRefreshTime is the interval of the routing table refresh.
 const bucketRefreshTime = 5 * time.Minute

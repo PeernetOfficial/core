@@ -352,8 +352,8 @@ func TestResponseRecords(t *testing.T) {
 		{Type: ResponseAPeer, Key: keyPeer, Closest: []PeerRecord{testPeerRecordAddresses(t, 4, 2, 0), testPeerRecordAddresses(t, 5, 0, 2)}, IsLast: true},
 		{Type: ResponseAPeer, Key: keyPeer, Closest: []PeerRecord{testPeerRecord(t, 6)}, IsLast: false},
 		{Type: ResponseAPeer, Key: keyFile, IsLast: true}, // not found
-		{Type: ResponseBBlockchain, Key: keyBlockchain, Storing: []StoringPeer{{PeerRecord: testPeerRecordAddresses(t, 7, 0, 0), BlockchainVersion: 1, BlockchainHeight: 10, Time: 1795000001, Signature: [64]byte{1, 2, 3}}, {PeerRecord: testPeerRecord(t, 8), BlockchainVersion: 2, BlockchainHeight: 11, Time: 1795000002, Signature: [64]byte{63: 4}}}, Closest: []PeerRecord{testPeerRecord(t, 9), testPeerRecordAddresses(t, 10, 0, 1)}, IsLast: true},
-		{Type: ResponseBBlockchain, Key: keyBlockchain, Closest: []PeerRecord{testPeerRecord(t, 11)}, IsLast: false},
+		{Type: ResponseBBlockchain, Key: keyBlockchain, Storing: []StoringPeer{{PeerRecord: testPeerRecordAddresses(t, 7, 0, 0), BlockchainVersion: 1, BlockchainHeight: 10, Time: 1795000001, Signature: [64]byte{1, 2, 3}}, {PeerRecord: testPeerRecord(t, 8), BlockchainVersion: 2, BlockchainHeight: 11, Time: 1795000002, Signature: [64]byte{63: 4}}}, IsLast: true},
+		{Type: ResponseBBlockchain, Key: keyBlockchain, Storing: []StoringPeer{{PeerRecord: testPeerRecordAddresses(t, 9, 0, 1), BlockchainVersion: 3, BlockchainHeight: 12, Time: 1795000003, Signature: [64]byte{5}}}, IsLast: false},
 		{Type: ResponseBBlockchain, Key: keyFile, IsLast: true}, // not found
 	}
 
@@ -467,13 +467,13 @@ func TestPeerRecordSize(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if o := 34 + test.size; len(data) != o+84 || binary.LittleEndian.Uint64(data[o:]) != 3 || binary.LittleEndian.Uint64(data[o+8:]) != 7 || binary.LittleEndian.Uint32(data[o+16:]) != 1795000000 || !bytes.Equal(data[o+20:o+84], signature[:]) {
-			t.Fatalf("%d IPv4 + %d IPv6 addresses: storing peer record in B_RESPONSE_BLOCKCHAIN of %d bytes", test.countIPv4, test.countIPv6, len(data)-34)
+		if o := 33 + test.size; len(data) != o+84 || binary.LittleEndian.Uint64(data[o:]) != 3 || binary.LittleEndian.Uint64(data[o+8:]) != 7 || binary.LittleEndian.Uint32(data[o+16:]) != 1795000000 || !bytes.Equal(data[o+20:o+84], signature[:]) {
+			t.Fatalf("%d IPv4 + %d IPv6 addresses: storing peer record in B_RESPONSE_BLOCKCHAIN of %d bytes", test.countIPv4, test.countIPv6, len(data)-33)
 		}
 	}
 }
 
-// TestResponseCounts checks the one-byte counts of peer records at their offsets in the response data.
+// TestResponseCounts checks the one-byte count of peer records at its offset in the response data. The peer records follow it.
 func TestResponseCounts(t *testing.T) {
 	key := testKey(t)
 	closest := []PeerRecord{testPeerRecord(t, 1), testPeerRecord(t, 2), testPeerRecord(t, 3)}
@@ -481,8 +481,8 @@ func TestResponseCounts(t *testing.T) {
 
 	tests := []struct {
 		record ResponseRecord
-		offset int    // offset of the first count
-		counts []byte // expected count bytes
+		offset int    // offset of the count
+		counts []byte // expected count byte
 	}{
 		{ResponseRecord{Type: ResponseASelf, Closest: closest, IsLast: true}, 0, []byte{0x80 | 3}},
 		{ResponseRecord{Type: ResponseASelf, Closest: closest}, 0, []byte{3}},
@@ -490,10 +490,9 @@ func TestResponseCounts(t *testing.T) {
 		{ResponseRecord{Type: ResponseAPeer, Key: key, Closest: closest, IsLast: true}, 32, []byte{0x80 | 3}},
 		{ResponseRecord{Type: ResponseAPeer, Key: key, Closest: closest}, 32, []byte{3}},
 		{ResponseRecord{Type: ResponseAPeer, Key: key, IsLast: true}, 32, []byte{0x80}}, // not found
-		{ResponseRecord{Type: ResponseBBlockchain, Key: key, Storing: storing, Closest: closest, IsLast: true}, 32, []byte{0x80 | 2, 3}},
-		{ResponseRecord{Type: ResponseBBlockchain, Key: key, Storing: storing, Closest: closest}, 32, []byte{2, 3}},
-		{ResponseRecord{Type: ResponseBBlockchain, Key: key, Closest: closest}, 32, []byte{0, 3}},
-		{ResponseRecord{Type: ResponseBBlockchain, Key: key, IsLast: true}, 32, []byte{0x80, 0}}, // not found
+		{ResponseRecord{Type: ResponseBBlockchain, Key: key, Storing: storing, IsLast: true}, 32, []byte{0x80 | 2}},
+		{ResponseRecord{Type: ResponseBBlockchain, Key: key, Storing: storing}, 32, []byte{2}},
+		{ResponseRecord{Type: ResponseBBlockchain, Key: key, IsLast: true}, 32, []byte{0x80}}, // not found
 	}
 
 	for n, test := range tests {
@@ -524,7 +523,7 @@ func TestResponseTrailingData(t *testing.T) {
 		{Type: ResponseASelf, Closest: []PeerRecord{testPeerRecord(t, 1)}, IsLast: true},
 		{Type: ResponseAPeer, Key: key, Closest: []PeerRecord{testPeerRecord(t, 2), testPeerRecordAddresses(t, 3, 3, 3)}, IsLast: true},
 		{Type: ResponseAPeer, Key: key, IsLast: true}, // not found
-		{Type: ResponseBBlockchain, Key: key, Storing: []StoringPeer{{PeerRecord: testPeerRecordAddresses(t, 4, 0, 0), BlockchainHeight: 10, BlockchainVersion: 1}}, Closest: []PeerRecord{testPeerRecord(t, 5)}, IsLast: true},
+		{Type: ResponseBBlockchain, Key: key, Storing: []StoringPeer{{PeerRecord: testPeerRecordAddresses(t, 4, 0, 0), BlockchainHeight: 10, BlockchainVersion: 1}}, IsLast: true},
 	}
 
 	for n := range records {
@@ -570,7 +569,7 @@ func TestResponseEncodeLimits(t *testing.T) {
 		}
 	}
 
-	// 127 peer records per list are the maximum
+	// 127 peer records per response record are the maximum
 	peers := func(count int) (closest []PeerRecord, storing []StoringPeer) {
 		for n := 0; n < count; n++ {
 			closest = append(closest, testPeerRecordAddresses(t, n, 1, 0))
@@ -584,16 +583,16 @@ func TestResponseEncodeLimits(t *testing.T) {
 	accepted := []ResponseRecord{
 		{Type: ResponseASelf, Closest: closest127, IsLast: true},
 		{Type: ResponseAPeer, Key: key, Closest: closest127, IsLast: true},
-		{Type: ResponseBBlockchain, Key: key, Storing: storing127, Closest: closest127, IsLast: true},
+		{Type: ResponseBBlockchain, Key: key, Storing: storing127, IsLast: true},
 	}
 	for n := range accepted {
 		data, err := encodeResponseRecord(&accepted[n])
 		if err != nil {
-			t.Fatalf("record %d with 127 peer records per list refused: %s", n, err)
+			t.Fatalf("record %d with 127 peer records refused: %s", n, err)
 		}
 		result, err := DecodeResponse(responseWithRecord(accepted[n].Type, data))
-		if err != nil || len(result.Records) != 1 || len(result.Records[0].Closest) != 127 || len(result.Records[0].Storing) != len(accepted[n].Storing) || !result.Records[0].IsLast {
-			t.Fatalf("record %d with 127 peer records per list: decode mismatch (%v)", n, err)
+		if err != nil || len(result.Records) != 1 || len(result.Records[0].Closest) != len(accepted[n].Closest) || len(result.Records[0].Storing) != len(accepted[n].Storing) || !result.Records[0].IsLast {
+			t.Fatalf("record %d with 127 peer records: decode mismatch (%v)", n, err)
 		}
 	}
 
@@ -601,11 +600,23 @@ func TestResponseEncodeLimits(t *testing.T) {
 		{Type: ResponseASelf, Closest: closest128, IsLast: true},
 		{Type: ResponseAPeer, Key: key, Closest: closest128, IsLast: true},
 		{Type: ResponseBBlockchain, Key: key, Storing: storing128, IsLast: true},
-		{Type: ResponseBBlockchain, Key: key, Closest: closest128, IsLast: true},
 	}
 	for n := range refused {
 		if _, err := encodeResponseRecord(&refused[n]); err == nil {
-			t.Fatalf("record %d with 128 peer records in one list accepted", n)
+			t.Fatalf("record %d with 128 peer records accepted", n)
+		}
+	}
+
+	// B_RESPONSE_BLOCKCHAIN carries storing peers, the other records closest peers
+	refused = []ResponseRecord{
+		{Type: ResponseBBlockchain, Key: key, Closest: closest127[:1], IsLast: true},
+		{Type: ResponseBBlockchain, Key: key, Storing: storing127[:1], Closest: closest127[:1], IsLast: true},
+		{Type: ResponseASelf, Storing: storing127[:1], IsLast: true},
+		{Type: ResponseAPeer, Key: key, Storing: storing127[:1], Closest: closest127[:1], IsLast: true},
+	}
+	for n := range refused {
+		if _, err := encodeResponseRecord(&refused[n]); err == nil {
+			t.Fatalf("record %d with peer records of another response record type accepted", n)
 		}
 	}
 
@@ -773,17 +784,18 @@ func TestResponseInvalid(t *testing.T) {
 		{ResponseASelf, join([]byte{0x80 | 2}, raw1, raw2[:len(raw2)-1])},
 		{ResponseAPeer, join(key, []byte{0x80 | 2})},
 		{ResponseAPeer, join(key, []byte{0x80 | 2}, raw1, raw2[:33])},
-		{ResponseBBlockchain, join(key, []byte{0x80 | 1, 0}, raw1)},                   // version, height, time and signature missing
-		{ResponseBBlockchain, join(key, []byte{0x80 | 1, 0}, raw1, make([]byte, 16))}, // time and signature missing
-		{ResponseBBlockchain, join(key, []byte{0x80 | 1, 0}, raw1, make([]byte, 83))}, // signature cut short
-		{ResponseBBlockchain, join(key, []byte{0x80 | 1, 1}, raw1, make([]byte, 84))}, // closest peer missing
-		{ResponseBBlockchain, join(key, []byte{0x80 | 1})},                            // second count missing
-		{ResponseBBlockchain, join(key, []byte{0x80 | 2, 0}, raw1, make([]byte, 84))}, // second storing peer missing
-		{ResponseBBlockchain, join(key, []byte{0x80, 127})},                           // closest peers missing
-		{ResponseAPeer, key[:31]},                                                     // key cut short
-		{ResponseAPeer, key},                                                          // count missing
-		// closest peer cut short
-		{ResponseBBlockchain, join(key, []byte{0x80 | 1, 1}, raw1, make([]byte, 84), raw2[:len(raw2)-1])},
+		{ResponseBBlockchain, join(key, []byte{0x80 | 1}, raw1)},                   // version, height, time and signature missing
+		{ResponseBBlockchain, join(key, []byte{0x80 | 1}, raw1, make([]byte, 16))}, // time and signature missing
+		{ResponseBBlockchain, join(key, []byte{0x80 | 1}, raw1, make([]byte, 83))}, // signature cut short
+		{ResponseBBlockchain, join(key, []byte{0x80 | 1})},                         // storing peer missing
+		{ResponseBBlockchain, join(key, []byte{0x80 | 2}, raw1, make([]byte, 84))}, // second storing peer missing
+		{ResponseBBlockchain, join(key, []byte{0x80 | 127})},                       // storing peers missing
+		{ResponseBBlockchain, key},                                                 // count missing
+		{ResponseAPeer, key[:31]},                                                  // key cut short
+		{ResponseAPeer, key},                                                       // count missing
+		// second storing peer cut short
+		{ResponseBBlockchain, join(key, []byte{0x80 | 2}, raw1, make([]byte, 84), raw2[:len(raw2)-1])},
+		{ResponseBBlockchain, join(key, []byte{0x80 | 2}, raw1, make([]byte, 84), raw2, make([]byte, 83))},
 	}
 	for n, test := range overrun {
 		if _, err := DecodeResponse(responseWithRecord(test.recordType, test.data)); err == nil {
@@ -809,12 +821,12 @@ func TestResponseInvalid(t *testing.T) {
 		comparePeerRecord(t, &result.Records[0].Closest[0], &peer1)
 		comparePeerRecord(t, &result.Records[0].Closest[1], &peer2)
 
-		result, err = DecodeResponse(responseWithRecord(ResponseBBlockchain, join(key, []byte{0x80 | 1, 1}, reserved, make([]byte, 84), raw2)))
-		if err != nil || len(result.Records) != 1 || len(result.Records[0].Storing) != 1 || len(result.Records[0].Closest) != 1 {
+		result, err = DecodeResponse(responseWithRecord(ResponseBBlockchain, join(key, []byte{0x80 | 2}, reserved, make([]byte, 84), raw2, make([]byte, 84))))
+		if err != nil || len(result.Records) != 1 || len(result.Records[0].Storing) != 2 || len(result.Records[0].Closest) != 0 {
 			t.Fatalf("response with a storing peer record with bit %d of the address counts set: %v", bit, err)
 		}
 		comparePeerRecord(t, &result.Records[0].Storing[0].PeerRecord, &peer1)
-		comparePeerRecord(t, &result.Records[0].Closest[0], &peer2)
+		comparePeerRecord(t, &result.Records[0].Storing[1].PeerRecord, &peer2)
 	}
 
 	// an IPv4 address (IPv4-mapped) in the IPv6 addresses
@@ -822,12 +834,6 @@ func TestResponseInvalid(t *testing.T) {
 	copy(mapped[34+10:], net.ParseIP("203.0.113.7").To16())
 	if _, err := DecodeResponse(responseWithRecord(ResponseAPeer, join(key, []byte{0x80 | 1}, mapped))); err == nil {
 		t.Fatal("peer record with an IPv4 address in the IPv6 addresses accepted")
-	}
-
-	// bit 7 of the second count is not part of the count
-	result, err := DecodeResponse(responseWithRecord(ResponseBBlockchain, join(key, []byte{1, 0x80 | 1}, raw1, make([]byte, 84), raw2)))
-	if err != nil || len(result.Records) != 1 || len(result.Records[0].Storing) != 1 || len(result.Records[0].Closest) != 1 || result.Records[0].IsLast {
-		t.Fatalf("second count with bit 7 set: %v %+v", err, result)
 	}
 
 	// unknown record type is skipped, following record decoded. Types 3 and 4 are not assigned.
@@ -841,7 +847,7 @@ func TestResponseInvalid(t *testing.T) {
 
 		msg := &MessageRaw{PacketRaw: PacketRaw{Command: CommandResponse}}
 		msg.Payload = raw
-		result, err = DecodeResponse(msg)
+		result, err := DecodeResponse(msg)
 		if err != nil || len(result.Records) != 2 || result.Records[1].Type != ResponseASelf || !result.Records[1].IsLast {
 			t.Fatalf("record of unknown type %d not skipped: %v %+v", unknown, err, result)
 		}

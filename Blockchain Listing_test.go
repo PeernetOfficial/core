@@ -381,7 +381,7 @@ func TestAnnouncementResponseCached(t *testing.T) {
 		t.Helper()
 
 		announcement := &protocol.MessageAnnouncement{MessageRaw: &protocol.MessageRaw{}, Features: 1 << protocol.FeatureIPv4Listen}
-		announcement.FindBlockchain = testFindKeys(5, other)
+		announcement.FindBlockchain = testFindKeys(2, other)
 
 		records = nil
 		requester.cmdAnouncement(announcement, nil)
@@ -453,8 +453,8 @@ func TestAnnouncementResponseCached(t *testing.T) {
 	expect("copy deleted", false, 0, 0)
 }
 
-// TestAnnouncementResponseListing checks the storing peers in the response to B_FIND_BLOCKCHAIN: at most 2 per key, in the first response record for the key.
-// For the own blockchain the peer itself comes first. With 20 close peers, 2 storing peers and a User Agent of 143 bytes every packet stays within 1232 bytes.
+// TestAnnouncementResponseListing checks the storing peers in the response to B_FIND_BLOCKCHAIN with the limit 2.
+// For the own blockchain the peer itself comes first. The blockchain records of the storing peers are valid.
 func TestAnnouncementResponseListing(t *testing.T) {
 	backend := testListingBackend(t, 1)
 	self := backend.peerPublicKey
@@ -462,11 +462,6 @@ func TestAnnouncementResponseListing(t *testing.T) {
 
 	other, _, _ := ed25519.GenerateKey(rand.Reader)
 	unknown, _, _ := ed25519.GenerateKey(rand.Reader)
-
-	for n := 0; n < 20; n++ {
-		peer := testPeerConnections(t, backend, "203.0.113.1", "2001:db8::1")
-		backend.nodesDHT.AddNode(&dht.Node{ID: peer.PublicKey, Info: peer})
-	}
 
 	peer1 := testStoringPeerNew(t, backend, "203.0.113.1", "2001:db8::1")
 	peer2 := testStoringPeerNew(t, backend, "203.0.113.2", "2001:db8::2")
@@ -502,12 +497,12 @@ func TestAnnouncementResponseListing(t *testing.T) {
 		{"blockchain without listing", unknown, 0, false},
 	} {
 		announcement := &protocol.MessageAnnouncement{MessageRaw: &protocol.MessageRaw{}, Features: 1<<protocol.FeatureIPv4Listen | 1<<protocol.FeatureIPv6Listen, UserAgent: userAgent}
-		announcement.FindBlockchain = testFindKeys(5, test.key)
+		announcement.FindBlockchain = testFindKeys(2, test.key)
 
 		records = nil
 		requester.cmdAnouncement(announcement, nil)
 
-		if len(records) != 2 || len(records[0].Closest) != 10 || len(records[1].Closest) != 10 || len(records[1].Storing) != 0 {
+		if len(records) != 1 || len(records[0].Closest) != 0 || !records[0].IsLast {
 			t.Fatalf("%s: %d response records", test.name, len(records))
 		}
 		if len(records[0].Storing) != test.count {
@@ -519,9 +514,9 @@ func TestAnnouncementResponseListing(t *testing.T) {
 			}
 		}
 
-		// The response encodes into packets within 1232 bytes. The decoded storing peers are the expected ones, with a valid blockchain record.
+		// The response encodes into a packet within 1232 bytes. The decoded storing peers are the expected ones, with a valid blockchain record.
 		packets, err := protocol.EncodeResponse(true, records, 0, 0, 0, userAgent)
-		if err != nil || len(packets) != 2 {
+		if err != nil || len(packets) != 1 {
 			t.Fatalf("%s: encoding the response: %d packets (%v)", test.name, len(packets), err)
 		}
 
@@ -556,16 +551,6 @@ func TestAnnouncementResponseListing(t *testing.T) {
 				t.Fatalf("%s: storing peer %d with %d addresses", test.name, n, addresses)
 			}
 		}
-	}
-
-	// With the first packet at its largest, the size is the one the limit of 2 storing peers is computed from: 1232 bytes.
-	announcement := &protocol.MessageAnnouncement{MessageRaw: &protocol.MessageRaw{}, Features: 1<<protocol.FeatureIPv4Listen | 1<<protocol.FeatureIPv6Listen}
-	announcement.FindBlockchain = testFindKeys(5, other)
-	requester.cmdAnouncement(announcement, nil)
-
-	packets, err := protocol.EncodeResponse(true, records, 0, 0, 0, userAgent)
-	if err != nil || len(packets) != 2 || len(packets[0])+protocol.PacketLengthMin != 1232 {
-		t.Fatalf("largest first packet: %d packets, first of %d bytes (%v)", len(packets), len(packets[0])+protocol.PacketLengthMin, err)
 	}
 }
 
@@ -609,19 +594,23 @@ func TestAnnouncementResponseListingLocal(t *testing.T) {
 	}
 }
 
-// TestAnnouncementResponseStoringLimit checks the count of storing peers in the response to B_FIND_BLOCKCHAIN: at most as many as the limit of the request and at most 2.
-// For the own blockchain the peer itself is one of them.
+// TestAnnouncementResponseStoringLimit checks the count of storing peers in the response to B_FIND_BLOCKCHAIN: at most as many as the limit of the request and at most 20,
+// spread over response records of at most 7 in packets within 1232 bytes. The last record indicates the last result. For the own blockchain the peer itself is one of them.
 func TestAnnouncementResponseStoringLimit(t *testing.T) {
 	backend := testListingBackend(t, 1)
 	self := backend.peerPublicKey
 	now := time.Now()
 
 	other, _, _ := ed25519.GenerateKey(rand.Reader)
+	few, _, _ := ed25519.GenerateKey(rand.Reader)
 
-	for n := 0; n < 3; n++ {
-		peer := testStoringPeerNew(t, backend, "203.0.113.1")
+	for n := 0; n < 25; n++ {
+		peer := testStoringPeerNew(t, backend, "203.0.113.1", "2001:db8::1")
 		peer.store(self, 1, 1, now)
 		peer.store(other, 1, 1, now)
+		if n < 3 {
+			peer.store(few, 1, 1, now)
+		}
 	}
 
 	var records []protocol.ResponseRecord
@@ -632,28 +621,43 @@ func TestAnnouncementResponseStoringLimit(t *testing.T) {
 	requester := testPeerConnections(t, backend)
 
 	for _, test := range []struct {
-		key      ed25519.PublicKey
-		limit    uint8
-		expected int
+		key     ed25519.PublicKey
+		limit   uint8
+		storing []int // count of storing peers per response record
 	}{
-		{self, 1, 1},
-		{self, 2, 2},
-		{self, 3, 2},
-		{self, 255, 2},
-		{other, 1, 1},
-		{other, 2, 2},
-		{other, 3, 2},
-		{other, 255, 2},
+		{self, 1, []int{1}},
+		{self, 2, []int{2}},
+		{self, 7, []int{7}},
+		{self, 8, []int{7, 1}},
+		{self, 20, []int{7, 7, 6}},
+		{self, 21, []int{7, 7, 6}},
+		{self, 255, []int{7, 7, 6}},
+		{other, 1, []int{1}},
+		{other, 14, []int{7, 7}},
+		{other, 19, []int{7, 7, 5}},
+		{other, 20, []int{7, 7, 6}},
+		{other, 21, []int{7, 7, 6}},
+		{other, 255, []int{7, 7, 6}},
+		{few, 2, []int{2}},
+		{few, 3, []int{3}},
+		{few, 20, []int{3}},
 	} {
-		announcement := &protocol.MessageAnnouncement{MessageRaw: &protocol.MessageRaw{}, Features: 1 << protocol.FeatureIPv4Listen}
+		announcement := &protocol.MessageAnnouncement{MessageRaw: &protocol.MessageRaw{}, Features: 1<<protocol.FeatureIPv4Listen | 1<<protocol.FeatureIPv6Listen}
 		announcement.FindBlockchain = testFindKeys(test.limit, test.key)
 
 		records = nil
 		requester.cmdAnouncement(announcement, nil)
 
+		if len(records) != len(test.storing) {
+			t.Fatalf("limit %d: %d response records, expected %d", test.limit, len(records), len(test.storing))
+		}
+
 		storing := make(map[[ed25519.PublicKeySize]byte]struct{})
 		count := 0
-		for _, record := range records {
+		for n, record := range records {
+			if record.Type != protocol.ResponseBBlockchain || !bytes.Equal(record.Key, test.key) || len(record.Storing) != test.storing[n] || len(record.Closest) != 0 || record.IsLast != (n == len(records)-1) {
+				t.Fatalf("limit %d: record %d of type %d with %d storing peers, last %t, expected %d storing peers", test.limit, n, record.Type, len(record.Storing), record.IsLast, test.storing[n])
+			}
 			for _, peer := range record.Storing {
 				storing[publicKey2Array(peer.PublicKey)] = struct{}{}
 				count++
@@ -661,11 +665,35 @@ func TestAnnouncementResponseStoringLimit(t *testing.T) {
 		}
 
 		// Each storing peer is reported once.
-		if count != test.expected || len(storing) != test.expected {
-			t.Fatalf("limit %d: %d storing peers, %d different ones, expected %d", test.limit, count, len(storing), test.expected)
+		if count > int(test.limit) || count > 20 || len(storing) != count {
+			t.Fatalf("limit %d: %d storing peers, %d different ones", test.limit, count, len(storing))
 		}
 		if _, ok := storing[publicKey2Array(self)]; ok != test.key.Equal(self) {
 			t.Fatalf("limit %d: the peer lists itself: %t", test.limit, ok)
+		}
+
+		// The response encodes into packets within 1232 bytes, and decodes.
+		packets, err := protocol.EncodeResponse(false, records, 0, 0, 0, "")
+		if err != nil || len(packets) != len(records) {
+			t.Fatalf("limit %d: encoding the response: %d packets (%v)", test.limit, len(packets), err)
+		}
+
+		decoded := 0
+		for n, packet := range packets {
+			if size := len(packet) + protocol.PacketLengthMin; size > 1232 {
+				t.Fatalf("limit %d: packet %d of %d bytes", test.limit, n, size)
+			}
+
+			response, err := protocol.DecodeResponse(&protocol.MessageRaw{PacketRaw: protocol.PacketRaw{Command: protocol.CommandResponse, Payload: packet}})
+			if err != nil {
+				t.Fatalf("limit %d: decoding the response: %v", test.limit, err)
+			}
+			for _, record := range response.Records {
+				decoded += len(record.Storing)
+			}
+		}
+		if decoded != count {
+			t.Fatalf("limit %d: %d storing peers decoded, expected %d", test.limit, decoded, count)
 		}
 	}
 }
