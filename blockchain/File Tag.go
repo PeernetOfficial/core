@@ -17,9 +17,9 @@ import (
 // List of defined file tags.
 const (
 	TagName        = 0 // Name of file.
-	TagFolder      = 1 // Folder name.
+	TagFolder      = 1 // Folder of the file. Folders are separated by "/".
 	TagDescription = 2 // Arbitrary description of the file. May contain hashtags.
-	TagDateCreated = 4 // Date when the file was originally created. This may differ from the date in the block record, which indicates when the file was shared.
+	TagDateCreated = 3 // Date when the file was originally created. This may differ from the date in the block record, which indicates when the file was shared.
 )
 
 // Future tags to be defined for audio/video: Artist, Album, Title, Length, Bitrate, Codec

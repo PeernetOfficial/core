@@ -22,8 +22,8 @@ func TestBlockEncoding(t *testing.T) {
 
 	encoded1, _ := encodeBlockRecordProfile([]BlockRecordProfile{ProfileFieldFromText(ProfileName, "Test User 1")})
 
-	file1, _ := createBlockRecordFile([]byte("Test data"), "Filename 1.txt", "documents\\sub folder")
-	file2, _ := createBlockRecordFile([]byte("Test data 2!"), "Filename 2.txt", "documents\\sub folder")
+	file1, _ := createBlockRecordFile([]byte("Test data"), "Filename 1.txt", "documents/sub folder")
+	file2, _ := createBlockRecordFile([]byte("Test data 2!"), "Filename 2.txt", "documents/sub folder")
 
 	encodedFiles, err := encodeBlockRecordFiles([]BlockRecordFile{file1, file2})
 	if err != nil {
@@ -101,7 +101,7 @@ func TestBlockchainAdd(t *testing.T) {
 		return
 	}
 
-	file1, _ := createBlockRecordFile([]byte("Test data"), "Filename 1.txt", "documents\\sub folder")
+	file1, _ := createBlockRecordFile([]byte("Test data"), "Filename 1.txt", "documents/sub folder")
 
 	newHeight, newVersion, status := blockchain.AddFiles([]BlockRecordFile{file1})
 
@@ -184,7 +184,7 @@ func TestBlockchainDelete(t *testing.T) {
 	}
 
 	// test add file
-	file1, _ := createBlockRecordFile([]byte("Test data"), "Test file to be deleted.txt", "documents\\sub folder")
+	file1, _ := createBlockRecordFile([]byte("Test data"), "Test file to be deleted.txt", "documents/sub folder")
 
 	newHeight, newVersion, status := blockchain.AddFiles([]BlockRecordFile{file1})
 	fmt.Printf("Added file: Status %d height %d version %d\n", status, newHeight, newVersion)

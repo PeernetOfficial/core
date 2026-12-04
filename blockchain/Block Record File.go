@@ -15,11 +15,11 @@ Offset  Size    Info
 99      2       Count of Tags
 101     ?       Tags
 
-Each file tag provides additional optional information:
+Each file tag provides additional optional information. A tag type occurs at most once in a file record.
 Offset  Size    Info
 0       2       Type
-2       4       Size of data that follows
-6       ?       Data according to the tag type
+2       2       Size of data that follows
+4       ?       Data according to the tag type
 
 */
 
@@ -29,6 +29,7 @@ import (
 	"crypto/ed25519"
 	"encoding/binary"
 	"errors"
+	"math"
 	"time"
 	"uuid"
 
@@ -57,6 +58,9 @@ type BlockRecordFileTag struct {
 
 const blockRecordFileMinSize = 101
 
+// fileTagHeaderSize is the size of the type and the size field of a file tag.
+const fileTagHeaderSize = 4
+
 // decodeBlockRecordFiles decodes only file records. Other records are ignored.
 func decodeBlockRecordFiles(recordsRaw []BlockRecordRaw, ownerPublicKey ed25519.PublicKey) (files []BlockRecordFile, err error) {
 	for _, record := range recordsRaw {
@@ -84,23 +88,26 @@ func decodeBlockRecordFiles(recordsRaw []BlockRecordRaw, ownerPublicKey ed25519.
 			index := blockRecordFileMinSize
 
 			for n := uint16(0); n < countTags; n++ {
-				if index+6 > len(record.Data) {
+				if index+fileTagHeaderSize > len(record.Data) {
 					return nil, errors.New("file record tags invalid size")
 				}
 
 				tag := BlockRecordFileTag{}
 				tag.Type = binary.LittleEndian.Uint16(record.Data[index : index+2])
-				tagSize := binary.LittleEndian.Uint32(record.Data[index+2 : index+2+4])
+				tagSize := int(binary.LittleEndian.Uint16(record.Data[index+2 : index+2+2]))
+				index += fileTagHeaderSize
 
-				if index+6+int(tagSize) > len(record.Data) {
+				if index+tagSize > len(record.Data) {
 					return nil, errors.New("file record tag data invalid size")
 				}
 
-				tag.Data = record.Data[index+6 : index+6+int(tagSize)]
+				tag.Data = record.Data[index : index+tagSize]
+				index += tagSize
 
-				file.Tags = append(file.Tags, tag)
-
-				index += 6 + int(tagSize)
+				// Of a tag type that occurs more than once in the record, the first tag counts.
+				if file.GetTag(tag.Type) == nil {
+					file.Tags = append(file.Tags, tag)
+				}
 			}
 
 			files = append(files, file)
@@ -131,21 +138,31 @@ func encodeBlockRecordFiles(files []BlockRecordFile) (recordsRaw []BlockRecordRa
 		binary.LittleEndian.PutUint16(data[89:89+2], files[n].Format)
 		binary.LittleEndian.PutUint64(data[91:91+8], files[n].Size)
 
-		var tagCount uint16
+		if len(files[n].Tags) > math.MaxUint16 {
+			return nil, errors.New("encodeBlockRecords count of file tags exceeds the limit")
+		}
 
-		for _, tag := range files[n].Tags {
-			tagCount++
+		for m, tag := range files[n].Tags {
+			if len(tag.Data) > math.MaxUint16 {
+				return nil, errors.New("encodeBlockRecords file tag data exceeds the size limit")
+			}
 
-			var tempTag [6]byte
+			for _, tagBefore := range files[n].Tags[:m] {
+				if tagBefore.Type == tag.Type {
+					return nil, errors.New("encodeBlockRecords file tag type occurs more than once")
+				}
+			}
+
+			var tempTag [fileTagHeaderSize]byte
 
 			binary.LittleEndian.PutUint16(tempTag[0:2], tag.Type)
-			binary.LittleEndian.PutUint32(tempTag[2:2+4], uint32(len(tag.Data)))
+			binary.LittleEndian.PutUint16(tempTag[2:2+2], uint16(len(tag.Data)))
 
 			data = append(data, tempTag[:]...)
 			data = append(data, tag.Data...)
 		}
 
-		binary.LittleEndian.PutUint16(data[99:99+2], tagCount)
+		binary.LittleEndian.PutUint16(data[99:99+2], uint16(len(files[n].Tags)))
 
 		recordsRaw = append(recordsRaw, BlockRecordRaw{Type: RecordTypeFile, Data: data})
 	}
@@ -158,7 +175,7 @@ func (file *BlockRecordFile) SizeInBlock() (size uint64) {
 	size = blockRecordHeaderSize + blockRecordFileMinSize
 
 	for _, tag := range file.Tags {
-		size += 6 + uint64(len(tag.Data))
+		size += fileTagHeaderSize + uint64(len(tag.Data))
 	}
 
 	return size

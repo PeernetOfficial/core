@@ -249,9 +249,11 @@ Below is the list of defined metadata types. Undefined types may be used by clie
 | Type | Constant       | Encoding | Info                                                                                    |
 | ---- | -------------- | -------- | --------------------------------------------------------------------------------------- |
 | 0    | TagName        | Text     | Mapped into Name field. Name of file.                                                   |
-| 1    | TagFolder      | Text     | Mapped into Folder field. Folder name.                                                  |
+| 1    | TagFolder      | Text     | Mapped into Folder field. Folder of the file. Folders are separated by `/`.             |
 | 2    | TagDescription | Text     | Mapped into Description field. Arbitrary description of the file. May contain hashtags. |
-| 4    | TagDateCreated | Date     | Date when the file was originally created.                                              |
+| 3    | TagDateCreated | Date     | Date when the file was originally created.                                              |
+
+A metadata type occurs at most once per file.
 
 The file type is an indication what type of content the file's data is:
 
@@ -338,7 +340,7 @@ Example POST request to `http://127.0.0.1:112/blockchain/file/add`:
 }
 ```
 
-Another payload example to create a new file but with a new arbitrary tag with type number 100 set to "test" and setting the metadata field "Date Created" (which is type 2 = `core.TagTypeDateCreated`):
+Another payload example to create a new file but with a new arbitrary tag with type number 100 set to "test" and setting the metadata field "Date Created" (which is type 3 = `blockchain.TagDateCreated`):
 
 ```json
 {
@@ -352,7 +354,7 @@ Another payload example to create a new file but with a new arbitrary tag with t
         "folder": "sample directory/sub folder",
         "description": "Example description\nThis can be any text #newfile #2021.",
         "metadata": [{
-            "type": 2,
+            "type": 3,
             "date": "2021-08-28T00:00:00Z"
         }]
     }]
@@ -398,7 +400,7 @@ Example response:
         "date": "2021-09-27T23:33:37Z",
         "peerid": "SS9FWBnG5kP7/OGxvfCAVNIGiJIW6CeCU5O6D5Ejcdw=",
         "metadata": [{
-            "type": 2,
+            "type": 3,
             "name": "Date Created",
             "text": "",
             "blob": null,
