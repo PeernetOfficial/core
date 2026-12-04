@@ -18,8 +18,8 @@ import (
 	"time"
 )
 
-// MaxClosest is maximum number of closest peers accepted from a response record in a search for a node. It is the limit to request from a node.
-// In a search for the nodes that store a blockchain, gamma closest peers are accepted from a node in total.
+// MaxClosest is maximum number of closest peers accepted from a node in a search for a node, in total over its messages. It is the limit to request from a node.
+// In a search for the nodes that store a blockchain, gamma closest peers are requested and accepted from a node.
 const MaxClosest = 5
 
 // MaxRequests is the maximum count of nodes a search sends the request to. It bounds a search in which nodes keep reporting closer nodes.
@@ -41,7 +41,7 @@ type SearchClient struct {
 	beta                int                                             // ActionFindNode: Count of closest nodes that must have answered for the search to end.
 	gamma               int                                             // ActionFindBlockchain: Count of closest nodes that must have answered for the search to end.
 	answered            map[string]bool                                 // Nodes that answered.
-	closestAccepted     map[string]int                                  // ActionFindBlockchain: Count of closest nodes accepted from each node.
+	closestAccepted     map[string]int                                  // Count of closest nodes accepted from each node.
 	unanswered          map[string]bool                                 // Nodes that did not answer by the end of their information request.
 	target              []*Node                                         // ActionFindNode: The node searched for, as known from the routing table or reported in a result. Each one after the first holds addresses the ones before do not.
 	targetActive        int                                             // ActionFindNode: Count of information requests to the node searched for that are under way.
@@ -135,6 +135,15 @@ func (client *SearchClient) sendStoring(result *SearchResult) {
 	case client.Storing <- result:
 	case <-client.TerminateSignal:
 	}
+}
+
+// closestLimit returns the count of closest nodes that are requested from a node and accepted from it in total.
+func (client *SearchClient) closestLimit() int {
+	if client.Action == ActionFindBlockchain {
+		return client.gamma
+	}
+
+	return MaxClosest
 }
 
 // closestEnd returns the count of closest nodes that must have answered for the search to end.
@@ -242,6 +251,7 @@ func (client *SearchClient) sendInfoRequest(nodes []*Node, resultChan chan *Node
 // A node that does not answer is not counted among the beta. The node searched for is sent the request as soon as a result reports it, and is found when it answers.
 // If a later result reports it with addresses that are not yet tried, it is sent the request at those.
 // A search for the nodes that store a blockchain proceeds the same way with the gamma closest nodes. It hands over each storing node that a result reports and ends when the gamma closest nodes have all answered.
+// A node has answered when its last message for the request arrived.
 func (client *SearchClient) startSearch() {
 	results := make(chan *NodeMessage, messageChannelSize)
 	levelEnd := make(chan []*Node)
@@ -307,7 +317,9 @@ func (client *SearchClient) startSearch() {
 			return true
 		}
 
-		client.answered[string(result.SenderID)] = true
+		if !result.More {
+			client.answered[string(result.SenderID)] = true
+		}
 
 		// The storing nodes that are reported are handed over.
 		if client.Action == ActionFindBlockchain {
@@ -337,16 +349,12 @@ func (client *SearchClient) startSearch() {
 			startRequest([]*Node{closePeer})
 		}
 
-		if client.Action == ActionFindBlockchain {
-			// A node reports at most gamma closest nodes, in one or more results.
-			if limit := client.gamma - client.closestAccepted[string(result.SenderID)]; limit > 0 {
-				result.Closest = client.filterUncontactedNodes(result.Closest, limit)
-				client.closestAccepted[string(result.SenderID)] += len(result.Closest)
-			} else {
-				result.Closest = nil
-			}
+		// A node reports at most as many closest nodes as the limit of the request, in one or more results.
+		if limit := client.closestLimit() - client.closestAccepted[string(result.SenderID)]; limit > 0 {
+			result.Closest = client.filterUncontactedNodes(result.Closest, limit)
+			client.closestAccepted[string(result.SenderID)] += len(result.Closest)
 		} else {
-			result.Closest = client.filterUncontactedNodes(result.Closest, MaxClosest)
+			result.Closest = nil
 		}
 
 		client.LogStatus("search.startSearch", "find node: sender %s: %d nodes are close to value\n", hex.EncodeToString(result.SenderID), len(result.Closest))

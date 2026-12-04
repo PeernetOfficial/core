@@ -17,7 +17,7 @@ import (
 
 const alpha = 5       // Count of nodes to be contacted in parallel for finding a key (α in the whitepaper)
 const beta = 5        // Count of closest nodes that must have answered for a lookup to end (β in the whitepaper)
-const gamma = 20      // Count of closest nodes that must have answered for a lookup in DHT B to end (γ in the whitepaper)
+const gamma = 20      // Count of closest nodes that must have answered for a lookup for a blockchain to end, and the limit of its requests in DHT A (γ in the whitepaper)
 const bucketSize = 20 // Count of nodes per bucket (k in the whitepaper)
 
 // limitFindBlockchain is the limit of B_FIND_BLOCKCHAIN in a lookup for a blockchain: the number of storing peers requested from each peer.
@@ -39,7 +39,7 @@ func (backend *Backend) initKademlia() {
 				peer.sendAnnouncementFindPeer(request)
 
 			case dht.ActionFindBlockchain:
-				peer.sendAnnouncement(false, &protocol.Requests{FindBlockchain: []protocol.FindKey{{Key: request.Key, Limit: limitFindBlockchain}}}, request)
+				peer.sendAnnouncement(false, &protocol.Requests{FindPeer: []protocol.FindKey{{Key: request.Key, Limit: gamma}}, FindBlockchain: []protocol.FindKey{{Key: request.Key, Limit: limitFindBlockchain}}}, request)
 			}
 		}
 	}
@@ -190,7 +190,8 @@ type BlockchainStoring struct {
 	Time    time.Time // Time of its blockchain record
 }
 
-// FindBlockchain starts a lookup in DHT B for the peers that store the blockchain of the Peer ID. Non-blocking.
+// FindBlockchain starts a lookup for the peers that store the blockchain of the Peer ID: a lookup of the Peer ID in DHT A with the limit gamma,
+// and B_FIND_BLOCKCHAIN requests for it to the peers of that lookup. Both requests are sent in the same Announcement. Non-blocking.
 // Each storing peer that a peer reports is handed over on the Storing channel of the search, the Info of its StoringNode is a *BlockchainStoring. A peer may be reported by several peers.
 // The caller reads the channel until TerminateSignal of the search is closed. The lookup ends when the gamma closest peers known have all answered, or when no peer is left to ask;
 // the caller may end it earlier by terminating the search.

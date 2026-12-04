@@ -230,20 +230,29 @@ func (peer *PeerInfo) cmdResponse(msg *protocol.MessageResponse, connection *Con
 	if info, ok := msg.SequenceInfo.Data.(*dht.InformationRequest); ok {
 		// Future: Once multiple information requests are pooled (multiplexed) into one or multiple Announcement sequences (messages), the responses need to be de-pooled.
 		// A simple multiplex structure linked via the sequence containing a map (hash 2 IR) could simplify this.
+		// The response records of the message for the request are one result. Until the last response message arrived, further results follow.
+		result, found := &dht.NodeMessage{SenderID: peer.PublicKey, SenderInfo: peer, More: !msg.SequenceLast}, false
+
 		for _, record := range msg.Records {
 			// A_RESPONSE_SELF answers the own key; every other record carries the key.
 			if record.Type != protocol.ResponseASelf && !bytes.Equal(record.Key, info.Key) || record.Type == protocol.ResponseASelf && !bytes.Equal(info.Key, peer.Backend.peerPublicKey) {
 				continue
 			}
 
-			// The type of the record is the one that answers the request.
+			// The type of the record is the one that answers the request. A lookup for a blockchain sends A_FIND_PEER and B_FIND_BLOCKCHAIN.
 			switch {
-			case info.Action == dht.ActionFindNode && (record.Type == protocol.ResponseASelf || record.Type == protocol.ResponseAPeer):
-				info.QueueResult(&dht.NodeMessage{SenderID: peer.PublicKey, SenderInfo: peer, Closest: peer.records2Nodes(record.Closest, connection.IsLocal())})
+			case info.Action == dht.ActionFindNode && record.Type == protocol.ResponseASelf, record.Type == protocol.ResponseAPeer:
+				result.Closest = append(result.Closest, peer.records2Nodes(record.Closest, connection.IsLocal())...)
+				found = true
 
 			case info.Action == dht.ActionFindBlockchain && record.Type == protocol.ResponseBBlockchain:
-				info.QueueResult(&dht.NodeMessage{SenderID: peer.PublicKey, Closest: peer.records2Nodes(record.Closest, connection.IsLocal()), Storing: peer.storing2Nodes(record.Key, record.Storing, connection.IsLocal())})
+				result.Storing = append(result.Storing, peer.storing2Nodes(record.Key, record.Storing, connection.IsLocal())...)
+				found = true
 			}
+		}
+
+		if found {
+			info.QueueResult(result)
 		}
 
 		// The node is done with the announcement once the last response message arrived. A request without a response record by then was declined.

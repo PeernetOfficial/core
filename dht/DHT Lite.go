@@ -145,6 +145,7 @@ func (dht *DHT) FindNode(key []byte) (node *Node, err error) {
 
 // FindBlockchain starts a search for the nodes that store the blockchain of the key. Non-blocking.
 // Each storing node that a node reports is handed over on the Storing channel of the search; the caller reads it until TerminateSignal is closed.
+// Each node is asked for the gamma closest nodes to the key and for the nodes that store the blockchain.
 // The search ends when the gamma closest nodes known have all answered, or when no node is left to ask. The caller may end it earlier with Terminate.
 func (dht *DHT) FindBlockchain(key []byte) (search *SearchClient, err error) {
 	if len(key)*8 != dht.ht.bBits {

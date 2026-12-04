@@ -78,7 +78,8 @@ func TestFindNode(t *testing.T) {
 	}
 }
 
-// TestFindBlockchainRequest checks that a lookup in DHT B sends an Announcement with a B_FIND_BLOCKCHAIN request for the key to the peers of the routing table.
+// TestFindBlockchainRequest checks that a lookup for a blockchain sends an Announcement with an A_FIND_PEER request of the limit gamma and a B_FIND_BLOCKCHAIN request,
+// both for the key, to the peers of the routing table.
 func TestFindBlockchainRequest(t *testing.T) {
 	backend, network := testBackendLoopback(t)
 	backend.initKademlia()
@@ -106,7 +107,7 @@ func TestFindBlockchainRequest(t *testing.T) {
 
 	select {
 	case message := <-out:
-		if !message.receiver.Equal(peer.PublicKey) || message.requests == nil || len(message.requests.FindBlockchain) != 1 || !bytes.Equal(message.requests.FindBlockchain[0].Key, key) || message.requests.FindBlockchain[0].Limit != limitFindBlockchain || message.requests.FindSelf != 0 || len(message.requests.FindPeer) != 0 || len(message.requests.StoreBlockchain) != 0 {
+		if !message.receiver.Equal(peer.PublicKey) || message.requests == nil || len(message.requests.FindBlockchain) != 1 || !bytes.Equal(message.requests.FindBlockchain[0].Key, key) || message.requests.FindBlockchain[0].Limit != limitFindBlockchain || message.requests.FindSelf != 0 || len(message.requests.FindPeer) != 1 || !bytes.Equal(message.requests.FindPeer[0].Key, key) || message.requests.FindPeer[0].Limit != gamma || gamma != 20 || len(message.requests.StoreBlockchain) != 0 {
 			t.Fatalf("unexpected Announcement: %+v", message.requests)
 		}
 	case <-time.After(time.Second):
@@ -150,7 +151,8 @@ func TestFindPeerLimit(t *testing.T) {
 }
 
 // TestResponseBlockchain checks what a lookup takes from a Response: the response records of the type that answers the request,
-// and of B_RESPONSE_BLOCKCHAIN the storing peers whose blockchain record is valid.
+// and of B_RESPONSE_BLOCKCHAIN the storing peers whose blockchain record is valid. The records of a response message are one result.
+// Until the last response message arrived, the result indicates that more follow.
 func TestResponseBlockchain(t *testing.T) {
 	backend, network := testBackendLoopback(t)
 
@@ -184,6 +186,8 @@ func TestResponseBlockchain(t *testing.T) {
 	changedHeight.BlockchainHeight++
 
 	closest := []protocol.PeerRecord{{PublicKey: otherKey, IPv4: testRecordAddresses(112, "203.0.113.9")}}
+	closeKey, _ := newKey()
+	closestPeer := []protocol.PeerRecord{{PublicKey: closeKey, IPv4: testRecordAddresses(112, "203.0.113.10")}}
 
 	recordBlockchain := protocol.ResponseRecord{Type: protocol.ResponseBBlockchain, Key: blockchainKey, Closest: closest, IsLast: true, Storing: []protocol.StoringPeer{
 		storing(sender.PublicKey, senderPrivateKey, blockchainKey, 1, 0),                           // the sender itself, without an address
@@ -196,30 +200,37 @@ func TestResponseBlockchain(t *testing.T) {
 		storing(backend.peerPublicKey, backend.peerPrivateKey, blockchainKey, 8, 0, "203.0.113.8"), // self
 		changedHeight, // height changed after signing
 	}}
-	recordPeer := protocol.ResponseRecord{Type: protocol.ResponseAPeer, Key: blockchainKey, Closest: closest, IsLast: true}
+	recordPeer := protocol.ResponseRecord{Type: protocol.ResponseAPeer, Key: blockchainKey, Closest: closestPeer, IsLast: true}
+	recordPeerOtherKey := protocol.ResponseRecord{Type: protocol.ResponseAPeer, Key: otherKey, Closest: closest, IsLast: true}
+	recordSelf := protocol.ResponseRecord{Type: protocol.ResponseASelf, Closest: closest, IsLast: true}
 	recordOtherKey := protocol.ResponseRecord{Type: protocol.ResponseBBlockchain, Key: otherKey, Closest: closest, IsLast: true}
 
-	// response hands the records to cmdResponse as the response to an information request of the action, and returns the results queued.
-	response := func(action int) (results []*dht.NodeMessage, done bool) {
-		info := backend.nodesDHT.NewInformationRequest(action, blockchainKey, []*dht.Node{{ID: sender.PublicKey, Info: sender}})
+	// responseKey hands the records to cmdResponse as a response message to an information request of the action for the key, and returns the results queued.
+	// last is whether it is the last response message.
+	responseKey := func(action int, key []byte, last bool, records ...protocol.ResponseRecord) (results []*dht.NodeMessage, done bool) {
+		info := backend.nodesDHT.NewInformationRequest(action, key, []*dht.Node{{ID: sender.PublicKey, Info: sender}})
 
-		msg := &protocol.MessageResponse{MessageRaw: &protocol.MessageRaw{SequenceInfo: &protocol.SequenceExpiry{Data: info}}, SequenceLast: true}
-		msg.Records = []protocol.ResponseRecord{recordPeer, recordOtherKey, recordBlockchain}
+		msg := &protocol.MessageResponse{MessageRaw: &protocol.MessageRaw{SequenceInfo: &protocol.SequenceExpiry{Data: info}}, SequenceLast: last}
+		msg.Records = records
 		sender.cmdResponse(msg, nil)
 
+		info.Terminate()
 		for result := range info.ResultChan {
 			results = append(results, result)
 		}
-		return results, info.IsTerminated
+		return results, last && info.ActiveNodes == 0
+	}
+	response := func(action int, last bool, records ...protocol.ResponseRecord) (results []*dht.NodeMessage, done bool) {
+		return responseKey(action, blockchainKey, last, records...)
 	}
 
-	// A lookup in DHT B takes the B_RESPONSE_BLOCKCHAIN record for the key.
-	results, done := response(dht.ActionFindBlockchain)
-	if len(results) != 1 || !done {
-		t.Fatalf("lookup in DHT B: %d results, done %t, expected 1 result", len(results), done)
+	// A lookup for a blockchain takes the A_RESPONSE_PEER record and the B_RESPONSE_BLOCKCHAIN record for the key, as one result.
+	results, done := response(dht.ActionFindBlockchain, true, recordPeer, recordPeerOtherKey, recordSelf, recordOtherKey, recordBlockchain)
+	if len(results) != 1 || !done || results[0].More {
+		t.Fatalf("lookup for a blockchain: %d results, done %t, expected 1 result", len(results), done)
 	}
-	if len(results[0].Closest) != 1 || !bytes.Equal(results[0].Closest[0].ID, otherKey) {
-		t.Fatalf("lookup in DHT B: %d closest peers", len(results[0].Closest))
+	if len(results[0].Closest) != 1 || !bytes.Equal(results[0].Closest[0].ID, closeKey) {
+		t.Fatalf("lookup for a blockchain: %d closest peers, expected the one of the A_RESPONSE_PEER record", len(results[0].Closest))
 	}
 
 	expected := []struct {
@@ -252,9 +263,35 @@ func TestResponseBlockchain(t *testing.T) {
 		}
 	}
 
+	// A response message that is not the last one: the result indicates that more follow, the peer is not done.
+	results, done = response(dht.ActionFindBlockchain, false, recordPeer)
+	if len(results) != 1 || done || !results[0].More || len(results[0].Closest) != 1 || len(results[0].Storing) != 0 {
+		t.Fatalf("lookup for a blockchain, first response message: %d results, done %t", len(results), done)
+	}
+	results, done = response(dht.ActionFindBlockchain, true, recordBlockchain)
+	if len(results) != 1 || !done || results[0].More || len(results[0].Closest) != 0 || len(results[0].Storing) != len(expected) {
+		t.Fatalf("lookup for a blockchain, last response message: %d results, done %t", len(results), done)
+	}
+
+	// A response message without a record for the request is no result.
+	results, done = response(dht.ActionFindBlockchain, true, recordPeerOtherKey, recordSelf, recordOtherKey)
+	if len(results) != 0 || !done {
+		t.Fatalf("lookup for a blockchain, no record for the key: %d results, done %t", len(results), done)
+	}
+
+	// A_RESPONSE_SELF answers the lookup for the own Peer ID. A lookup for the own blockchain sends A_FIND_PEER and takes no A_RESPONSE_SELF record.
+	results, done = responseKey(dht.ActionFindNode, backend.peerPublicKey, true, recordSelf)
+	if len(results) != 1 || !done || len(results[0].Closest) != 1 || !bytes.Equal(results[0].Closest[0].ID, otherKey) {
+		t.Fatalf("lookup for the own Peer ID: %d results, done %t, expected 1 result with the peer of the A_RESPONSE_SELF record", len(results), done)
+	}
+	results, done = responseKey(dht.ActionFindBlockchain, backend.peerPublicKey, true, recordSelf)
+	if len(results) != 0 || !done {
+		t.Fatalf("lookup for the own blockchain: %d results, done %t, expected no result", len(results), done)
+	}
+
 	// A lookup for a peer takes the A_RESPONSE_PEER record for the key.
-	results, done = response(dht.ActionFindNode)
-	if len(results) != 1 || !done || len(results[0].Closest) != 1 || len(results[0].Storing) != 0 {
+	results, done = response(dht.ActionFindNode, true, recordPeer, recordPeerOtherKey, recordSelf, recordOtherKey, recordBlockchain)
+	if len(results) != 1 || !done || results[0].More || len(results[0].Closest) != 1 || !bytes.Equal(results[0].Closest[0].ID, closeKey) || len(results[0].Storing) != 0 || results[0].SenderInfo != sender {
 		t.Fatalf("lookup for a peer: %d results, done %t, expected 1 result without storing peers", len(results), done)
 	}
 }
