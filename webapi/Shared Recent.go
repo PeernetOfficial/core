@@ -1,19 +1,17 @@
 /*
 File Name:  Shared Recent.go
-Copyright:  2021 Peernet Foundation s.r.o.
+Copyright:  2021 Kleissner Ventures Ltd
 Author:     Peter Kleissner
 */
 package webapi
 
 import (
-	"fmt"
-
 	"github.com/PeernetOfficial/core"
 	"github.com/PeernetOfficial/core/blockchain"
 )
 
 // queryRecentShared returns recently shared files on the network from random peers until the limit is reached.
-func (api *WebapiInstance) queryRecentShared(backend *core.Backend, fileType int, limitPeer, offsetTotal, limitTotal uint64) (files []blockchain.BlockRecordFile) {
+func (api *WebapiInstance) queryRecentShared(backend *core.Backend, fileType int, limitPeer, offsetTotal, limitTotal uint64) (files []apiFile) {
 	if limitPeer == 0 {
 		limitPeer = 1
 	}
@@ -22,7 +20,7 @@ func (api *WebapiInstance) queryRecentShared(backend *core.Backend, fileType int
 	peerList := api.backend.PeerlistGet()
 
 	// Files from peers exceeding the limit. It is used if from all peers the total limit is not reached.
-	var filesSeconday []blockchain.BlockRecordFile
+	var filesSeconday []apiFile
 
 	for _, peer := range peerList {
 		if peer.BlockchainHeight == 0 {
@@ -40,13 +38,9 @@ func (api *WebapiInstance) queryRecentShared(backend *core.Backend, fileType int
 			}
 
 			for _, record := range blockDecoded.RecordsDecoded {
-				if file, ok := record.(blockchain.BlockRecordFile); ok && isFileTypeMatchBlock(&file, fileType) {
-					// add the tags 'Shared By Count' and 'Shared By GeoIP'
-					file.Tags = append(file.Tags, blockchain.TagFromNumber(blockchain.TagSharedByCount, 1))
-					if latitude, longitude, valid := api.Peer2GeoIP(peer); valid {
-						sharedByGeoIP := fmt.Sprintf("%.4f", latitude) + "," + fmt.Sprintf("%.4f", longitude)
-						file.Tags = append(file.Tags, blockchain.TagFromText(blockchain.TagSharedByGeoIP, sharedByGeoIP))
-					}
+				if fileRecord, ok := record.(blockchain.BlockRecordFile); ok && isFileTypeMatchBlock(&fileRecord, fileType) {
+					file := blockRecordFileToAPI(fileRecord)
+					api.setSharedBy(&file, peer)
 
 					// found a new file! append.
 					if filesFromPeer < limitPeer {

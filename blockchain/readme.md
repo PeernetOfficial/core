@@ -63,4 +63,3 @@ If a specific record shall be replaced, it should be deleted and a new block con
 
 Inline replacement of a record in a block would lead to problems:
 * The block size could increase which could push the block size above the recommended limit.
-* In case of `RecordTypeFile` records, they may use `RecordTypeTagData` records for compression. If a single record is to be replaced 1:1 with another record, this could not take advantage of this embedded compression algorithm.

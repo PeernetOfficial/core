@@ -1,12 +1,13 @@
 /*
 File Name:  File.go
-Copyright:  2021 Peernet Foundation s.r.o.
+Copyright:  2021 Kleissner Ventures Ltd
 Author:     Peter Kleissner
 */
 
 package webapi
 
 import (
+	"fmt"
 	"net/http"
 	"time"
 	"uuid"
@@ -23,31 +24,32 @@ type apiFileMetadata struct {
 	Type uint16 `json:"type"` // See core.TagX constants.
 	Name string `json:"name"` // User friendly name of the metadata type. Use the Type fields to identify the metadata as this name may change.
 	// Depending on the exact type, one of the below fields is used for proper encoding:
-	Text   string    `json:"text"`   // Text value. UTF-8 encoding.
-	Blob   []byte    `json:"blob"`   // Binary data
-	Date   time.Time `json:"date"`   // Date
-	Number uint64    `json:"number"` // Number
+	Text string    `json:"text"` // Text value. UTF-8 encoding.
+	Blob []byte    `json:"blob"` // Binary data
+	Date time.Time `json:"date"` // Date
 }
 
 // apiFile is the metadata of a file published on the blockchain
 type apiFile struct {
-	ID          uuid.UUID         `json:"id"`          // Unique ID.
-	Hash        []byte            `json:"hash"`        // Blake3 hash of the file data
-	Type        uint8             `json:"type"`        // File Type. For example audio or document. See TypeX.
-	Format      uint16            `json:"format"`      // File Format. This is more granular, for example PDF or Word file. See FormatX.
-	Size        uint64            `json:"size"`        // Size of the file
-	Folder      string            `json:"folder"`      // Folder, optional
-	Name        string            `json:"name"`        // Name of the file
-	Description string            `json:"description"` // Description. This is expected to be multiline and contain hashtags!
-	Date        time.Time         `json:"date"`        // Date shared
-	PeerID      []byte            `json:"peerid"`      // Peer ID, owner of the file. Read only.
-	Metadata    []apiFileMetadata `json:"metadata"`    // Additional metadata.
+	ID            uuid.UUID         `json:"id"`            // Unique ID.
+	Hash          []byte            `json:"hash"`          // Blake3 hash of the file data
+	Type          uint8             `json:"type"`          // File Type. For example audio or document. See TypeX.
+	Format        uint16            `json:"format"`        // File Format. This is more granular, for example PDF or Word file. See FormatX.
+	Size          uint64            `json:"size"`          // Size of the file
+	Folder        string            `json:"folder"`        // Folder, optional
+	Name          string            `json:"name"`          // Name of the file
+	Description   string            `json:"description"`   // Description. This is expected to be multiline and contain hashtags!
+	Date          time.Time         `json:"date"`          // Date shared. Read only.
+	PeerID        []byte            `json:"peerid"`        // Peer ID, owner of the file. Read only.
+	SharedByCount uint64            `json:"sharedbycount"` // Count of peers that share the file. Read only. Set in search results and recently shared files.
+	SharedByGeoIP string            `json:"sharedbygeoip"` // GeoIP data of peers that are sharing the file. CSV encoded with header "latitude,longitude". Read only. Set in search results and recently shared files.
+	Metadata      []apiFileMetadata `json:"metadata"`      // Additional metadata.
 }
 
 // --- conversion from core to API data ---
 
 func blockRecordFileToAPI(input blockchain.BlockRecordFile) (output apiFile) {
-	output = apiFile{ID: input.ID, Hash: input.Hash, PeerID: input.OwnerPublicKey, Type: input.Type, Format: input.Format, Size: input.Size, Metadata: []apiFileMetadata{}}
+	output = apiFile{ID: input.ID, Hash: input.Hash, PeerID: input.OwnerPublicKey, Type: input.Type, Format: input.Format, Size: input.Size, Date: input.Date, Metadata: []apiFileMetadata{}}
 
 	for _, tag := range input.Tags {
 		switch tag.Type {
@@ -60,18 +62,9 @@ func blockRecordFileToAPI(input blockchain.BlockRecordFile) (output apiFile) {
 		case blockchain.TagDescription:
 			output.Description = tag.Text()
 
-		case blockchain.TagDateShared:
-			output.Date, _ = tag.Date()
-
 		case blockchain.TagDateCreated:
 			date, _ := tag.Date()
 			output.Metadata = append(output.Metadata, apiFileMetadata{Type: tag.Type, Name: "Date Created", Date: date})
-
-		case blockchain.TagSharedByCount:
-			output.Metadata = append(output.Metadata, apiFileMetadata{Type: tag.Type, Name: "Shared By Count", Number: tag.Number()})
-
-		case blockchain.TagSharedByGeoIP:
-			output.Metadata = append(output.Metadata, apiFileMetadata{Type: tag.Type, Name: "Shared By GeoIP", Text: tag.Text()})
 
 		default:
 			output.Metadata = append(output.Metadata, apiFileMetadata{Type: tag.Type, Blob: tag.Data})
@@ -95,10 +88,6 @@ func blockRecordFileFromAPI(input apiFile) (output blockchain.BlockRecordFile) {
 	}
 
 	for _, meta := range input.Metadata {
-		if blockchain.IsTagVirtual(meta.Type) { // Virtual tags are not mapped back. They are read-only.
-			continue
-		}
-
 		switch meta.Type {
 		case blockchain.TagName, blockchain.TagFolder, blockchain.TagDescription: // auto mapped tags
 
@@ -292,24 +281,13 @@ func (api *WebapiInstance) apiBlockchainFileUpdate(w http.ResponseWriter, r *htt
 
 // ---- metadata functions ----
 
-// GetMetadata returns the specified metadata or nil if not available.
-func (file *apiFile) GetMetadata(Type uint16) (info *apiFileMetadata) {
-	for n := range file.Metadata {
-		if file.Metadata[n].Type == Type {
-			return &file.Metadata[n]
-		}
+// setSharedBy sets the fields 'Shared By Count' and 'Shared By GeoIP' of a file that is shared by the peer.
+func (api *WebapiInstance) setSharedBy(file *apiFile, peer *core.PeerInfo) {
+	file.SharedByCount = 1
+
+	if latitude, longitude, valid := api.Peer2GeoIP(peer); valid {
+		file.SharedByGeoIP = fmt.Sprintf("%.4f", latitude) + "," + fmt.Sprintf("%.4f", longitude)
 	}
-
-	return nil
-}
-
-// GetNumber returns the data as number. 0 if not available.
-func (info *apiFileMetadata) GetNumber() uint64 {
-	if info == nil {
-		return 0
-	}
-
-	return info.Number
 }
 
 // IsVirtualFolder returns true if the file is a virtual folder

@@ -1,6 +1,6 @@
 /*
 File Name:  Block Record.go
-Copyright:  2021 Peernet s.r.o.
+Copyright:  2021 Kleissner Ventures Ltd
 Author:     Peter Kleissner
 
 Each record inside the block has this basic structure:
@@ -17,7 +17,6 @@ package blockchain
 // RecordTypeX defines the type of the record
 const (
 	RecordTypeProfile       = 0 // Profile data about the end user.
-	RecordTypeTagData       = 1 // Tag data record to be referenced by one or multiple tags. Only valid in the context of the current block.
 	RecordTypeFile          = 2 // File
 	RecordTypeInvalid1      = 3 // Do not use.
 	RecordTypeCertificate   = 4 // Certificate to certify provided information in the blockchain issued by a trusted 3rd party.
