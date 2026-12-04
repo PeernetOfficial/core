@@ -1,6 +1,6 @@
 /*
 File Name:  Block Record File.go
-Copyright:  2021 Peernet s.r.o.
+Copyright:  2021 Kleissner Ventures Ltd
 Author:     Peter Kleissner
 
 File records:
@@ -33,6 +33,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"time"
 	"uuid"
 
 	"github.com/PeernetOfficial/core/protocol"
@@ -48,6 +49,7 @@ type BlockRecordFile struct {
 	Format         uint16               // File Format
 	Size           uint64               // Size of the file data
 	OwnerPublicKey ed25519.PublicKey    // Peer ID of the owner of the file. Set from the block at decode time, not stored in the record.
+	Date           time.Time            // Date the file was published on the blockchain, UTC. Set from the date of the block record at decode time.
 	Tags           []BlockRecordFileTag // Tags provide additional metadata
 }
 
@@ -71,7 +73,7 @@ func decodeBlockRecordFiles(recordsRaw []BlockRecordRaw, ownerPublicKey ed25519.
 				return nil, errors.New("file record invalid size")
 			}
 
-			file := BlockRecordFile{OwnerPublicKey: ownerPublicKey}
+			file := BlockRecordFile{OwnerPublicKey: ownerPublicKey, Date: record.Date.UTC()}
 			file.Hash = make([]byte, protocol.HashSize)
 			copy(file.Hash, record.Data[0:0+protocol.HashSize])
 			copy(file.ID[:], record.Data[32:32+16])
@@ -131,8 +133,6 @@ func decodeBlockRecordFiles(recordsRaw []BlockRecordRaw, ownerPublicKey ed25519.
 				index += 6 + int(tagSize)
 			}
 
-			file.Tags = append(file.Tags, TagFromDate(TagDateShared, record.Date))
-
 			files = append(files, file)
 		}
 	}
@@ -183,10 +183,6 @@ func encodeBlockRecordFiles(files []BlockRecordFile) (recordsRaw []BlockRecordRa
 		var tagCount uint16
 
 		for _, tag := range files[n].Tags {
-			// Some tags are virtual and never stored on the blockchain. If attempted to write, ignore.
-			if tag.IsVirtual() {
-				continue
-			}
 			tagCount++
 
 			if len(tag.Data) > 4 {
@@ -236,10 +232,6 @@ func (file *BlockRecordFile) SizeInBlock() (size uint64) {
 	size = blockRecordHeaderSize + blockRecordFileMinSize
 
 	for _, tag := range file.Tags {
-		if tag.IsVirtual() {
-			continue
-		}
-
 		size += 6 + uint64(len(tag.Data))
 	}
 

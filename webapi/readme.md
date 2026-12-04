@@ -219,41 +219,39 @@ These functions allow adding, deleting, and listing files stored on the users bl
 
 ```go
 type apiFile struct {
-    ID          uuid.UUID         `json:"id"`          // Unique ID.
-    Hash        []byte            `json:"hash"`        // Blake3 hash of the file data
-    Type        uint8             `json:"type"`        // File Type. For example audio or document. See TypeX.
-    Format      uint16            `json:"format"`      // File Format. This is more granular, for example PDF or Word file. See FormatX.
-    Size        uint64            `json:"size"`        // Size of the file
-    Folder      string            `json:"folder"`      // Folder, optional
-    Name        string            `json:"name"`        // Name of the file
-    Description string            `json:"description"` // Description. This is expected to be multiline and contain hashtags!
-    Date        time.Time         `json:"date"`        // Date shared
-    PeerID      []byte            `json:"peerid"`      // Peer ID, owner of the file. Read only.
-    Metadata    []apiFileMetadata `json:"metadata"`    // Additional metadata.
+    ID            uuid.UUID         `json:"id"`            // Unique ID.
+    Hash          []byte            `json:"hash"`          // Blake3 hash of the file data
+    Type          uint8             `json:"type"`          // File Type. For example audio or document. See TypeX.
+    Format        uint16            `json:"format"`        // File Format. This is more granular, for example PDF or Word file. See FormatX.
+    Size          uint64            `json:"size"`          // Size of the file
+    Folder        string            `json:"folder"`        // Folder, optional
+    Name          string            `json:"name"`          // Name of the file
+    Description   string            `json:"description"`   // Description. This is expected to be multiline and contain hashtags!
+    Date          time.Time         `json:"date"`          // Date shared. Read only.
+    PeerID        []byte            `json:"peerid"`        // Peer ID, owner of the file. Read only.
+    SharedByCount uint64            `json:"sharedbycount"` // Count of peers that share the file. Read only. Set in search results and recently shared files.
+    SharedByGeoIP string            `json:"sharedbygeoip"` // GeoIP data of peers that are sharing the file. CSV encoded with header "latitude,longitude". Read only. Set in search results and recently shared files.
+    Metadata      []apiFileMetadata `json:"metadata"`      // Additional metadata.
 }
 
 type apiFileMetadata struct {
     Type uint16 `json:"type"` // See core.TagX constants.
     Name string `json:"name"` // User friendly name of the metadata type. Use the Type fields to identify the metadata as this name may change.
     // Depending on the exact type, one of the below fields is used for proper encoding:
-    Text   string    `json:"text"`   // Text value. UTF-8 encoding.
-    Blob   []byte    `json:"blob"`   // Binary data
-    Date   time.Time `json:"date"`   // Date
-    Number uint64    `json:"number"` // Number
+    Text string    `json:"text"` // Text value. UTF-8 encoding.
+    Blob []byte    `json:"blob"` // Binary data
+    Date time.Time `json:"date"` // Date
 }
 ```
 
-Below is the list of defined metadata types. Undefined types may be used by clients, but are always mapped into the `blob` field. Virtual tags are generated at runtime and are read-only. They cannot be stored on the blockchain.
+Below is the list of defined metadata types. Undefined types may be used by clients, but are always mapped into the `blob` field.
 
-| Type | Constant         | Encoding | Virtual | Info                                                                                         |
-| ---- | ---------------- | -------- | ------- | -------------------------------------------------------------------------------------------- |
-| 0    | TagName          | Text     |         | Mapped into Name field. Name of file.                                                        |
-| 1    | TagFolder        | Text     |         | Mapped into Folder field. Folder name.                                                       |
-| 2    | TagDescription   | Text     |         | Mapped into Description field. Arbitrary description of the file. May contain hashtags.      |
-| 3    | TagDateShared    | Date     | x       | Mapped into Date field. When the file was published on the blockchain.                       |
-| 4    | TagDateCreated   | Date     |         | Date when the file was originally created.                                                   |
-| 5    | TagSharedByCount | Number   | x       | Count of peers that share the file.                                                          |
-| 6    | TagSharedByGeoIP | Text/CSV | x       | GeoIP data of peers that are sharing the file. CSV encoded with header "latitude,longitude". |
+| Type | Constant       | Encoding | Info                                                                                    |
+| ---- | -------------- | -------- | --------------------------------------------------------------------------------------- |
+| 0    | TagName        | Text     | Mapped into Name field. Name of file.                                                   |
+| 1    | TagFolder      | Text     | Mapped into Folder field. Folder name.                                                  |
+| 2    | TagDescription | Text     | Mapped into Description field. Arbitrary description of the file. May contain hashtags. |
+| 4    | TagDateCreated | Date     | Date when the file was originally created.                                              |
 
 The file type is an indication what type of content the file's data is:
 
@@ -725,21 +723,9 @@ Example response with dummy data:
         "description": "",
         "date": "2021-09-23T00:00:00Z",
         "peerid": "c3TSnomMHMJImEq/vcvc2lkUQjc/WnxI30irAljbI0g=",
-        "metadata": [{
-            "type": 5,
-            "name": "Shared By Count",
-            "text": "",
-            "blob": null,
-            "date": "0001-01-01T00:00:00Z",
-            "number": 7
-        }, {
-            "type": 6,
-            "name": "Shared By GeoIP",
-            "text": "25.7766,-178.1275\n-46.4041,8.0066\n84.4478,8.2417\n14.1721,-9.7539\n-67.2364,127.6007\n-75.1604,106.7583\n70.5132,-133.4146",
-            "blob": null,
-            "date": "0001-01-01T00:00:00Z",
-            "number": 0
-        }]
+        "sharedbycount": 7,
+        "sharedbygeoip": "25.7766,-178.1275\n-46.4041,8.0066\n84.4478,8.2417\n14.1721,-9.7539\n-67.2364,127.6007\n-75.1604,106.7583\n70.5132,-133.4146",
+        "metadata": []
     }]
 }
 ```

@@ -363,15 +363,10 @@ func (api *WebapiInstance) apiExplore(w http.ResponseWriter, r *http.Request) {
 		fileType = -1
 	}
 
-	resultFiles := api.queryRecentShared(api.backend, fileType, uint64(limit*20/100), uint64(offset), uint64(limit))
-
 	var result SearchResult
 	result.Files = []apiFile{}
 
-	// loop over results
-	for n := range resultFiles {
-		result.Files = append(result.Files, blockRecordFileToAPI(resultFiles[n]))
-	}
+	result.Files = append(result.Files, api.queryRecentShared(api.backend, fileType, uint64(limit*20/100), uint64(offset), uint64(limit))...)
 
 	if len(result.Files) == 0 {
 		result.Status = 3 // No results yet available keep trying

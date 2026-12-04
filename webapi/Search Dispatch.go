@@ -1,6 +1,6 @@
 /*
 File Name:  Search Dispatch.go
-Copyright:  2021 Peernet Foundation s.r.o.
+Copyright:  2021 Kleissner Ventures Ltd
 Author:     Peter Kleissner
 */
 
@@ -8,10 +8,7 @@ package webapi
 
 import (
 	"bytes"
-	"fmt"
 	"time"
-
-	"github.com/PeernetOfficial/core/blockchain"
 )
 
 func (api *WebapiInstance) dispatchSearch(input SearchRequest) (job *SearchJob) {
@@ -55,20 +52,15 @@ resultLoop:
 			}
 		}
 
-		if file.OwnerPublicKey.Equal(api.backend.SelfPublicKey()) {
-			// Indicates data from the current user.
-			file.Tags = append(file.Tags, blockchain.TagFromNumber(blockchain.TagSharedByCount, 1))
-		} else if peer := api.backend.PeerlistLookup(file.OwnerPublicKey); peer != nil {
-			// add the tags 'Shared By Count' and 'Shared By GeoIP'
-			file.Tags = append(file.Tags, blockchain.TagFromNumber(blockchain.TagSharedByCount, 1))
-			if latitude, longitude, valid := api.Peer2GeoIP(peer); valid {
-				sharedByGeoIP := fmt.Sprintf("%.4f", latitude) + "," + fmt.Sprintf("%.4f", longitude)
-				file.Tags = append(file.Tags, blockchain.TagFromText(blockchain.TagSharedByGeoIP, sharedByGeoIP))
-			}
-		}
-
 		// new result
 		newFile := blockRecordFileToAPI(file)
+
+		if file.OwnerPublicKey.Equal(api.backend.SelfPublicKey()) {
+			// Indicates data from the current user.
+			newFile.SharedByCount = 1
+		} else if peer := api.backend.PeerlistLookup(file.OwnerPublicKey); peer != nil {
+			api.setSharedBy(&newFile, peer)
+		}
 
 		job.Files = append(job.Files, &newFile)
 		job.AllFiles = append(job.AllFiles, &newFile)

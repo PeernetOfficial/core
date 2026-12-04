@@ -1,6 +1,6 @@
 /*
 File Name:  Search Job.go
-Copyright:  2021 Peernet Foundation s.r.o.
+Copyright:  2021 Kleissner Ventures Ltd
 Author:     Peter Kleissner
 */
 
@@ -11,8 +11,6 @@ import (
 	"sync"
 	"time"
 	"uuid"
-
-	"github.com/PeernetOfficial/core/blockchain"
 )
 
 // SearchFilter allows to filter search results based on the criteria.
@@ -284,11 +282,11 @@ func SortFiles(files []*apiFile, Sort int) (sorted []*apiFile) {
 
 	case SortSharedByCountAsc:
 		sort.SliceStable(files, func(i, j int) bool {
-			return files[i].GetMetadata(blockchain.TagSharedByCount).Number < files[j].GetMetadata(blockchain.TagSharedByCount).Number
+			return files[i].SharedByCount < files[j].SharedByCount
 		})
 	case SortSharedByCountDesc:
 		sort.SliceStable(files, func(i, j int) bool {
-			return files[i].GetMetadata(blockchain.TagSharedByCount).Number > files[j].GetMetadata(blockchain.TagSharedByCount).Number
+			return files[i].SharedByCount > files[j].SharedByCount
 		})
 
 	}
