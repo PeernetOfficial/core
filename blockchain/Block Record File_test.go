@@ -109,3 +109,33 @@ func TestFileRecordDate(t *testing.T) {
 		}
 	}
 }
+
+// TestFileRecordsTagData checks that every file is encoded as one file record that carries the data of all its tags, including data that repeats in other files of the same block.
+func TestFileRecordsTagData(t *testing.T) {
+	var files []BlockRecordFile
+	for n := 0; n < 2+mathrand.Intn(10); n++ {
+		// A tag type with the top bit set is a type like any other.
+		files = append(files, testFileRecord(TagFromText(TagName, "the same name.txt"), TagFromText(TagFolder, "documents/the same folder"), BlockRecordFileTag{Type: 0x8001, Data: []byte("the same data")}))
+	}
+
+	recordsRaw, err := encodeBlockRecordFiles(files)
+	if err != nil {
+		t.Fatal(err)
+	} else if len(recordsRaw) != len(files) {
+		t.Fatalf("%d files encoded as %d records", len(files), len(recordsRaw))
+	}
+
+	// Each record is decoded on its own.
+	for n := range recordsRaw {
+		if recordsRaw[n].Type != RecordTypeFile {
+			t.Fatalf("record %d is of type %d", n, recordsRaw[n].Type)
+		}
+
+		decoded, err := decodeBlockRecordFiles(recordsRaw[n:n+1], nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		testFileRecordsEqual(t, decoded, files[n:n+1])
+	}
+}

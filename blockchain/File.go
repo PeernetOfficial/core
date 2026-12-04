@@ -1,6 +1,6 @@
 /*
 File Name:  File.go
-Copyright:  2021 Peernet s.r.o.
+Copyright:  2021 Kleissner Ventures Ltd
 Author:     Peter Kleissner
 
 Note that files include virtual folders as well for any operation.
@@ -14,7 +14,6 @@ import (
 )
 
 // AddFiles adds files to the blockchain. Status is StatusX.
-// It makes sense to group all files in the same directory into one call, since only one directory record will be created per unique directory per block.
 func (blockchain *Blockchain) AddFiles(files []BlockRecordFile) (newHeight, newVersion uint64, status int) {
 	encodeFilesAppend := func(files []BlockRecordFile) (newHeight, newVersion uint64, status int) {
 		encoded, err := encodeBlockRecordFiles(files)

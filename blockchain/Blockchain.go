@@ -212,8 +212,7 @@ func (blockchain *Blockchain) IterateDeleteRecord(callbackFile func(file *BlockR
 
 		refactorBlock := false
 
-		// Decode all file records at once. This is needed due to potential referenced tags.
-		// If a file is deleted or referenced tag data changed, it would corrupt the blockchain if the other records were not updated.
+		// Decode all file records at once.
 		filesD, err := decodeBlockRecordFiles(block.RecordsRaw, block.OwnerPublicKey)
 		if err != nil {
 			return 0, 0, StatusCorruptBlock
@@ -249,8 +248,8 @@ func (blockchain *Blockchain) IterateDeleteRecord(callbackFile func(file *BlockR
 		var newRecordsRaw []BlockRecordRaw
 
 		for n := range block.RecordsRaw {
-			// File and Tag records were already handled in above loop.
-			if block.RecordsRaw[n].Type == RecordTypeFile || block.RecordsRaw[n].Type == RecordTypeTagData {
+			// File records were already handled in above loop.
+			if block.RecordsRaw[n].Type == RecordTypeFile {
 				continue
 			}
 
@@ -277,7 +276,6 @@ func (blockchain *Blockchain) IterateDeleteRecord(callbackFile func(file *BlockR
 		}
 
 		// If refactor, re-calculate the block. All later blocks need to be re-encoded due to change of previous block hash. The version number needs to change.
-		// Note: Deleting records may leave referenced records orphaned, such as RecordTypeTagData for deleted file records.
 		if refactorBlock {
 			// re-encode the block
 			filesRecords, err := encodeBlockRecordFiles(newFileRecords)
