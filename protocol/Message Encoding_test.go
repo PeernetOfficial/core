@@ -287,11 +287,11 @@ func TestAnnouncementLimit(t *testing.T) {
 }
 
 func TestAnnouncementUnknownRecord(t *testing.T) {
-	// Types 4 to 6 are not assigned. The sizes are those of a key and of the list items that had these types.
+	// Types 6 and 7 are not assigned.
 	for _, unknown := range []struct {
 		recordType uint8
 		size       int
-	}{{200, 5}, {4, 32}, {5, 48}, {6, 41}} {
+	}{{200, 5}, {6, 41}, {7, 32}} {
 		packets := EncodeAnnouncement(false, &Requests{FindSelf: 5}, 0, 0, 0, "")
 		raw := packets[0]
 
@@ -304,7 +304,7 @@ func TestAnnouncementUnknownRecord(t *testing.T) {
 		raw = append(raw, key...)
 
 		result := decodeAll(t, [][]byte{raw})[0]
-		if result.FindSelf != 5 || len(result.FindPeer) != 1 || !bytes.Equal(result.FindPeer[0].Key, key) || len(result.FindBlockchain) != 0 || len(result.StoreBlockchain) != 0 {
+		if result.FindSelf != 5 || len(result.FindPeer) != 1 || !bytes.Equal(result.FindPeer[0].Key, key) || len(result.FindBlockchain) != 0 || len(result.StoreBlockchain) != 0 || len(result.FindKeyword) != 0 || len(result.StoreKeyword) != 0 {
 			t.Fatalf("record of unknown type %d was not skipped correctly", unknown.recordType)
 		}
 	}
@@ -836,8 +836,8 @@ func TestResponseInvalid(t *testing.T) {
 		t.Fatal("peer record with an IPv4 address in the IPv6 addresses accepted")
 	}
 
-	// unknown record type is skipped, following record decoded. Types 3 and 4 are not assigned.
-	for _, unknown := range []uint8{200, 3, 4} {
+	// unknown record type is skipped, following record decoded. Types 4 and 5 are not assigned.
+	for _, unknown := range []uint8{200, 4, 5} {
 		packets, _ := EncodeResponse(false, []ResponseRecord{{Type: ResponseASelf, IsLast: true}}, 0, 0, 0, "")
 		raw := packets[0]
 		raw[announcementPayloadHeaderSize] = sequenceLastFlag | 3

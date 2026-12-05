@@ -34,17 +34,19 @@ type Requests struct {
 	FindPeer        []FindKey         // A_FIND_PEER: Peer IDs to request closest peers for
 	FindBlockchain  []FindKey         // B_FIND_BLOCKCHAIN: Peer IDs to request storing peers for
 	StoreBlockchain []BlockchainStore // B_STORE_BLOCKCHAIN: blockchains the sender stores
+	FindKeyword     []FindKey         // C_FIND_KEYWORD: keys of keywords to request announcing peers for
+	StoreKeyword    []KeywordRecord   // C_STORE_KEYWORD: keywords the sender announces
 }
 
-// FindKey is one key of A_FIND_PEER or B_FIND_BLOCKCHAIN with the limit of its request record.
+// FindKey is one key of A_FIND_PEER, B_FIND_BLOCKCHAIN or C_FIND_KEYWORD with the limit of its request record.
 type FindKey struct {
-	Key   []byte // Key = Peer ID
+	Key   []byte // Key = Peer ID or key of a keyword
 	Limit uint8  // Number of peer records requested for the key
 }
 
 // IsEmpty is true if there are no requests.
 func (r *Requests) IsEmpty() bool {
-	return r == nil || r.FindSelf == 0 && len(r.FindPeer) == 0 && len(r.FindBlockchain) == 0 && len(r.StoreBlockchain) == 0
+	return r == nil || r.FindSelf == 0 && len(r.FindPeer) == 0 && len(r.FindBlockchain) == 0 && len(r.StoreBlockchain) == 0 && len(r.FindKeyword) == 0 && len(r.StoreKeyword) == 0
 }
 
 // BlockchainStore is one item of B_STORE_BLOCKCHAIN: the blockchain record of a blockchain the sender stores.
@@ -69,6 +71,8 @@ const (
 	RequestAFindPeer        = 1 // A_FIND_PEER: request closest peers to each Peer ID (DHT A)
 	RequestBFindBlockchain  = 2 // B_FIND_BLOCKCHAIN: request peers that store the blockchain of each Peer ID (DHT B)
 	RequestBStoreBlockchain = 3 // B_STORE_BLOCKCHAIN: sender indicates storing the listed blockchains (DHT B)
+	RequestCFindKeyword     = 4 // C_FIND_KEYWORD: request peers that announced the keyword of each key (DHT C)
+	RequestCStoreKeyword    = 5 // C_STORE_KEYWORD: sender announces the listed keywords (DHT C)
 )
 
 // blockchainStoreSize is the size of one item of B_STORE_BLOCKCHAIN: Peer ID (32) + version (8) + height (8) + time (4) + signature (64).
@@ -193,7 +197,7 @@ func DecodeAnnouncement(msg *MessageRaw) (result *MessageAnnouncement, err error
 
 			result.FindSelf = max(result.FindSelf, record.Data[0])
 
-		case RequestAFindPeer, RequestBFindBlockchain:
+		case RequestAFindPeer, RequestBFindBlockchain, RequestCFindKeyword:
 			keys, valid := decodeKeyList(record.Data)
 			if !valid {
 				return nil, errors.New("announcement: invalid key list")
@@ -204,6 +208,8 @@ func DecodeAnnouncement(msg *MessageRaw) (result *MessageAnnouncement, err error
 				result.FindPeer = append(result.FindPeer, keys...)
 			case RequestBFindBlockchain:
 				result.FindBlockchain = append(result.FindBlockchain, keys...)
+			case RequestCFindKeyword:
+				result.FindKeyword = append(result.FindKeyword, keys...)
 			}
 
 		case RequestBStoreBlockchain:
@@ -221,6 +227,14 @@ func DecodeAnnouncement(msg *MessageRaw) (result *MessageAnnouncement, err error
 
 				result.StoreBlockchain = append(result.StoreBlockchain, item)
 			}
+
+		case RequestCStoreKeyword:
+			keywords, valid := decodeKeywordRecords(record.Data)
+			if !valid {
+				return nil, errors.New("announcement: invalid C_STORE_KEYWORD list")
+			}
+
+			result.StoreKeyword = append(result.StoreKeyword, keywords...)
 		}
 	}
 
@@ -318,22 +332,19 @@ func (b *messageBuilder) add(recordType uint8, data []byte) {
 	b.count++
 }
 
-// addList appends a list of fixed-size items as records of the given type, split over records and messages as needed.
-func (b *messageBuilder) addList(recordType uint8, items [][]byte, itemSize int) {
+// addList appends a list of items as records of the given type, split over records and messages as needed. An item is not split.
+func (b *messageBuilder) addList(recordType uint8, items [][]byte) {
 	for len(items) > 0 {
-		n := b.space() / itemSize
+		var data []byte
+		n := 0
+		for ; n < len(items) && len(data)+len(items[n]) <= b.space(); n++ {
+			data = append(data, items[n]...)
+		}
+
 		if n == 0 {
 			b.finish(false)
 			b.start()
 			continue
-		}
-		if n > len(items) {
-			n = len(items)
-		}
-
-		data := make([]byte, 0, n*itemSize)
-		for _, item := range items[:n] {
-			data = append(data, item...)
 		}
 
 		b.add(recordType, data)
@@ -395,7 +406,15 @@ func EncodeAnnouncement(sendUA bool, requests *Requests, features byte, blockcha
 			copy(data[52:52+64], item.Signature[:])
 			items = append(items, data)
 		}
-		b.addList(RequestBStoreBlockchain, items, blockchainStoreSize)
+		b.addList(RequestBStoreBlockchain, items)
+
+		b.addKeys(RequestCFindKeyword, requests.FindKeyword)
+
+		items = nil
+		for n := range requests.StoreKeyword {
+			items = append(items, encodeKeywordRecord(&requests.StoreKeyword[n]))
+		}
+		b.addList(RequestCStoreKeyword, items)
 	}
 
 	b.finish(false) // SEQUENCE_LAST is 0 in an announcement
