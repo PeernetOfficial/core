@@ -18,7 +18,7 @@ import (
 	"github.com/PeernetOfficial/core/protocol"
 )
 
-// listingsExpireInterval is the interval at which listings whose blockchain record is no longer valid are removed.
+// listingsExpireInterval is the interval at which listings whose blockchain record is no longer valid are removed, and keyword listings whose keyword record is no longer valid.
 const listingsExpireInterval = time.Hour
 
 // listingsRecentTime is the age of a blockchain record up to which its listing is reported first. A peer repeats its announce every 12 hours;
@@ -77,9 +77,15 @@ func (peer *PeerInfo) listingAdd(record *protocol.BlockchainStore) {
 // peerRecord returns the peer record of the storing peer to share with a peer that listens on the given IP versions. Nil if there is no address to share.
 // allowLocal specifies whether the peer record is shared over a local connection.
 func (listing *blockchainListing) peerRecord(allowLocal, allowIPv4, allowIPv6 bool) (result *protocol.PeerRecord) {
-	source := listing.peerPublic
+	return listedPeerRecord(listing.peerPublic, listing.peerLocal, allowLocal, allowIPv4, allowIPv6)
+}
+
+// listedPeerRecord returns the peer record of a listed peer to share with a peer that listens on the given IP versions. Nil if there is no address to share.
+// peerPublic is the peer record to share over a connection that is not local, peerLocal the one to share over a local connection; allowLocal specifies which one applies.
+func listedPeerRecord(peerPublic, peerLocal *protocol.PeerRecord, allowLocal, allowIPv4, allowIPv6 bool) (result *protocol.PeerRecord) {
+	source := peerPublic
 	if allowLocal {
-		source = listing.peerLocal
+		source = peerLocal
 	}
 	if source == nil {
 		return nil
@@ -166,11 +172,12 @@ func (backend *Backend) listingsRemoveExpired(now time.Time) {
 	}
 }
 
-// autoListingsRemoveExpired removes the listings that are no longer valid every hour.
+// autoListingsRemoveExpired removes the listings and the keyword listings that are no longer valid every hour.
 func (backend *Backend) autoListingsRemoveExpired() {
 	for {
 		time.Sleep(listingsExpireInterval)
 
 		backend.listingsRemoveExpired(time.Now())
+		backend.keywordListingsRemoveExpired(time.Now())
 	}
 }

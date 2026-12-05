@@ -115,6 +115,7 @@ type Backend struct {
 	UserWarehouse         *warehouse.Warehouse     // UserWarehouse is the user's warehouse for storing files that are shared
 	nodesDHT              *dht.DHT                 // Nodes connected in the DHT.
 	listings              blockchainListings       // Listings of DHT B: peers that announced a blockchain they store.
+	keywords              keywordListings          // Keyword listings of DHT C: peers that announced a keyword of their blockchain.
 
 	// peerID is the current peer's ID. It is an Ed25519 public key. It is also the peer's key in the DHT.
 	peerPrivateKey ed25519.PrivateKey

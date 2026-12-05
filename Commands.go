@@ -29,10 +29,15 @@ const respondClosestRecord = 10
 // A storing peer record with one IPv4 and one IPv6 address takes 150 bytes, 7 of them 1050 bytes.
 const respondStoringRecord = 7
 
+// respondAnnouncingRecord is the number of announcing peers per response record of C_RESPONSE_KEYWORD. The announcing peers that are returned per request key are spread over response records.
+// An announcing peer record with one IPv4 and one IPv6 address and 5 block numbers takes 183 bytes, 6 of them 1098 bytes.
+const respondAnnouncingRecord = 6
+
 // Maximum count of addresses per family in a peer record, by the response record that carries it.
 const (
 	respondAddressesMaxDHTA = protocol.PeerRecordAddressesMax // A_RESPONSE_SELF, A_RESPONSE_PEER
 	respondAddressesMaxDHTB = 1                               // Storing peer records of B_RESPONSE_BLOCKCHAIN
+	respondAddressesMaxDHTC = 1                               // Announcing peer records of C_RESPONSE_KEYWORD
 )
 
 // respondPeerRecordsSizeTarget is the target size in bytes of the peer records of the closest peers per request key.
@@ -42,7 +47,7 @@ const (
 // A response that carries the User Agent, a storing peer record or more than 5 peer records is larger.
 const respondPeerRecordsSizeTarget = 380
 
-// announcementMaxKeys is the maximum number of keys answered per announcement across A_FIND_PEER and B_FIND_BLOCKCHAIN. Keys beyond that are declined (no response record).
+// announcementMaxKeys is the maximum number of keys answered per announcement across A_FIND_PEER, B_FIND_BLOCKCHAIN and C_FIND_KEYWORD. Keys beyond that are declined (no response record).
 const announcementMaxKeys = 20
 
 // cmdAnouncement handles an incoming announcement. Connection is nil for an announcement that was embedded in a Traverse or Relay message.
@@ -107,7 +112,18 @@ func (peer *PeerInfo) cmdAnouncement(msg *protocol.MessageAnnouncement, connecti
 		records = append(records, storingRecords(find.Key, storing)...)
 	}
 
-	// B_STORE_BLOCKCHAIN: a blockchain record that is not valid is ignored. Store requests do not trigger a response.
+	// C_FIND_KEYWORD: the peers listed as having announced the keyword, at most as many as the limit of the request
+	for _, find := range msg.FindKeyword {
+		if keyBudget == 0 {
+			break
+		}
+		keyBudget--
+		peer.Backend.Filters.IncomingRequest(peer, protocol.RequestCFindKeyword, find.Key, nil)
+
+		records = append(records, announcingRecords(find.Key, peer.Backend.keywordListingsAnnouncing(find.Key, peer.PublicKey, connection.IsLocal(), allowIPv4, allowIPv6, int(find.Limit), now))...)
+	}
+
+	// B_STORE_BLOCKCHAIN, C_STORE_KEYWORD: a blockchain record or keyword record that is not valid is ignored. Store requests do not trigger a response.
 	// A store request that arrives in a Traverse or Relay message is ignored: the sender of an embedded announcement is a virtual peer.
 	if !peer.isVirtual {
 		for n := range msg.StoreBlockchain {
@@ -117,10 +133,18 @@ func (peer *PeerInfo) cmdAnouncement(msg *protocol.MessageAnnouncement, connecti
 				peer.listingAdd(record)
 			}
 		}
+
+		for n := range msg.StoreKeyword {
+			if record := &msg.StoreKeyword[n]; protocol.KeywordRecordValid(peer.PublicKey, record, now) {
+				peer.Backend.Filters.IncomingRequest(peer, protocol.RequestCStoreKeyword, record.Key[:], record)
+
+				peer.keywordListingAdd(record)
+			}
+		}
 	}
 
 	// An announcement whose only requests are store requests is not answered.
-	if len(msg.StoreBlockchain) > 0 && msg.FindSelf == 0 && len(msg.FindPeer) == 0 && len(msg.FindBlockchain) == 0 {
+	if (len(msg.StoreBlockchain) > 0 || len(msg.StoreKeyword) > 0) && msg.FindSelf == 0 && len(msg.FindPeer) == 0 && len(msg.FindBlockchain) == 0 && len(msg.FindKeyword) == 0 {
 		return
 	}
 
@@ -157,6 +181,23 @@ func storingRecords(key []byte, storing []protocol.StoringPeer) (records []proto
 	}
 
 	record.Storing, record.IsLast = storing, true
+
+	return append(records, record)
+}
+
+// announcingRecords returns the response records of C_RESPONSE_KEYWORD for one key: the announcing peers are spread over response records.
+// The last one indicates the last result.
+func announcingRecords(key []byte, announcing []protocol.AnnouncingPeer) (records []protocol.ResponseRecord) {
+	record := protocol.ResponseRecord{Type: protocol.ResponseCKeyword, Key: key}
+
+	for len(announcing) > respondAnnouncingRecord {
+		record.Announcing = announcing[:respondAnnouncingRecord]
+		records = append(records, record)
+
+		announcing = announcing[respondAnnouncingRecord:]
+	}
+
+	record.Announcing, record.IsLast = announcing, true
 
 	return append(records, record)
 }
