@@ -76,7 +76,7 @@ func TestAnnouncementResponseAddresses(t *testing.T) {
 
 	backend := &Backend{peerPublicKey: self, peerPrivateKey: selfPrivateKey, UserBlockchain: testBlockchain(t, selfPrivateKey, 1), networks: &Networks{}, Config: &Config{}}
 	backend.initFilters()
-	backend.nodesDHT = dht.NewDHT(&dht.Node{ID: self}, 256, bucketSize, alpha, beta, gamma)
+	backend.nodesDHT = dht.NewDHT(&dht.Node{ID: self}, 256, bucketSize, alpha, beta, gamma, delta)
 
 	peerMany := testPeerConnections(t, backend, "203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4", "2001:db8::1", "2001:db8::2", "2001:db8::3", "2001:db8::4", "192.168.1.1", "127.0.0.1", "fe80::1")
 	peerOne := testPeerConnections(t, backend, "203.0.113.5", "2001:db8::5")
@@ -218,7 +218,7 @@ func TestAnnouncementResponseBlockchain(t *testing.T) {
 		{30, self, []int{10, 10}, 2},
 		{30, other, []int{10, 10}, 2},
 	} {
-		backend.nodesDHT = dht.NewDHT(&dht.Node{ID: self}, 256, bucketSize, alpha, beta, gamma)
+		backend.nodesDHT = dht.NewDHT(&dht.Node{ID: self}, 256, bucketSize, alpha, beta, gamma, delta)
 		for n := 0; n < test.peers; n++ {
 			peer := testPeerConnections(t, backend, "203.0.113.1", "2001:db8::1", "203.0.113.2", "2001:db8::2")
 			backend.nodesDHT.AddNode(&dht.Node{ID: peer.PublicKey, Info: peer})
@@ -310,7 +310,7 @@ func TestAnnouncementResponseBlockchainHeight(t *testing.T) {
 
 		backend := &Backend{peerPublicKey: self, peerPrivateKey: selfPrivateKey, UserBlockchain: testBlockchain(t, selfPrivateKey, height), networks: &Networks{}, Config: &Config{}}
 		backend.initFilters()
-		backend.nodesDHT = dht.NewDHT(&dht.Node{ID: self}, 256, bucketSize, alpha, beta, gamma)
+		backend.nodesDHT = dht.NewDHT(&dht.Node{ID: self}, 256, bucketSize, alpha, beta, gamma, delta)
 
 		for n := 0; n < 3; n++ {
 			peer := testPeerConnections(t, backend, "203.0.113.1")
@@ -352,7 +352,7 @@ func TestAnnouncementStoreNoResponse(t *testing.T) {
 
 	backend := &Backend{peerPublicKey: self, UserBlockchain: &blockchain.Blockchain{}, networks: &Networks{}, Config: &Config{}}
 	backend.initFilters()
-	backend.nodesDHT = dht.NewDHT(&dht.Node{ID: self}, 256, bucketSize, alpha, beta, gamma)
+	backend.nodesDHT = dht.NewDHT(&dht.Node{ID: self}, 256, bucketSize, alpha, beta, gamma, delta)
 
 	responses := 0
 	backend.Filters.MessageOutResponse = func(peer *PeerInfo, packet *protocol.PacketRaw, recordsOut []protocol.ResponseRecord) {
@@ -395,7 +395,7 @@ func TestStoreBlockchainValid(t *testing.T) {
 
 	backend := &Backend{peerPublicKey: self, UserBlockchain: &blockchain.Blockchain{}, networks: &Networks{}, Config: &Config{}}
 	backend.initFilters()
-	backend.nodesDHT = dht.NewDHT(&dht.Node{ID: self}, 256, bucketSize, alpha, beta, gamma)
+	backend.nodesDHT = dht.NewDHT(&dht.Node{ID: self}, 256, bucketSize, alpha, beta, gamma, delta)
 
 	var handled []*protocol.BlockchainStore
 	backend.Filters.IncomingRequest = func(peer *PeerInfo, RequestType int, Key []byte, Info interface{}) {
@@ -638,7 +638,7 @@ func TestAnnouncementResponseLimit(t *testing.T) {
 		{30, 21, []int{10, 10}},
 		{30, 255, []int{10, 10}},
 	} {
-		backend.nodesDHT = dht.NewDHT(&dht.Node{ID: self}, 256, bucketSize, alpha, beta, gamma)
+		backend.nodesDHT = dht.NewDHT(&dht.Node{ID: self}, 256, bucketSize, alpha, beta, gamma, delta)
 		for n := 0; n < test.peers; n++ {
 			peer := testPeerConnections(t, backend, "203.0.113.1", "2001:db8::1", "203.0.113.2", "2001:db8::2")
 			backend.nodesDHT.AddNode(&dht.Node{ID: peer.PublicKey, Info: peer})

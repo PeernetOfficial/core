@@ -288,6 +288,26 @@ func (peerSource *PeerInfo) storing2Nodes(blockchainPublicKey ed25519.PublicKey,
 	return nodes
 }
 
+// announcing2Nodes translates the announcing peer records that the peer reported for a keyword to nodes. The Info of a node is a *KeywordAnnouncing.
+// An announcing peer record whose keyword record is not valid is ignored.
+func (peerSource *PeerInfo) announcing2Nodes(records []protocol.AnnouncingPeer, allowLocal bool) (nodes []*dht.Node) {
+	now := time.Now()
+
+	for n := range records {
+		record := &records[n]
+		if !protocol.KeywordRecordValid(record.PublicKey, &record.KeywordRecord, now) {
+			continue
+		}
+
+		for _, node := range peerSource.records2Nodes([]protocol.PeerRecord{record.PeerRecord}, allowLocal) {
+			announcing := &KeywordAnnouncing{Peer: node.Info.(*PeerInfo), Version: record.Version, Blocks: record.BlockNumbers(), Time: time.Unix(int64(record.Time), 0)}
+			nodes = append(nodes, &dht.Node{ID: node.ID, LastSeen: node.LastSeen, Info: announcing})
+		}
+	}
+
+	return nodes
+}
+
 // reportingPeer returns the peer as the one that forwards Traverse messages to the peers it reported.
 // It is nil if the peer is reached via a relay.
 func (peer *PeerInfo) reportingPeer() *PeerInfo {

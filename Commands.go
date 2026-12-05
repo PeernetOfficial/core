@@ -290,7 +290,7 @@ func (peer *PeerInfo) cmdResponse(msg *protocol.MessageResponse, connection *Con
 				continue
 			}
 
-			// The type of the record is the one that answers the request. A lookup for a blockchain sends A_FIND_PEER and B_FIND_BLOCKCHAIN.
+			// The type of the record is the one that answers the request. A lookup for a blockchain sends A_FIND_PEER and B_FIND_BLOCKCHAIN, a lookup for a keyword A_FIND_PEER and C_FIND_KEYWORD.
 			switch {
 			case info.Action == dht.ActionFindNode && record.Type == protocol.ResponseASelf, record.Type == protocol.ResponseAPeer:
 				result.Closest = append(result.Closest, peer.records2Nodes(record.Closest, connection.IsLocal())...)
@@ -298,6 +298,10 @@ func (peer *PeerInfo) cmdResponse(msg *protocol.MessageResponse, connection *Con
 
 			case info.Action == dht.ActionFindBlockchain && record.Type == protocol.ResponseBBlockchain:
 				result.Storing = append(result.Storing, peer.storing2Nodes(record.Key, record.Storing, connection.IsLocal())...)
+				found = true
+
+			case info.Action == dht.ActionFindKeyword && record.Type == protocol.ResponseCKeyword:
+				result.Announcing = append(result.Announcing, peer.announcing2Nodes(record.Announcing, connection.IsLocal())...)
 				found = true
 			}
 		}

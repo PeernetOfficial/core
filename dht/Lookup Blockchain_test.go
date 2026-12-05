@@ -125,7 +125,7 @@ func TestLookupBlockchain(t *testing.T) {
 // A node that is sent the request answers after delay with the closest and storing nodes that answer returns for it, or does not answer if ok is false.
 // read is called for each storing node that is handed over. It returns the search, the count of requests each node was sent and the time the search took.
 func testLookupBlockchainNodes(t *testing.T, key []byte, table []*Node, timeoutIR time.Duration, answer func(node *Node) (closest, storing []*Node, ok bool, delay time.Duration), read func(search *SearchClient, result *SearchResult)) (search *SearchClient, requests map[string]int, elapsed time.Duration) {
-	dht := NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20)
+	dht := NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20, 20)
 	for _, node := range table {
 		dht.AddNode(node)
 	}
@@ -319,7 +319,7 @@ func testLookupBlockchainTerminate(t *testing.T) {
 		nodes = append(nodes, &Node{ID: testIDDistance(key, distance)})
 	}
 
-	dht := NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20)
+	dht := NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20, 20)
 	for _, node := range nodes {
 		dht.AddNode(node)
 	}
@@ -391,7 +391,7 @@ func TestLookupBlockchainClosest(t *testing.T) {
 		reported = append(reported, &Node{ID: testIDDistance(key, distance)})
 	}
 
-	dht := NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20)
+	dht := NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20, 20)
 	dht.AddNode(nodeA)
 
 	requests := make(map[string]int)
@@ -446,7 +446,7 @@ func testLookupNodeStoring(t *testing.T) {
 	}
 
 	// A search for a node that no node reports: the answers hold storing nodes.
-	dht := NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20)
+	dht := NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20, 20)
 	dht.AddNode(nodeA)
 	dht.AddNode(nodeB)
 	dht.SendRequest = answer
@@ -463,7 +463,7 @@ func testLookupNodeStoring(t *testing.T) {
 	}
 
 	// A search for a blockchain: the node with the ID of the key is in the routing table and answers. Nodes A and B are sent the request as well.
-	dht = NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20)
+	dht = NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20, 20)
 	dht.AddNode(nodeKey)
 	dht.AddNode(nodeA)
 	dht.AddNode(nodeB)
@@ -483,7 +483,7 @@ func testLookupNodeStoring(t *testing.T) {
 	}
 
 	// A search for a blockchain: node A reports the node with the ID of the key. It is sent the request in the next information request with the 4 closest nodes not yet contacted.
-	dht = NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20)
+	dht = NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20, 20)
 	for distance := uint32(8); distance < 18; distance++ {
 		dht.AddNode(&Node{ID: testIDDistance(key, distance)})
 	}
@@ -536,7 +536,7 @@ func testLookupBlockchainMore(t *testing.T) {
 	// Every node answers at once with a message that indicates that more follow, and after 30 ms with its last message, which reports a storing node.
 	// If silent is set, the last message of node 1 does not arrive.
 	for _, silent := range []bool{false, true} {
-		dht := NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20)
+		dht := NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20, 20)
 		for _, node := range nodes {
 			dht.AddNode(node)
 		}
@@ -597,7 +597,7 @@ func TestLookupNodeClosest(t *testing.T) {
 		reported = append(reported, &Node{ID: testIDDistance(key, distance)})
 	}
 
-	dht := NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20)
+	dht := NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20, 20)
 	dht.AddNode(nodeA)
 
 	requests := make(map[string]int)

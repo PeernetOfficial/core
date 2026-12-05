@@ -38,6 +38,9 @@ type testNetwork struct {
 	nodes   map[string]*DHT
 	all     []*Node            // All nodes of the network.
 	storing map[string][]*Node // Search for a blockchain: the storing nodes that a node reports, by the ID of the node that reports them.
+
+	announcing map[string][]*Node // Search for a keyword: the announcing nodes that a node reports, by the ID of the node that reports them.
+	limit      uint8              // Search for a keyword: the limit of the search.
 }
 
 // newTestNetwork creates a network of count nodes with IDs from the random generator. Every node is added to the routing table of every other node.
@@ -46,7 +49,7 @@ func newTestNetwork(count int, random *rand.Rand) (network *testNetwork) {
 
 	for n := 0; n < count; n++ {
 		id := testIDRandom(random)
-		node := NewDHT(&Node{ID: id}, 256, 20, 5, 5, 20)
+		node := NewDHT(&Node{ID: id}, 256, 20, 5, 5, 20, 20)
 
 		network.ids = append(network.ids, id)
 		network.nodes[string(id)] = node
@@ -96,6 +99,7 @@ type testAnswer struct {
 
 // start runs a search from the node with the given ID. Every node that is sent the request answers with the 5 closest nodes of its routing table, the requesting node excluded.
 // In a search for a blockchain it answers with the 20 closest nodes in two messages of 10, and reports the storing nodes that network.storing holds for it in the last one.
+// In a search for a keyword it answers the same way and reports the announcing nodes that network.announcing holds for it in the last one.
 // It answers at once. If delayed is set, the answers are kept until run delivers them.
 // Each information request is checked: its nodes must be closer to the key than every node of the search list that is not yet contacted.
 func (network *testNetwork) start(self []byte, action int, key []byte, alpha int, delayed bool) (lookup *testLookup) {
@@ -130,19 +134,19 @@ func (network *testNetwork) start(self []byte, action int, key []byte, alpha int
 			lookup.requests++
 
 			count := 5
-			if action == ActionFindBlockchain {
+			if action != ActionFindNode {
 				count = 20
 			}
 
 			closest := network.nodes[string(node.ID)].GetClosestContacts(count, key, nil, self)
 
 			messages := []*NodeMessage{{SenderID: node.ID, Closest: closest}}
-			if action == ActionFindBlockchain {
+			if action != ActionFindNode {
 				first := len(closest)
 				if first > 10 {
 					first = 10
 				}
-				messages = []*NodeMessage{{SenderID: node.ID, Closest: closest[:first], More: true}, {SenderID: node.ID, Closest: closest[first:], Storing: network.storing[string(node.ID)]}}
+				messages = []*NodeMessage{{SenderID: node.ID, Closest: closest[:first], More: true}, {SenderID: node.ID, Closest: closest[first:], Storing: network.storing[string(node.ID)], Announcing: network.announcing[string(node.ID)]}}
 			}
 
 			if delayed {
@@ -158,12 +162,13 @@ func (network *testNetwork) start(self []byte, action int, key []byte, alpha int
 	}
 
 	lookup.search = dht.NewSearch(action, key, dht.TimeoutSearch, dht.TimeoutIR, alpha)
+	lookup.search.limit = network.limit
 	lookup.search.SearchAway()
 
 	return lookup
 }
 
-// run delivers the delayed answers of a search until the search ended: one node at a time, picked by the random generator. It returns the storing nodes that the search handed over.
+// run delivers the delayed answers of a search until the search ended: one node at a time, picked by the random generator. It returns the storing nodes and the announcing nodes that the search handed over.
 // It is called inside a synctest bubble. The search has handled each message of an answer before the next one is delivered, and has handled the results of a node before the node is done.
 // The search must end while answers are under way or with the last one, without waiting for a timeout: the clock of the bubble does not advance.
 func (lookup *testLookup) run(t *testing.T, random *rand.Rand) (storing []*SearchResult) {
@@ -171,13 +176,16 @@ func (lookup *testLookup) run(t *testing.T, random *rand.Rand) (storing []*Searc
 	search := lookup.search
 	timeStart := time.Now()
 
-	// handled waits until the search has handled everything delivered and reads the storing nodes it hands over. It returns false if the search ended.
+	// handled waits until the search has handled everything delivered and reads the storing nodes and the announcing nodes it hands over. It returns false if the search ended.
 	handled := func() bool {
 		for {
 			synctest.Wait()
 
 			select {
 			case result := <-search.Storing:
+				storing = append(storing, result)
+				continue
+			case result := <-search.Announcing:
 				storing = append(storing, result)
 				continue
 			default:
@@ -229,7 +237,7 @@ func (lookup *testLookup) run(t *testing.T, random *rand.Rand) (storing []*Searc
 }
 
 // checkEnd checks a search that ended without result.
-// The beta closest nodes of the search list (gamma in a search for a blockchain) have all answered, the nodes that did not answer left out.
+// The beta closest nodes of the search list (gamma in a search for a blockchain, delta in a search for a keyword) have all answered, the nodes that did not answer left out.
 // All reported nodes are in the search list.
 func (lookup *testLookup) checkEnd(t *testing.T, key []byte) {
 	t.Helper()
@@ -404,7 +412,7 @@ func testNewNodeAddresses(known []*Node, reported *Node) (node *Node) {
 
 // testLookupNodesDelay is testLookupNodes with nodes that answer after the delay that answer returns for them.
 func testLookupNodesDelay(t *testing.T, key []byte, table []*Node, timeoutIR time.Duration, answer func(node *Node) (closest []*Node, ok bool, delay time.Duration)) (search *SearchClient, found *Node, requests map[string]int, elapsed time.Duration) {
-	dht := NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20)
+	dht := NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20, 20)
 	dht.NewNodeAddresses = testNewNodeAddresses
 	for _, node := range table {
 		dht.AddNode(node)

@@ -19,7 +19,7 @@ import (
 )
 
 // MaxClosest is maximum number of closest peers accepted from a node in a search for a node, in total over its messages. It is the limit to request from a node.
-// In a search for the nodes that store a blockchain, gamma closest peers are requested and accepted from a node.
+// In a search for the nodes that store a blockchain, gamma closest peers are requested and accepted from a node, in a search for the nodes that announced a keyword delta.
 const MaxClosest = 5
 
 // MaxRequests is the maximum count of nodes a search sends the request to. It bounds a search in which nodes keep reporting closer nodes.
@@ -40,13 +40,19 @@ type SearchClient struct {
 	alpha               int                                             // Count of concurrent information requests per level.
 	beta                int                                             // ActionFindNode: Count of closest nodes that must have answered for the search to end.
 	gamma               int                                             // ActionFindBlockchain: Count of closest nodes that must have answered for the search to end.
+	delta               int                                             // ActionFindKeyword: Count of closest nodes that must have answered for the search to end.
+	limit               uint8                                           // ActionFindKeyword: Count of announcing nodes requested from each node and accepted from it in total.
 	answered            map[string]bool                                 // Nodes that answered.
+	answeredNodes       []*Node                                         // Nodes that answered, in the order they answered.
+	answeredMutex       sync.Mutex                                      // Sync access to answeredNodes
+	announcingCount     map[string]int                                  // ActionFindKeyword: Count of announcing nodes accepted from each node.
 	closestAccepted     map[string]int                                  // Count of closest nodes accepted from each node.
 	unanswered          map[string]bool                                 // Nodes that did not answer by the end of their information request.
 	target              []*Node                                         // ActionFindNode: The node searched for, as known from the routing table or reported in a result. Each one after the first holds addresses the ones before do not.
 	targetActive        int                                             // ActionFindNode: Count of information requests to the node searched for that are under way.
 	Results             chan *SearchResult                              // Result channel. It is closed when the search is terminated.
 	Storing             chan *SearchResult                              // ActionFindBlockchain: Each storing node that a node reports. The search waits until the caller has read it; after TerminateSignal no more follow.
+	Announcing          chan *SearchResult                              // ActionFindKeyword: Each announcing node that a node reports. The search waits until the caller has read it; after TerminateSignal no more follow.
 	list                *shortList                                      // List of nodes to contact
 	contactedNodesMap   map[string]struct{}                             // List of nodes already contacted
 	contactedNodesMutex sync.RWMutex                                    // Sync map access
@@ -64,6 +70,9 @@ type SearchResult struct {
 
 	// data for ActionFindBlockchain
 	StoringNode *Node // A node that stores the blockchain of the key, as reported by the sender.
+
+	// data for ActionFindKeyword
+	AnnouncingNode *Node // A node that announced the keyword of the key, as reported by the sender.
 }
 
 // NewSearch creates a new search client.
@@ -80,13 +89,16 @@ func (dht *DHT) NewSearch(Action int, Key []byte, Timeout, TimeoutIR time.Durati
 		alpha:             Alpha,
 		beta:              dht.beta,
 		gamma:             dht.gamma,
+		delta:             dht.delta,
 		answered:          make(map[string]bool),
+		announcingCount:   make(map[string]int),
 		closestAccepted:   make(map[string]int),
 		unanswered:        make(map[string]bool),
 		contactedNodesMap: make(map[string]struct{}),
 		TerminateSignal:   make(chan struct{}),
 		Results:           make(chan *SearchResult, 1),
 		Storing:           make(chan *SearchResult),
+		Announcing:        make(chan *SearchResult),
 		LogStatus:         func(function, format string, v ...interface{}) {},
 	}
 
@@ -137,10 +149,36 @@ func (client *SearchClient) sendStoring(result *SearchResult) {
 	}
 }
 
+// sendAnnouncing hands an announcing node to the caller and waits until it is read or the search is terminated.
+func (client *SearchClient) sendAnnouncing(result *SearchResult) {
+	select {
+	case client.Announcing <- result:
+	case <-client.TerminateSignal:
+	}
+}
+
+// ClosestAnswered returns the nodes that answered the search, the closest to the key first, at most count.
+func (client *SearchClient) ClosestAnswered(count int) (nodes []*Node) {
+	client.answeredMutex.Lock()
+	list := &shortList{Nodes: append([]*Node{}, client.answeredNodes...), Comparator: client.Key}
+	client.answeredMutex.Unlock()
+
+	sort.Sort(list)
+
+	if len(list.Nodes) > count {
+		list.Nodes = list.Nodes[:count]
+	}
+
+	return list.Nodes
+}
+
 // closestLimit returns the count of closest nodes that are requested from a node and accepted from it in total.
 func (client *SearchClient) closestLimit() int {
-	if client.Action == ActionFindBlockchain {
+	switch client.Action {
+	case ActionFindBlockchain:
 		return client.gamma
+	case ActionFindKeyword:
+		return client.delta
 	}
 
 	return MaxClosest
@@ -148,8 +186,11 @@ func (client *SearchClient) closestLimit() int {
 
 // closestEnd returns the count of closest nodes that must have answered for the search to end.
 func (client *SearchClient) closestEnd() int {
-	if client.Action == ActionFindBlockchain {
+	switch client.Action {
+	case ActionFindBlockchain:
 		return client.gamma
+	case ActionFindKeyword:
+		return client.delta
 	}
 
 	return client.beta
@@ -231,6 +272,7 @@ func (client *SearchClient) sendInfoRequest(nodes []*Node, resultChan chan *Node
 	}
 
 	info = client.dht.NewInformationRequest(client.Action, client.Key, nodes)
+	info.Limit = client.limit
 	info.ResultChanExt = resultChan
 
 	client.dht.SendRequest(info)
@@ -251,6 +293,7 @@ func (client *SearchClient) sendInfoRequest(nodes []*Node, resultChan chan *Node
 // A node that does not answer is not counted among the beta. The node searched for is sent the request as soon as a result reports it, and is found when it answers.
 // If a later result reports it with addresses that are not yet tried, it is sent the request at those.
 // A search for the nodes that store a blockchain proceeds the same way with the gamma closest nodes. It hands over each storing node that a result reports and ends when the gamma closest nodes have all answered.
+// A search for the nodes that announced a keyword proceeds the same way with the delta closest nodes. It hands over each announcing node that a result reports, of each node at most as many as the limit.
 // A node has answered when its last message for the request arrived.
 func (client *SearchClient) startSearch() {
 	results := make(chan *NodeMessage, messageChannelSize)
@@ -317,8 +360,14 @@ func (client *SearchClient) startSearch() {
 			return true
 		}
 
-		if !result.More {
+		if !result.More && !client.answered[string(result.SenderID)] {
 			client.answered[string(result.SenderID)] = true
+
+			if result.Node != nil {
+				client.answeredMutex.Lock()
+				client.answeredNodes = append(client.answeredNodes, result.Node)
+				client.answeredMutex.Unlock()
+			}
 		}
 
 		// The storing nodes that are reported are handed over.
@@ -327,6 +376,17 @@ func (client *SearchClient) startSearch() {
 				client.LogStatus("search.startSearch", "result: sender %s: node %s stores the blockchain\n", hex.EncodeToString(result.SenderID), hex.EncodeToString(storing.ID))
 				client.sendStoring(&SearchResult{Key: client.Key, Action: client.Action, SenderID: result.SenderID, StoringNode: storing})
 			}
+		}
+
+		// The announcing nodes that are reported are handed over, of each node at most as many as the limit of the search.
+		for _, announcing := range result.Announcing {
+			if client.announcingCount[string(result.SenderID)] >= int(client.limit) {
+				break
+			}
+			client.announcingCount[string(result.SenderID)]++
+
+			client.LogStatus("search.startSearch", "result: sender %s: node %s announced the keyword\n", hex.EncodeToString(result.SenderID), hex.EncodeToString(announcing.ID))
+			client.sendAnnouncing(&SearchResult{Key: client.Key, Action: client.Action, SenderID: result.SenderID, AnnouncingNode: announcing})
 		}
 
 		// The node searched for is reported: it is sent the request at once. If it is known already, it is sent the request at the addresses that are not yet tried.
@@ -368,7 +428,7 @@ func (client *SearchClient) startSearch() {
 
 	// findNodeNext continues the search after a result or the end of a level. It returns true if the search is terminated.
 	findNodeNext := func() (terminated bool) {
-		// Check the beta closest nodes of the list (gamma in a search for the nodes that store a blockchain), without the nodes that did not answer.
+		// Check the beta closest nodes of the list (gamma in a search for the nodes that store a blockchain, delta in a search for the nodes that announced a keyword), without the nodes that did not answer.
 		count, allAnswered, allContacted := 0, true, true
 
 		for _, node := range client.list.Nodes {

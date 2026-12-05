@@ -9,6 +9,7 @@ package core
 import (
 	"bytes"
 	"crypto/ed25519"
+	"errors"
 	"time"
 
 	"github.com/PeernetOfficial/core/dht"
@@ -18,6 +19,7 @@ import (
 const alpha = 5       // Count of nodes to be contacted in parallel for finding a key (α in the whitepaper)
 const beta = 5        // Count of closest nodes that must have answered for a lookup to end (β in the whitepaper)
 const gamma = 20      // Count of closest nodes that must have answered for a lookup for a blockchain to end, and the limit of its requests in DHT A (γ in the whitepaper)
+const delta = 20      // Count of closest nodes a keyword is announced to and that must have answered for a lookup for a keyword to end, and the limit of its requests in DHT A (δ in the whitepaper)
 const bucketSize = 20 // Count of nodes per bucket (k in the whitepaper)
 
 // limitFindBlockchain is the limit of B_FIND_BLOCKCHAIN in a lookup for a blockchain: the number of storing peers requested from each peer.
@@ -27,7 +29,7 @@ const limitFindBlockchain = 5
 const bucketRefreshTime = 5 * time.Minute
 
 func (backend *Backend) initKademlia() {
-	backend.nodesDHT = dht.NewDHT(&dht.Node{ID: backend.peerPublicKey}, 256, bucketSize, alpha, beta, gamma)
+	backend.nodesDHT = dht.NewDHT(&dht.Node{ID: backend.peerPublicKey}, 256, bucketSize, alpha, beta, gamma, delta)
 
 	// SendRequest sends the announcement matching the action of the information request to the nodes.
 	backend.nodesDHT.SendRequest = func(request *dht.InformationRequest) {
@@ -40,6 +42,14 @@ func (backend *Backend) initKademlia() {
 
 			case dht.ActionFindBlockchain:
 				peer.sendAnnouncement(false, &protocol.Requests{FindPeer: []protocol.FindKey{{Key: request.Key, Limit: gamma}}, FindBlockchain: []protocol.FindKey{{Key: request.Key, Limit: limitFindBlockchain}}}, request)
+
+			case dht.ActionFindKeyword:
+				requests := &protocol.Requests{FindPeer: []protocol.FindKey{{Key: request.Key, Limit: delta}}}
+				if request.Limit > 0 {
+					requests.FindKeyword = []protocol.FindKey{{Key: request.Key, Limit: request.Limit}}
+				}
+
+				peer.sendAnnouncement(false, requests, request)
 			}
 		}
 	}
@@ -197,6 +207,28 @@ type BlockchainStoring struct {
 // the caller may end it earlier by terminating the search.
 func (backend *Backend) FindBlockchain(publicKey ed25519.PublicKey) (search *dht.SearchClient, err error) {
 	return backend.nodesDHT.FindBlockchain(publicKey)
+}
+
+// KeywordAnnouncing is a peer that announced a keyword, as a lookup in DHT C reports it. Its keyword record is valid.
+type KeywordAnnouncing struct {
+	Peer    *PeerInfo // The peer that announced the keyword. A peer that is not in the peer list is a virtual one.
+	Version uint64    // Version of its blockchain
+	Blocks  []uint64  // Block numbers of blocks of its blockchain that contain the keyword, 1 to 5
+	Time    time.Time // Time of its keyword record
+}
+
+// FindKeyword starts a lookup for the peers that announced the keyword: a lookup of the key of the keyword in DHT A with the limit delta,
+// and C_FIND_KEYWORD requests for it to the peers of that lookup. Both requests are sent in the same Announcement. Non-blocking.
+// keyword is a keyword as protocol.Keywords returns it. limit is the count of announcing peers requested from each peer, 1 to 255.
+// Each announcing peer that a peer reports is handed over on the Announcing channel of the search, the Info of its AnnouncingNode is a *KeywordAnnouncing. A peer may be reported by several peers.
+// The caller reads the channel until TerminateSignal of the search is closed. The lookup ends when the delta closest peers known have all answered, or when no peer is left to ask;
+// the caller may end it earlier by terminating the search.
+func (backend *Backend) FindKeyword(keyword string, limit uint8) (search *dht.SearchClient, err error) {
+	if limit == 0 {
+		return nil, errors.New("invalid limit")
+	}
+
+	return backend.nodesDHT.FindKeyword(protocol.KeywordKey(keyword), limit)
 }
 
 // AsyncSearch creates an async search for the given key in the DHT.

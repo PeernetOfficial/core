@@ -11,6 +11,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -408,6 +409,188 @@ func TestNewNodeAddresses(t *testing.T) {
 			if !addresses[n].IP.Equal(test.expected[n].IP) || addresses[n].Port != test.expected[n].Port || addresses[n].PortInternal != test.expected[n].PortInternal || addresses[n].PortExternal != test.expected[n].PortExternal {
 				t.Errorf("%s: address %d is %v", test.name, n, *addresses[n])
 			}
+		}
+	}
+}
+
+// TestFindKeywordRequest checks that a lookup for a keyword sends an Announcement with an A_FIND_PEER request of the limit delta and a C_FIND_KEYWORD request of the limit of the lookup,
+// both for the key of the keyword, to the peers of the routing table. A lookup with the limit 0 sends the A_FIND_PEER request only.
+func TestFindKeywordRequest(t *testing.T) {
+	backend, network := testBackendLoopback(t)
+	backend.initKademlia()
+
+	peer, _, _ := testPeerSocket(t, backend, network)
+
+	type sent struct {
+		receiver ed25519.PublicKey
+		requests *protocol.Requests
+	}
+	out := make(chan sent, 10)
+	backend.Filters.MessageOutAnnouncement = func(receiverPublicKey ed25519.PublicKey, peer *PeerInfo, packet *protocol.PacketRaw, requests *protocol.Requests) {
+		out <- sent{receiverPublicKey, requests}
+	}
+
+	key := protocol.KeywordKey("bitcoin")
+
+	backend.nodesDHT.TimeoutSearch = time.Second
+	backend.nodesDHT.TimeoutIR = 200 * time.Millisecond
+
+	if _, err := backend.FindKeyword("bitcoin", 0); err == nil {
+		t.Fatal("lookup for a keyword with the limit 0 started")
+	}
+
+	for _, limit := range []uint8{30, 255, 0} {
+		var search *dht.SearchClient
+		var err error
+		if limit > 0 {
+			search, err = backend.FindKeyword("bitcoin", limit)
+		} else {
+			search, err = backend.nodesDHT.FindKeyword(key, 0)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		select {
+		case message := <-out:
+			if !message.receiver.Equal(peer.PublicKey) || message.requests == nil || message.requests.FindSelf != 0 || len(message.requests.FindBlockchain) != 0 || len(message.requests.StoreBlockchain) != 0 || len(message.requests.StoreKeyword) != 0 ||
+				len(message.requests.FindPeer) != 1 || !bytes.Equal(message.requests.FindPeer[0].Key, key) || message.requests.FindPeer[0].Limit != delta || delta != 20 {
+				t.Fatalf("limit %d: unexpected Announcement: %+v", limit, message.requests)
+			}
+			if limit > 0 && (len(message.requests.FindKeyword) != 1 || !bytes.Equal(message.requests.FindKeyword[0].Key, key) || message.requests.FindKeyword[0].Limit != limit) || limit == 0 && len(message.requests.FindKeyword) != 0 {
+				t.Fatalf("limit %d: unexpected C_FIND_KEYWORD request: %+v", limit, message.requests.FindKeyword)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("limit %d: no Announcement sent", limit)
+		}
+
+		// The peer does not answer: no peer is left to ask, the lookup ends.
+		select {
+		case result := <-search.Announcing:
+			t.Fatalf("limit %d: unexpected announcing peer %x", limit, result.AnnouncingNode.ID)
+		case <-search.TerminateSignal:
+		case <-time.After(time.Second):
+			t.Fatalf("limit %d: the lookup did not end", limit)
+		}
+	}
+}
+
+// TestResponseKeyword checks what a lookup for a keyword takes from a Response: the A_RESPONSE_PEER record and the C_RESPONSE_KEYWORD record for the key,
+// and of C_RESPONSE_KEYWORD the announcing peers whose keyword record is valid.
+func TestResponseKeyword(t *testing.T) {
+	backend, network := testBackendLoopback(t)
+
+	sender, senderPrivateKey, _ := testPeerSocket(t, backend, network)
+	known, knownPrivateKey, _ := testPeerSocket(t, backend, network)
+
+	key, otherKey := protocol.KeywordKey("bitcoin"), protocol.KeywordKey("pdf")
+	now := time.Now()
+
+	// announcing returns an announcing peer record for the key with a keyword record of a time relative to now, signed by the key for signedKey. The peer has the addresses given.
+	announcing := func(publicKey ed25519.PublicKey, privateKey ed25519.PrivateKey, signedKey []byte, timeOffset time.Duration, blocks []uint64, ips ...string) (record protocol.AnnouncingPeer) {
+		record = protocol.AnnouncingPeer{PeerRecord: protocol.PeerRecord{PublicKey: publicKey, IPv4: testRecordAddresses(112, ips...)}, KeywordRecord: testKeywordRecord(t, privateKey, signedKey, 3, now.Add(timeOffset), blocks...)}
+		copy(record.Key[:], key)
+		return record
+	}
+
+	newKey := func() (ed25519.PublicKey, ed25519.PrivateKey) {
+		publicKey, privateKey, _ := ed25519.GenerateKey(rand.Reader)
+		return publicKey, privateKey
+	}
+
+	reportedKey, reportedPrivateKey := newKey()
+	wrongSignatureKey, _ := newKey()
+	_, wrongPrivateKey := newKey()
+	expiredKey, expiredPrivateKey := newKey()
+	otherKeywordKey, otherKeywordPrivateKey := newKey()
+	noAddressKey, noAddressPrivateKey := newKey()
+
+	changedBlock := announcing(reportedKey, reportedPrivateKey, key, 0, []uint64{20}, "203.0.113.20")
+	changedBlock.Blocks[0]++
+
+	closeKey, _ := newKey()
+	closestPeer := []protocol.PeerRecord{{PublicKey: closeKey, IPv4: testRecordAddresses(112, "203.0.113.10")}}
+
+	recordKeyword := protocol.ResponseRecord{Type: protocol.ResponseCKeyword, Key: key, IsLast: true, Announcing: []protocol.AnnouncingPeer{
+		announcing(sender.PublicKey, senderPrivateKey, key, 0, []uint64{1}),                                  // the sender itself, without an address
+		announcing(reportedKey, reportedPrivateKey, key, -time.Hour, []uint64{2, 3, 4, 5, 6}, "203.0.113.2"), // a peer that is not in the peer list
+		announcing(known.PublicKey, knownPrivateKey, key, 0, []uint64{3}, "203.0.113.3"),                     // a peer of the peer list
+		announcing(wrongSignatureKey, wrongPrivateKey, key, 0, []uint64{4}, "203.0.113.4"),                   // signed by another key
+		announcing(expiredKey, expiredPrivateKey, key, -25*time.Hour, []uint64{5}, "203.0.113.5"),            // 25 hours in the past
+		announcing(otherKeywordKey, otherKeywordPrivateKey, otherKey, 0, []uint64{6}, "203.0.113.6"),         // signed for another key
+		announcing(noAddressKey, noAddressPrivateKey, key, 0, []uint64{7}),                                   // valid, without an address
+		announcing(backend.peerPublicKey, backend.peerPrivateKey, key, 0, []uint64{8}, "203.0.113.8"),        // self
+		changedBlock, // block number changed after signing
+	}}
+	recordPeer := protocol.ResponseRecord{Type: protocol.ResponseAPeer, Key: key, Closest: closestPeer, IsLast: true}
+	recordKeywordOtherKey := protocol.ResponseRecord{Type: protocol.ResponseCKeyword, Key: otherKey, IsLast: true, Announcing: []protocol.AnnouncingPeer{{PeerRecord: protocol.PeerRecord{PublicKey: reportedKey, IPv4: testRecordAddresses(112, "203.0.113.2")}, KeywordRecord: testKeywordRecord(t, reportedPrivateKey, otherKey, 3, now, 9)}}}
+	recordBlockchain := protocol.ResponseRecord{Type: protocol.ResponseBBlockchain, Key: key, IsLast: true}
+
+	// response hands the records to cmdResponse as the last response message to an information request of the action for the key, and returns the results queued.
+	response := func(action int, records ...protocol.ResponseRecord) (results []*dht.NodeMessage) {
+		info := backend.nodesDHT.NewInformationRequest(action, key, []*dht.Node{{ID: sender.PublicKey, Info: sender}})
+
+		msg := &protocol.MessageResponse{MessageRaw: &protocol.MessageRaw{SequenceInfo: &protocol.SequenceExpiry{Data: info}}, SequenceLast: true}
+		msg.Records = records
+		sender.cmdResponse(msg, nil)
+
+		info.Terminate()
+		for result := range info.ResultChan {
+			results = append(results, result)
+		}
+		return results
+	}
+
+	results := response(dht.ActionFindKeyword, recordPeer, recordKeywordOtherKey, recordBlockchain, recordKeyword)
+	if len(results) != 1 || results[0].More {
+		t.Fatalf("lookup for a keyword: %d results, expected 1", len(results))
+	}
+	if len(results[0].Closest) != 1 || !bytes.Equal(results[0].Closest[0].ID, closeKey) || len(results[0].Storing) != 0 {
+		t.Fatalf("lookup for a keyword: %d closest peers, expected the one of the A_RESPONSE_PEER record", len(results[0].Closest))
+	}
+
+	expected := []struct {
+		publicKey ed25519.PublicKey
+		blocks    []uint64
+		timeAgo   time.Duration
+		peer      *PeerInfo // nil for a peer that is not in the peer list
+	}{
+		{sender.PublicKey, []uint64{1}, 0, sender},
+		{reportedKey, []uint64{2, 3, 4, 5, 6}, time.Hour, nil},
+		{known.PublicKey, []uint64{3}, 0, known},
+	}
+
+	if len(results[0].Announcing) != len(expected) {
+		t.Fatalf("lookup for a keyword: %d announcing peers, expected %d", len(results[0].Announcing), len(expected))
+	}
+	for n, node := range results[0].Announcing {
+		info, ok := node.Info.(*KeywordAnnouncing)
+		if !ok || !bytes.Equal(node.ID, expected[n].publicKey) || !info.Peer.PublicKey.Equal(expected[n].publicKey) {
+			t.Fatalf("lookup for a keyword: announcing peer %d is %x", n, node.ID)
+		}
+		if info.Version != 3 || !slices.Equal(info.Blocks, expected[n].blocks) || info.Time.Unix() != now.Add(-expected[n].timeAgo).Unix() {
+			t.Errorf("lookup for a keyword: announcing peer %d with version %d, blocks %v, time %s", n, info.Version, info.Blocks, info.Time)
+		}
+		if expected[n].peer != nil && info.Peer != expected[n].peer {
+			t.Errorf("lookup for a keyword: announcing peer %d is not the peer of the peer list", n)
+		}
+		if expected[n].peer == nil && (!info.Peer.IsVirtual() || len(info.Peer.targetAddresses) != 1 || !info.Peer.targetAddresses[0].IP.Equal(net.ParseIP("203.0.113.2"))) {
+			t.Errorf("lookup for a keyword: announcing peer %d is not a virtual peer with the address reported", n)
+		}
+	}
+
+	// A response message without a record for the request is no result.
+	if results = response(dht.ActionFindKeyword, recordKeywordOtherKey, recordBlockchain); len(results) != 0 {
+		t.Fatalf("lookup for a keyword, no record for the key: %d results", len(results))
+	}
+
+	// A lookup for a blockchain or for a peer takes no C_RESPONSE_KEYWORD record.
+	for _, action := range []int{dht.ActionFindBlockchain, dht.ActionFindNode} {
+		if results = response(action, recordKeyword); len(results) != 0 {
+			t.Fatalf("action %d: %d results from a C_RESPONSE_KEYWORD record", action, len(results))
+		}
+		if results = response(action, recordPeer, recordKeyword); len(results) != 1 || len(results[0].Announcing) != 0 || len(results[0].Closest) != 1 {
+			t.Fatalf("action %d: %d results from an A_RESPONSE_PEER and a C_RESPONSE_KEYWORD record, expected 1 without announcing peers", action, len(results))
 		}
 	}
 }

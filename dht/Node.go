@@ -128,6 +128,7 @@ type NodeMessage struct {
 	Node       *Node       // Node of the information request that sent the message. Set when the message is queued.
 	Closest    []*Node     // Closest nodes to the requested key
 	Storing    []*Node     // ActionFindBlockchain: Nodes that store the blockchain of the requested key
+	Announcing []*Node     // ActionFindKeyword: Nodes that announced the keyword of the requested key
 	More       bool        // Further messages of the sender follow for the request. The sender has answered with the message that does not set it.
 }
 

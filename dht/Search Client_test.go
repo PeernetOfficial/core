@@ -30,7 +30,7 @@ func TestSearchTerminate(t *testing.T) {
 func testSearchTerminate(t *testing.T) {
 	target := &Node{ID: testID(t)}
 
-	dht := NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20)
+	dht := NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20, 20)
 	dht.AddNode(&Node{ID: testID(t)})
 
 	// A search for a node: the node is reported and answers, the timeout of the search passes before the result is read.
@@ -60,7 +60,7 @@ func TestSearchNodeSender(t *testing.T) {
 	for _, senderInfo := range []interface{}{nil, "as it answered"} {
 		target := &Node{ID: testID(t), Info: "as reported"}
 
-		dht := NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20)
+		dht := NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20, 20)
 		dht.AddNode(&Node{ID: testID(t)})
 
 		dht.SendRequest = func(request *InformationRequest) {
