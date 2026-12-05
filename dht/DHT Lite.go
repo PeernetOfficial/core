@@ -28,6 +28,9 @@ type DHT struct {
 	// A lookup for the nodes that store a blockchain ends when the gamma closest nodes known have all answered.
 	gamma int
 
+	// A lookup for the nodes that announced a keyword ends when the delta closest nodes known have all answered.
+	delta int
+
 	// Functions below must be set and provided by the caller.
 
 	// SendRequest sends an information request to request.Nodes. The message to send follows from request.Action.
@@ -48,12 +51,13 @@ type DHT struct {
 }
 
 // NewDHT initializes a new DHT node with default values.
-func NewDHT(self *Node, bits, bucketSize, alpha, beta, gamma int) *DHT {
+func NewDHT(self *Node, bits, bucketSize, alpha, beta, gamma, delta int) *DHT {
 	return &DHT{
 		ht:                 newHashTable(self, bits, bucketSize),
 		alpha:              alpha,
 		beta:               beta,
 		gamma:              gamma,
+		delta:              delta,
 		NewNodeAddresses:   func(known []*Node, reported *Node) (node *Node) { return nil },
 		FilterSearchStatus: func(client *SearchClient, function, format string, v ...interface{}) {},
 		TimeoutSearch:      10 * time.Second,
@@ -157,6 +161,27 @@ func (dht *DHT) FindBlockchain(key []byte) (search *SearchClient, err error) {
 		dht.FilterSearchStatus(search, function, format, v...)
 	}
 	search.LogStatus("dht.FindBlockchain", "Search for the nodes that store the blockchain %s. Full timeout %s, per node %s. Alpha = %d.\n", hex.EncodeToString(key), dht.TimeoutSearch.String(), dht.TimeoutIR.String(), dht.alpha)
+	search.SearchAway()
+
+	return search, nil
+}
+
+// FindKeyword starts a search for the nodes that announced the keyword of the key. Non-blocking.
+// Each node is asked for the delta closest nodes to the key and for at most limit nodes that announced the keyword.
+// Each announcing node that a node reports is handed over on the Announcing channel of the search; the caller reads it until TerminateSignal is closed.
+// With the limit 0 no announcing nodes are requested and none are handed over: the search finds the nodes closest to the key, see ClosestAnswered.
+// The search ends when the delta closest nodes known have all answered, or when no node is left to ask. The caller may end it earlier with Terminate.
+func (dht *DHT) FindKeyword(key []byte, limit uint8) (search *SearchClient, err error) {
+	if len(key)*8 != dht.ht.bBits {
+		return nil, errors.New("invalid key size")
+	}
+
+	search = dht.NewSearch(ActionFindKeyword, key, dht.TimeoutSearch, dht.TimeoutIR, dht.alpha)
+	search.limit = limit
+	search.LogStatus = func(function, format string, v ...interface{}) {
+		dht.FilterSearchStatus(search, function, format, v...)
+	}
+	search.LogStatus("dht.FindKeyword", "Search for the nodes that announced the keyword %s. Full timeout %s, per node %s. Alpha = %d.\n", hex.EncodeToString(key), dht.TimeoutSearch.String(), dht.TimeoutIR.String(), dht.alpha)
 	search.SearchAway()
 
 	return search, nil

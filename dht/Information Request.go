@@ -19,6 +19,7 @@ import (
 type InformationRequest struct {
 	Action          int               // ActionX
 	Key             []byte            // Key that is being queried
+	Limit           uint8             // ActionFindKeyword: Count of announcing nodes requested from each node. 0 requests none.
 	ResultChan      chan *NodeMessage // Result channel
 	ResultChanExt   chan *NodeMessage // External result channel to use instead
 	ActiveNodes     uint64            // Number of nodes actively handling the request.
@@ -32,6 +33,7 @@ type InformationRequest struct {
 const (
 	ActionFindNode       = iota // Find a node
 	ActionFindBlockchain        // Find the nodes that store the blockchain of the key
+	ActionFindKeyword           // Find the nodes that announced the keyword of the key
 )
 
 const messageChannelSize = 100

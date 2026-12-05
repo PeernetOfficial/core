@@ -86,8 +86,9 @@ func Init(UserAgent string, ConfigFilename string, Filters *Filters, ConfigOut i
 // Connect starts bootstrapping and local peer discovery.
 func (backend *Backend) Connect() {
 	go func() {
-		// The own blockchain is announced after the routing table refresh at startup.
+		// The own blockchain and its keywords are announced after the routing table refresh at startup.
 		backend.bootstrapKademlia()
+		go backend.autoAnnounceKeywords()
 		backend.autoAnnounceBlockchain()
 	}()
 	go backend.bootstrap()
@@ -115,6 +116,8 @@ type Backend struct {
 	UserWarehouse         *warehouse.Warehouse     // UserWarehouse is the user's warehouse for storing files that are shared
 	nodesDHT              *dht.DHT                 // Nodes connected in the DHT.
 	listings              blockchainListings       // Listings of DHT B: peers that announced a blockchain they store.
+	keywords              keywordListings          // Keyword listings of DHT C: peers that announced a keyword of their blockchain.
+	keywordsOwn           keywordsOwn              // Keywords of the own blockchain that are announced in DHT C.
 
 	// peerID is the current peer's ID. It is an Ed25519 public key. It is also the peer's key in the DHT.
 	peerPrivateKey ed25519.PrivateKey

@@ -9,6 +9,7 @@ The Response message (whitepaper § Response). Same header as the Announcement; 
 package protocol
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/binary"
 	"errors"
@@ -29,14 +30,15 @@ type MessageResponse struct {
 	Records           []ResponseRecord // Response records in the order received
 }
 
-// ResponseRecord is one response record: A_RESPONSE_SELF, A_RESPONSE_PEER or B_RESPONSE_BLOCKCHAIN.
+// ResponseRecord is one response record: A_RESPONSE_SELF, A_RESPONSE_PEER, B_RESPONSE_BLOCKCHAIN or C_RESPONSE_KEYWORD.
 // Which fields are set depends on the type.
 type ResponseRecord struct {
-	Type    uint8         // ResponseX
-	Key     []byte        // Requested key. nil for A_RESPONSE_SELF.
-	Storing []StoringPeer // B_RESPONSE_BLOCKCHAIN: peers that store the blockchain
-	Closest []PeerRecord  // A_RESPONSE_SELF, A_RESPONSE_PEER: peers close to the key (to the sender for A_RESPONSE_SELF)
-	IsLast  bool          // Bit 7 of the peer record count: no more results follow for the key. A key with no peer records and IsLast was not found.
+	Type       uint8            // ResponseX
+	Key        []byte           // Requested key. nil for A_RESPONSE_SELF.
+	Storing    []StoringPeer    // B_RESPONSE_BLOCKCHAIN: peers that store the blockchain
+	Announcing []AnnouncingPeer // C_RESPONSE_KEYWORD: peers that announced the keyword
+	Closest    []PeerRecord     // A_RESPONSE_SELF, A_RESPONSE_PEER: peers close to the key (to the sender for A_RESPONSE_SELF)
+	IsLast     bool             // Bit 7 of the peer record count: no more results follow for the key. A key with no peer records and IsLast was not found.
 }
 
 // StoringPeer is a peer that stores the requested blockchain: its peer record and the fields of its blockchain record.
@@ -46,6 +48,12 @@ type StoringPeer struct {
 	BlockchainHeight  uint64                      // Blockchain height stored: the count of blocks stored from block 0 on, without a gap
 	Time              uint32                      // Time of the blockchain record, Unix time in seconds, UTC
 	Signature         [ed25519.SignatureSize]byte // Signature by the storing peer, see BlockchainRecordSign
+}
+
+// AnnouncingPeer is a peer that announced the requested keyword: its peer record and its keyword record.
+type AnnouncingPeer struct {
+	PeerRecord
+	KeywordRecord
 }
 
 // PeerRecord informs about a peer. It carries up to 3 addresses per family, in no particular order.
@@ -69,6 +77,7 @@ const (
 	ResponseASelf       = 0 // A_RESPONSE_SELF: peers close to the sender. Answers A_FIND_SELF.
 	ResponseAPeer       = 1 // A_RESPONSE_PEER: peers close to the requested Peer ID. Answers A_FIND_PEER.
 	ResponseBBlockchain = 2 // B_RESPONSE_BLOCKCHAIN: peers that store the requested blockchain, and peers close to the key. Answers B_FIND_BLOCKCHAIN.
+	ResponseCKeyword    = 3 // C_RESPONSE_KEYWORD: peers that announced the requested keyword. Answers C_FIND_KEYWORD.
 )
 
 // peerRecordHeaderSize is the size of a peer record without its addresses: Peer ID (32), features (1), address counts (1).
@@ -126,7 +135,7 @@ func DecodeResponse(msg *MessageRaw) (result *MessageResponse, err error) {
 		data := raw.Data
 
 		switch raw.Type {
-		case ResponseASelf, ResponseAPeer, ResponseBBlockchain:
+		case ResponseASelf, ResponseAPeer, ResponseBBlockchain, ResponseCKeyword:
 			if raw.Type != ResponseASelf {
 				if len(data) < HashSize {
 					return nil, errors.New("response: record too short for key")
@@ -143,7 +152,26 @@ func DecodeResponse(msg *MessageRaw) (result *MessageResponse, err error) {
 			count := int(data[0] & peerCountMax)
 			data = data[1:]
 
-			if raw.Type == ResponseBBlockchain {
+			if raw.Type == ResponseCKeyword {
+				// The peer records are announcing peer records. The key of the keyword record is the requested key.
+				for n := 0; n < count; n++ {
+					announcing := AnnouncingPeer{}
+					size, err := decodePeerRecord(data, &announcing.PeerRecord)
+					if err != nil {
+						return nil, err
+					}
+					data = data[size:]
+
+					copy(announcing.Key[:], record.Key)
+					size, valid := decodeKeywordRecordInfo(data, &announcing.KeywordRecord)
+					if !valid {
+						return nil, errors.New("response: peer record overflow")
+					}
+					data = data[size:]
+
+					record.Announcing = append(record.Announcing, announcing)
+				}
+			} else if raw.Type == ResponseBBlockchain {
 				// The peer records are storing peer records.
 				for n := 0; n < count; n++ {
 					storing := StoringPeer{}
@@ -283,7 +311,7 @@ func encodePeerRecordAddress(data []byte, ip net.IP, address *PeerRecordAddress)
 // encodeResponseRecord encodes the data of a response record.
 func encodeResponseRecord(record *ResponseRecord) (data []byte, err error) {
 	switch record.Type {
-	case ResponseASelf, ResponseAPeer, ResponseBBlockchain:
+	case ResponseASelf, ResponseAPeer, ResponseBBlockchain, ResponseCKeyword:
 		if record.Type != ResponseASelf {
 			if len(record.Key) != HashSize {
 				return nil, errors.New("invalid key size")
@@ -291,19 +319,23 @@ func encodeResponseRecord(record *ResponseRecord) (data []byte, err error) {
 			data = append(data, record.Key...)
 		}
 
-		if len(record.Storing) > peerCountMax || len(record.Closest) > peerCountMax {
+		if len(record.Storing) > peerCountMax || len(record.Announcing) > peerCountMax || len(record.Closest) > peerCountMax {
 			return nil, errors.New("too many peer records")
 		}
 
-		// B_RESPONSE_BLOCKCHAIN carries storing peers, the other records closest peers.
-		if record.Type == ResponseBBlockchain && len(record.Closest) > 0 || record.Type != ResponseBBlockchain && len(record.Storing) > 0 {
+		// B_RESPONSE_BLOCKCHAIN carries storing peers, C_RESPONSE_KEYWORD announcing peers, the other records closest peers.
+		if record.Type != ResponseBBlockchain && len(record.Storing) > 0 || record.Type != ResponseCKeyword && len(record.Announcing) > 0 ||
+			(record.Type == ResponseBBlockchain || record.Type == ResponseCKeyword) && len(record.Closest) > 0 {
 			return nil, errors.New("peer records of another response record type")
 		}
 
-		// The count carries the last result flag. In B_RESPONSE_BLOCKCHAIN it is the count of storing peers.
+		// The count carries the last result flag. In B_RESPONSE_BLOCKCHAIN it is the count of storing peers, in C_RESPONSE_KEYWORD of announcing peers.
 		countField := byte(len(record.Closest))
-		if record.Type == ResponseBBlockchain {
+		switch record.Type {
+		case ResponseBBlockchain:
 			countField = byte(len(record.Storing))
+		case ResponseCKeyword:
+			countField = byte(len(record.Announcing))
 		}
 		if record.IsLast {
 			countField |= peerCountLastFlag
@@ -321,6 +353,18 @@ func encodeResponseRecord(record *ResponseRecord) (data []byte, err error) {
 				data = binary.LittleEndian.AppendUint32(data, record.Storing[n].Time)
 				data = append(data, record.Storing[n].Signature[:]...)
 			}
+		}
+
+		for n := range record.Announcing {
+			if !bytes.Equal(record.Announcing[n].Key[:], record.Key) {
+				return nil, errors.New("keyword record of another key")
+			}
+
+			if data, err = encodePeerRecord(data, &record.Announcing[n].PeerRecord); err != nil {
+				return nil, err
+			}
+
+			data = appendKeywordRecordInfo(data, &record.Announcing[n].KeywordRecord)
 		}
 
 		for n := range record.Closest {
