@@ -318,7 +318,7 @@ func (peer *PeerInfo) reportingPeer() *PeerInfo {
 	return peer
 }
 
-// selfPeerRecord returns self as storing peer record. It carries no address: the receiver reaches this peer via the connection the response comes from.
+// selfPeerRecord returns self as storing peer record or announcing peer record. It carries no address: the receiver reaches this peer via the connection the response comes from.
 func (backend *Backend) selfPeerRecord() (result protocol.PeerRecord) {
 	return protocol.PeerRecord{
 		PublicKey: backend.peerPublicKey,

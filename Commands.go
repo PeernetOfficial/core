@@ -112,7 +112,7 @@ func (peer *PeerInfo) cmdAnouncement(msg *protocol.MessageAnnouncement, connecti
 		records = append(records, storingRecords(find.Key, storing)...)
 	}
 
-	// C_FIND_KEYWORD: the peers listed as having announced the keyword, at most as many as the limit of the request
+	// C_FIND_KEYWORD: self if the peer announces the keyword and the peers listed as having announced the keyword, at most as many as the limit of the request
 	for _, find := range msg.FindKeyword {
 		if keyBudget == 0 {
 			break
@@ -120,7 +120,13 @@ func (peer *PeerInfo) cmdAnouncement(msg *protocol.MessageAnnouncement, connecti
 		keyBudget--
 		peer.Backend.Filters.IncomingRequest(peer, protocol.RequestCFindKeyword, find.Key, nil)
 
-		records = append(records, announcingRecords(find.Key, peer.Backend.keywordListingsAnnouncing(find.Key, peer.PublicKey, connection.IsLocal(), allowIPv4, allowIPv6, int(find.Limit), now))...)
+		var announcing []protocol.AnnouncingPeer
+		if self, found := peer.Backend.keywordSelfAnnouncing(find.Key, now); found {
+			announcing = []protocol.AnnouncingPeer{self}
+		}
+		announcing = append(announcing, peer.Backend.keywordListingsAnnouncing(find.Key, peer.PublicKey, connection.IsLocal(), allowIPv4, allowIPv6, int(find.Limit)-len(announcing), now)...)
+
+		records = append(records, announcingRecords(find.Key, announcing)...)
 	}
 
 	// B_STORE_BLOCKCHAIN, C_STORE_KEYWORD: a blockchain record or keyword record that is not valid is ignored. Store requests do not trigger a response.
