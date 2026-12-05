@@ -30,15 +30,21 @@ type MessageAnnouncement struct {
 
 // Requests are the request records carried in an announcement. Records of the same type are merged.
 type Requests struct {
-	FindSelf        bool              // A_FIND_SELF: request closest peers to the sender
-	FindPeer        [][]byte          // A_FIND_PEER: Peer IDs to request closest peers for
-	FindBlockchain  [][]byte          // B_FIND_BLOCKCHAIN: Peer IDs to request storing peers for
+	FindSelf        uint8             // A_FIND_SELF: limit of the request for closest peers to the sender. 0 for no request.
+	FindPeer        []FindKey         // A_FIND_PEER: Peer IDs to request closest peers for
+	FindBlockchain  []FindKey         // B_FIND_BLOCKCHAIN: Peer IDs to request storing peers for
 	StoreBlockchain []BlockchainStore // B_STORE_BLOCKCHAIN: blockchains the sender stores
+}
+
+// FindKey is one key of A_FIND_PEER or B_FIND_BLOCKCHAIN with the limit of its request record.
+type FindKey struct {
+	Key   []byte // Key = Peer ID
+	Limit uint8  // Number of peer records requested for the key
 }
 
 // IsEmpty is true if there are no requests.
 func (r *Requests) IsEmpty() bool {
-	return r == nil || !r.FindSelf && len(r.FindPeer) == 0 && len(r.FindBlockchain) == 0 && len(r.StoreBlockchain) == 0
+	return r == nil || r.FindSelf == 0 && len(r.FindPeer) == 0 && len(r.FindBlockchain) == 0 && len(r.StoreBlockchain) == 0
 }
 
 // BlockchainStore is one item of B_STORE_BLOCKCHAIN: the blockchain record of a blockchain the sender stores.
@@ -160,7 +166,7 @@ func decodeMessageHeader(payload []byte, name string) (header messageHeader, rec
 }
 
 // DecodeAnnouncement decodes the incoming announcement message. Returns nil if invalid.
-// Records of an unknown type are skipped.
+// Records of an unknown type are skipped, and so is a find request with the limit 0: it is not answered.
 func DecodeAnnouncement(msg *MessageRaw) (result *MessageAnnouncement, err error) {
 	header, records, _, err := decodeMessageHeader(msg.Payload, "announcement")
 	if err != nil {
@@ -181,7 +187,11 @@ func DecodeAnnouncement(msg *MessageRaw) (result *MessageAnnouncement, err error
 	for _, record := range records {
 		switch record.Type {
 		case RequestAFindSelf:
-			result.FindSelf = true
+			if len(record.Data) != 1 {
+				return nil, errors.New("announcement: invalid A_FIND_SELF limit")
+			}
+
+			result.FindSelf = max(result.FindSelf, record.Data[0])
 
 		case RequestAFindPeer, RequestBFindBlockchain:
 			keys, valid := decodeKeyList(record.Data)
@@ -217,16 +227,22 @@ func DecodeAnnouncement(msg *MessageRaw) (result *MessageAnnouncement, err error
 	return result, nil
 }
 
-// decodeKeyList decodes a list of 32-byte keys. The count follows from the size.
-func decodeKeyList(data []byte) (keys [][]byte, valid bool) {
-	if len(data)%HashSize != 0 {
+// decodeKeyList decodes the limit and the list of 32-byte keys that follows it. The count of keys follows from the size.
+// No keys are returned for the limit 0.
+func decodeKeyList(data []byte) (keys []FindKey, valid bool) {
+	if len(data) < 1 || (len(data)-1)%HashSize != 0 {
 		return nil, false
 	}
 
-	for ; len(data) > 0; data = data[HashSize:] {
+	limit := data[0]
+	if limit == 0 {
+		return nil, true
+	}
+
+	for data = data[1:]; len(data) > 0; data = data[HashSize:] {
 		key := make([]byte, HashSize)
 		copy(key, data[:HashSize])
-		keys = append(keys, key)
+		keys = append(keys, FindKey{Key: key, Limit: limit})
 	}
 
 	return keys, true
@@ -325,6 +341,27 @@ func (b *messageBuilder) addList(recordType uint8, items [][]byte, itemSize int)
 	}
 }
 
+// addKeys appends keys as records of the given type, split over records and messages as needed. The data of a record is the limit followed by the keys of that limit.
+func (b *messageBuilder) addKeys(recordType uint8, keys []FindKey) {
+	for len(keys) > 0 {
+		n := (b.space() - 1) / HashSize
+		if n <= 0 {
+			b.finish(false)
+			b.start()
+			continue
+		}
+
+		data := []byte{keys[0].Limit}
+		count := 0
+		for ; count < n && count < len(keys) && keys[count].Limit == keys[0].Limit; count++ {
+			data = append(data, keys[count].Key...)
+		}
+
+		b.add(recordType, data)
+		keys = keys[count:]
+	}
+}
+
 // finish completes the current message. last sets the SEQUENCE_LAST flag.
 func (b *messageBuilder) finish(last bool) {
 	b.raw[b.countIndex] = byte(b.count)
@@ -341,12 +378,12 @@ func EncodeAnnouncement(sendUA bool, requests *Requests, features byte, blockcha
 	b := newMessageBuilder(sendUA, features, blockchainHeight, blockchainVersion, userAgent)
 
 	if requests != nil {
-		if requests.FindSelf {
-			b.add(RequestAFindSelf, nil)
+		if requests.FindSelf > 0 {
+			b.add(RequestAFindSelf, []byte{requests.FindSelf})
 		}
 
-		b.addList(RequestAFindPeer, requests.FindPeer, HashSize)
-		b.addList(RequestBFindBlockchain, requests.FindBlockchain, HashSize)
+		b.addKeys(RequestAFindPeer, requests.FindPeer)
+		b.addKeys(RequestBFindBlockchain, requests.FindBlockchain)
 
 		var items [][]byte
 		for _, item := range requests.StoreBlockchain {

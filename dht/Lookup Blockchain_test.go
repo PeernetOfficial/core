@@ -517,3 +517,117 @@ func testLookupNodeStoring(t *testing.T) {
 		t.Fatal("search for a blockchain: key of 31 bytes accepted")
 	}
 }
+
+// TestLookupBlockchainMore checks when a node has answered that sends several messages: with the message that does not indicate that more follow.
+// The search does not end before the last message of each of the gamma closest nodes arrived, and hands over the storing nodes of that message.
+// A node whose last message does not arrive did not answer. It runs in a synctest bubble: the delays and the timeout pass on the clock of the bubble.
+func TestLookupBlockchainMore(t *testing.T) {
+	synctest.Test(t, testLookupBlockchainMore)
+}
+
+func testLookupBlockchainMore(t *testing.T) {
+	key := testID(t)
+
+	var nodes []*Node
+	for distance := uint32(1); distance <= 20; distance++ {
+		nodes = append(nodes, &Node{ID: testIDDistance(key, distance)})
+	}
+
+	// Every node answers at once with a message that indicates that more follow, and after 30 ms with its last message, which reports a storing node.
+	// If silent is set, the last message of node 1 does not arrive.
+	for _, silent := range []bool{false, true} {
+		dht := NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20)
+		for _, node := range nodes {
+			dht.AddNode(node)
+		}
+
+		var answers sync.WaitGroup
+
+		dht.SendRequest = func(request *InformationRequest) {
+			for _, node := range request.Nodes {
+				request.QueueResult(&NodeMessage{SenderID: node.ID, More: true})
+
+				if silent && bytes.Equal(node.ID, nodes[0].ID) {
+					continue
+				}
+
+				answers.Go(func() {
+					time.Sleep(30 * time.Millisecond)
+					request.QueueResult(&NodeMessage{SenderID: node.ID, Storing: []*Node{{ID: testID(t)}}})
+					request.Done()
+				})
+			}
+		}
+
+		timeStart := time.Now()
+
+		search := dht.NewSearch(ActionFindBlockchain, key, 2*time.Second, 200*time.Millisecond, 5)
+		search.SearchAway()
+
+		storing := testCollectStoring(search)
+		elapsed := time.Since(timeStart)
+		answers.Wait()
+
+		// The first messages start the information requests to all 20 nodes at once. The search ends with the last messages,
+		// or when the information request with node 1 times out if the last message of node 1 does not arrive.
+		expectedStoring, expectedElapsed := 20, 30*time.Millisecond
+		if silent {
+			expectedStoring, expectedElapsed = 19, 200*time.Millisecond
+		}
+
+		if len(storing) != expectedStoring || elapsed != expectedElapsed {
+			t.Fatalf("silent %t: %d storing nodes handed over after %s, expected %d after %s", silent, len(storing), elapsed, expectedStoring, expectedElapsed)
+		}
+		for number, node := range nodes {
+			if isSilent := silent && number == 0; search.answered[string(node.ID)] == isSilent || search.unanswered[string(node.ID)] != isSilent {
+				t.Fatalf("silent %t: node %d answered %t, did not answer %t", silent, number+1, search.answered[string(node.ID)], search.unanswered[string(node.ID)])
+			}
+		}
+	}
+}
+
+// TestLookupNodeClosest checks the count of closest nodes that a search for a node accepts from one node: MaxClosest in total, the limit of its request.
+func TestLookupNodeClosest(t *testing.T) {
+	key := testID(t)
+	nodeA := &Node{ID: testIDDistance(key, 1000)}
+
+	// Node A reports 12 nodes in 3 results of 4. The nodes it reports answer without reporting a node. No node has the ID of the key.
+	var reported []*Node
+	for distance := uint32(1); distance <= 12; distance++ {
+		reported = append(reported, &Node{ID: testIDDistance(key, distance)})
+	}
+
+	dht := NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20)
+	dht.AddNode(nodeA)
+
+	requests := make(map[string]int)
+
+	dht.SendRequest = func(request *InformationRequest) {
+		for _, node := range request.Nodes {
+			requests[string(node.ID)]++
+
+			if bytes.Equal(node.ID, nodeA.ID) {
+				request.QueueResult(&NodeMessage{SenderID: node.ID, Closest: reported[8:12], More: true})
+				request.QueueResult(&NodeMessage{SenderID: node.ID, Closest: reported[4:8], More: true})
+				request.QueueResult(&NodeMessage{SenderID: node.ID, Closest: reported[0:4]})
+			} else {
+				request.QueueResult(&NodeMessage{SenderID: node.ID})
+			}
+			request.Done()
+		}
+	}
+
+	search := dht.NewSearch(ActionFindNode, key, 2*time.Second, time.Second, 5)
+	search.SearchAway()
+	<-search.TerminateSignal
+
+	// The 4 nodes of the first result and the first node of the second result are accepted and sent the request, the other nodes are left out.
+	if MaxClosest != 5 || len(requests) != 6 || len(search.list.Nodes) != 6 {
+		t.Fatalf("%d nodes were sent the request and %d nodes are in the search list, expected 6", len(requests), len(search.list.Nodes))
+	}
+	for number, node := range reported {
+		if count := requests[string(node.ID)]; (count == 1) != (number >= 8 || number == 4) {
+			t.Errorf("reported node %d was sent %d requests", number+1, count)
+		}
+	}
+}

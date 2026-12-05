@@ -109,7 +109,7 @@ func TestRelayForward(t *testing.T) {
 	otherPublicKey, _, _ := ed25519.GenerateKey(rand.Reader)
 
 	senderKeyPair := testKeyPair(t, senderPrivateKey)
-	announcement := protocol.EncodeAnnouncement(true, &protocol.Requests{FindSelf: true}, 1<<protocol.FeatureIPv4Listen, 0, 0, "test")[0]
+	announcement := protocol.EncodeAnnouncement(true, &protocol.Requests{FindSelf: 5}, 1<<protocol.FeatureIPv4Listen, 0, 0, "test")[0]
 
 	random := make([]byte, protocol.PacketLengthMinRelay)
 	rand.Read(random)
@@ -205,7 +205,7 @@ func TestRelayReceiveAnnouncement(t *testing.T) {
 	}
 
 	// The Relay message as the relay forwards it.
-	announcement := protocol.EncodeAnnouncement(true, &protocol.Requests{FindSelf: true}, 1<<protocol.FeatureIPv4Listen, 7, 5, "test")[0]
+	announcement := protocol.EncodeAnnouncement(true, &protocol.Requests{FindSelf: 5}, 1<<protocol.FeatureIPv4Listen, 7, 5, "test")[0]
 	msg := testRelay(t, senderKeyPair, backend.peerPublicKey, relay.PublicKey, senderPublicKey, relay.PublicKey, protocol.CommandAnnouncement, 777, announcement)
 
 	relay.cmdRelay(testForwarded(msg))
@@ -264,7 +264,7 @@ func TestRelayReceiveInvalid(t *testing.T) {
 	known, knownPrivateKey, _ := testPeerSocket(t, backend, network)
 	otherPublicKey, _, _ := ed25519.GenerateKey(rand.Reader)
 
-	announcement := protocol.EncodeAnnouncement(true, &protocol.Requests{FindSelf: true}, 1<<protocol.FeatureIPv4Listen, 0, 0, "test")[0]
+	announcement := protocol.EncodeAnnouncement(true, &protocol.Requests{FindSelf: 5}, 1<<protocol.FeatureIPv4Listen, 0, 0, "test")[0]
 	self := backend.peerPublicKey
 
 	// withoutSender returns a packet without the sender's public key.
@@ -467,8 +467,8 @@ func TestSendRelay(t *testing.T) {
 		name     string
 		requests *protocol.Requests
 	}{
-		{"Announcement with A_FIND_PEER", &protocol.Requests{FindPeer: [][]byte{keyPeer}}},
-		{"Announcement with A_FIND_SELF and A_FIND_PEER", &protocol.Requests{FindSelf: true, FindPeer: [][]byte{keyPeer}}},
+		{"Announcement with A_FIND_PEER", &protocol.Requests{FindPeer: testFindKeys(5, keyPeer)}},
+		{"Announcement with A_FIND_SELF and A_FIND_PEER", &protocol.Requests{FindSelf: 5, FindPeer: testFindKeys(5, keyPeer)}},
 	} {
 		info := &dht.InformationRequest{}
 		virtual.sendAnnouncement(true, test.requests, info)
@@ -478,7 +478,7 @@ func TestSendRelay(t *testing.T) {
 		if err != nil || decoded.Command != protocol.CommandAnnouncement {
 			t.Fatalf("%s: embedded packet has command %d: %v", test.name, decoded.Command, err)
 		}
-		if announce.FindSelf != test.requests.FindSelf || len(announce.FindPeer) != 1 || !bytes.Equal(announce.FindPeer[0], keyPeer) {
+		if announce.FindSelf != test.requests.FindSelf || len(announce.FindPeer) != 1 || !bytes.Equal(announce.FindPeer[0].Key, keyPeer) {
 			t.Errorf("%s: requests %+v", test.name, announce.Requests)
 		}
 		if announce.UserAgent != "test/1.0" || announce.Features != backend.FeatureSupport() {
@@ -716,7 +716,7 @@ func TestSendRelayNoResponse(t *testing.T) {
 	// 1. A virtual peer of a peer record that does not respond.
 	silentPublicKey, silentPrivateKey, socketSilent, addresses := newTarget()
 	silent := &PeerInfo{Backend: backend, PublicKey: silentPublicKey, isVirtual: true, targetAddresses: addresses, traversePeer: reporting}
-	silent.sendAnnouncement(true, &protocol.Requests{FindPeer: [][]byte{keyPeer}}, &dht.InformationRequest{})
+	silent.sendAnnouncement(true, &protocol.Requests{FindPeer: testFindKeys(5, keyPeer)}, &dht.InformationRequest{})
 
 	direct := testReadPacket(t, "no response", backend, socketSilent, silentPrivateKey, 2*time.Second)
 	if direct == nil || direct.Command != protocol.CommandAnnouncement {
@@ -726,13 +726,13 @@ func TestSendRelayNoResponse(t *testing.T) {
 	// 2. A virtual peer of a peer record that is in the peer list before the timeout: a packet of it was received.
 	respondingPublicKey, _, _, addresses := newTarget()
 	responding := &PeerInfo{Backend: backend, PublicKey: respondingPublicKey, isVirtual: true, targetAddresses: addresses, traversePeer: reporting}
-	responding.sendAnnouncement(true, &protocol.Requests{FindSelf: true}, &dht.InformationRequest{})
+	responding.sendAnnouncement(true, &protocol.Requests{FindSelf: 5}, &dht.InformationRequest{})
 	backend.PeerlistAdd(respondingPublicKey, &Connection{backend: backend, Network: network, Address: &net.UDPAddr{IP: addresses[0].IP, Port: int(addresses[0].Port)}})
 
 	// 3. A virtual peer without reporting peer, as created for the sender of a received Traverse message.
 	unreportedPublicKey, _, _, addresses := newTarget()
 	unreported := &PeerInfo{Backend: backend, PublicKey: unreportedPublicKey, isVirtual: true, targetAddresses: addresses}
-	unreported.sendAnnouncement(true, &protocol.Requests{FindSelf: true}, &dht.InformationRequest{})
+	unreported.sendAnnouncement(true, &protocol.Requests{FindSelf: 5}, &dht.InformationRequest{})
 
 	// 4. A peer with 2 addresses reported in the response to the bootstrap announcement. The addresses are private ones, received via a local connection.
 	bootstrapPublicKey, bootstrapPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
@@ -775,7 +775,7 @@ func TestSendRelayNoResponse(t *testing.T) {
 	if decoded.Sequence != direct.Sequence {
 		t.Errorf("no response: sequence %d in the Relay message, %d sent directly", decoded.Sequence, direct.Sequence)
 	}
-	if len(directAnnounce.FindPeer) != 1 || len(announce.FindPeer) != 1 || !bytes.Equal(announce.FindPeer[0], keyPeer) {
+	if len(directAnnounce.FindPeer) != 1 || len(announce.FindPeer) != 1 || !bytes.Equal(announce.FindPeer[0].Key, keyPeer) {
 		t.Errorf("no response: requests sent directly %+v, in the Relay message %+v", directAnnounce.Requests, announce.Requests)
 	}
 	if announce.UserAgent != directAnnounce.UserAgent || announce.Features != directAnnounce.Features || announce.PortInternal != directAnnounce.PortInternal || announce.PortExternal != directAnnounce.PortExternal || announce.PortInternal == 0 {

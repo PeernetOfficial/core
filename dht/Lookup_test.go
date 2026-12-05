@@ -95,7 +95,7 @@ type testAnswer struct {
 }
 
 // start runs a search from the node with the given ID. Every node that is sent the request answers with the 5 closest nodes of its routing table, the requesting node excluded.
-// In a search for a blockchain it answers with the 20 closest nodes in two messages of 10, and reports the storing nodes that network.storing holds for it.
+// In a search for a blockchain it answers with the 20 closest nodes in two messages of 10, and reports the storing nodes that network.storing holds for it in the last one.
 // It answers at once. If delayed is set, the answers are kept until run delivers them.
 // Each information request is checked: its nodes must be closer to the key than every node of the search list that is not yet contacted.
 func (network *testNetwork) start(self []byte, action int, key []byte, alpha int, delayed bool) (lookup *testLookup) {
@@ -142,7 +142,7 @@ func (network *testNetwork) start(self []byte, action int, key []byte, alpha int
 				if first > 10 {
 					first = 10
 				}
-				messages = []*NodeMessage{{SenderID: node.ID, Closest: closest[:first], Storing: network.storing[string(node.ID)]}, {SenderID: node.ID, Closest: closest[first:]}}
+				messages = []*NodeMessage{{SenderID: node.ID, Closest: closest[:first], More: true}, {SenderID: node.ID, Closest: closest[first:], Storing: network.storing[string(node.ID)]}}
 			}
 
 			if delayed {
@@ -164,7 +164,7 @@ func (network *testNetwork) start(self []byte, action int, key []byte, alpha int
 }
 
 // run delivers the delayed answers of a search until the search ended: one node at a time, picked by the random generator. It returns the storing nodes that the search handed over.
-// It is called inside a synctest bubble. The search has handled each answer before the next one is delivered, and has handled the results of a node before the node is done.
+// It is called inside a synctest bubble. The search has handled each message of an answer before the next one is delivered, and has handled the results of a node before the node is done.
 // The search must end while answers are under way or with the last one, without waiting for a timeout: the clock of the bubble does not advance.
 func (lookup *testLookup) run(t *testing.T, random *rand.Rand) (storing []*SearchResult) {
 	t.Helper()
@@ -205,11 +205,16 @@ func (lookup *testLookup) run(t *testing.T, random *rand.Rand) (storing []*Searc
 		answer := lookup.pending[number]
 		lookup.pending = append(lookup.pending[:number], lookup.pending[number+1:]...)
 
+		ended := false
 		for _, message := range answer.messages {
 			lookup.reported = append(lookup.reported, message.Closest...)
 			answer.request.QueueResult(message)
+
+			if ended = !handled(); ended {
+				break
+			}
 		}
-		if !handled() {
+		if ended {
 			break
 		}
 

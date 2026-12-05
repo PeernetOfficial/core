@@ -17,8 +17,11 @@ import (
 
 const alpha = 5       // Count of nodes to be contacted in parallel for finding a key (α in the whitepaper)
 const beta = 5        // Count of closest nodes that must have answered for a lookup to end (β in the whitepaper)
-const gamma = 20      // Count of closest nodes that must have answered for a lookup in DHT B to end (γ in the whitepaper)
+const gamma = 20      // Count of closest nodes that must have answered for a lookup for a blockchain to end, and the limit of its requests in DHT A (γ in the whitepaper)
 const bucketSize = 20 // Count of nodes per bucket (k in the whitepaper)
+
+// limitFindBlockchain is the limit of B_FIND_BLOCKCHAIN in a lookup for a blockchain: the number of storing peers requested from each peer.
+const limitFindBlockchain = 5
 
 // bucketRefreshTime is the interval of the routing table refresh.
 const bucketRefreshTime = 5 * time.Minute
@@ -36,7 +39,7 @@ func (backend *Backend) initKademlia() {
 				peer.sendAnnouncementFindPeer(request)
 
 			case dht.ActionFindBlockchain:
-				peer.sendAnnouncement(false, &protocol.Requests{FindBlockchain: [][]byte{request.Key}}, request)
+				peer.sendAnnouncement(false, &protocol.Requests{FindPeer: []protocol.FindKey{{Key: request.Key, Limit: gamma}}, FindBlockchain: []protocol.FindKey{{Key: request.Key, Limit: limitFindBlockchain}}}, request)
 			}
 		}
 	}
@@ -123,12 +126,12 @@ func (backend *Backend) bootstrapKademlia() {
 
 // Future sendAnnouncementX: If it detects that announcements are sent out to the same peer within 50ms it should activate a wait-and-group scheme.
 
-// sendAnnouncementFindPeer sends A_FIND_PEER for the requested key, or A_FIND_SELF if the key is self.
+// sendAnnouncementFindPeer sends A_FIND_PEER for the requested key, or A_FIND_SELF if the key is self. The limit is the count of closest peers that the lookup accepts from a peer.
 func (peer *PeerInfo) sendAnnouncementFindPeer(request *dht.InformationRequest) {
 	if bytes.Equal(request.Key, peer.Backend.peerPublicKey) {
-		peer.sendAnnouncement(false, &protocol.Requests{FindSelf: true}, request)
+		peer.sendAnnouncement(false, &protocol.Requests{FindSelf: dht.MaxClosest}, request)
 	} else {
-		peer.sendAnnouncement(false, &protocol.Requests{FindPeer: [][]byte{request.Key}}, request)
+		peer.sendAnnouncement(false, &protocol.Requests{FindPeer: []protocol.FindKey{{Key: request.Key, Limit: dht.MaxClosest}}}, request)
 	}
 }
 
@@ -187,7 +190,8 @@ type BlockchainStoring struct {
 	Time    time.Time // Time of its blockchain record
 }
 
-// FindBlockchain starts a lookup in DHT B for the peers that store the blockchain of the Peer ID. Non-blocking.
+// FindBlockchain starts a lookup for the peers that store the blockchain of the Peer ID: a lookup of the Peer ID in DHT A with the limit gamma,
+// and B_FIND_BLOCKCHAIN requests for it to the peers of that lookup. Both requests are sent in the same Announcement. Non-blocking.
 // Each storing peer that a peer reports is handed over on the Storing channel of the search, the Info of its StoringNode is a *BlockchainStoring. A peer may be reported by several peers.
 // The caller reads the channel until TerminateSignal of the search is closed. The lookup ends when the gamma closest peers known have all answered, or when no peer is left to ask;
 // the caller may end it earlier by terminating the search.

@@ -84,7 +84,7 @@ func TestAnnounceBlockchain(t *testing.T) {
 			}
 
 			requests := message.requests
-			if requests == nil || len(requests.StoreBlockchain) != 1 || requests.FindSelf || len(requests.FindPeer) != 0 || len(requests.FindBlockchain) != 0 {
+			if requests == nil || len(requests.StoreBlockchain) != 1 || requests.FindSelf != 0 || len(requests.FindPeer) != 0 || len(requests.FindBlockchain) != 0 {
 				t.Fatalf("height %d, %d peers: unexpected requests in Announcement %d: %+v", test.height, test.peers, n, requests)
 			}
 
@@ -218,7 +218,7 @@ func TestAnnounceBlockchainListed(t *testing.T) {
 
 	requester := testPeerConnections(t, receiver)
 	find := &protocol.MessageAnnouncement{MessageRaw: &protocol.MessageRaw{}, Features: 1 << protocol.FeatureIPv4Listen}
-	find.FindBlockchain = [][]byte{sender.peerPublicKey}
+	find.FindBlockchain = testFindKeys(5, sender.peerPublicKey)
 	requester.cmdAnouncement(find, nil)
 
 	if responses != 1 || len(records) != 1 || len(records[0].Storing) != 1 {

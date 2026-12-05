@@ -17,30 +17,29 @@ import (
 	"github.com/PeernetOfficial/core/warehouse"
 )
 
-// respondClosesContactsCount is the number of closest peers to return per request key in DHT A.
-// A peer record with one IPv4 and one IPv6 address takes 66 bytes. Reporting back 5 peers keeps a response to a single request well below the MTU.
-const respondClosesContactsCount = 5
+// respondPeersMax is the maximum number of peer records to return per request or key: closest peers in DHT A, storing peers in B_RESPONSE_BLOCKCHAIN.
+// A request with a lower limit is answered with at most as many as its limit.
+const respondPeersMax = 20
 
-// respondClosestRecordDHTB is the number of closest peers per response record of B_RESPONSE_BLOCKCHAIN. The gamma closest peers that are returned per request key are spread over response records.
-// 10 peer records with one IPv4 and one IPv6 address each take 660 bytes.
-const respondClosestRecordDHTB = 10
+// respondClosestRecord is the number of closest peers per response record. The closest peers that are returned per request or key are spread over response records.
+// A peer record with one IPv4 and one IPv6 address takes 66 bytes, 10 of them 660 bytes.
+const respondClosestRecord = 10
 
-// respondStoringCountDHTB is the number of storing peers to return per request key in B_RESPONSE_BLOCKCHAIN. They are in the first response record for the key.
-// A storing peer record with one IPv4 and one IPv6 address takes 150 bytes. A packet with 2 of them, 10 peer records of close peers and a User Agent of up to 143 bytes
-// stays within 1232 bytes; with a longer User Agent it is larger.
-const respondStoringCountDHTB = 2
+// respondStoringRecord is the number of storing peers per response record of B_RESPONSE_BLOCKCHAIN. The storing peers that are returned per request key are spread over response records.
+// A storing peer record with one IPv4 and one IPv6 address takes 150 bytes, 7 of them 1050 bytes.
+const respondStoringRecord = 7
 
 // Maximum count of addresses per family in a peer record, by the response record that carries it.
 const (
 	respondAddressesMaxDHTA = protocol.PeerRecordAddressesMax // A_RESPONSE_SELF, A_RESPONSE_PEER
-	respondAddressesMaxDHTB = 1                               // B_RESPONSE_BLOCKCHAIN
+	respondAddressesMaxDHTB = 1                               // Storing peer records of B_RESPONSE_BLOCKCHAIN
 )
 
 // respondPeerRecordsSizeTarget is the target size in bytes of the peer records of the closest peers per request key.
 // Each peer keeps one address per family; further addresses are only reported while the target size holds. 5 peer records with one IPv4 and one IPv6 address each fit.
 // The value is what a packet of 508 bytes (UDP minimum no fragmentation) leaves for the peer records of an A_RESPONSE_PEER record:
 // 508 - packet 68 - message header 23 - record count 1 - record header 3 - key 32 - peer record count 1.
-// A response that carries the User Agent or a storing peer record is larger.
+// A response that carries the User Agent, a storing peer record or more than 5 peer records is larger.
 const respondPeerRecordsSizeTarget = 380
 
 // announcementMaxKeys is the maximum number of keys answered per announcement across A_FIND_PEER and B_FIND_BLOCKCHAIN. Keys beyond that are declined (no response record).
@@ -58,19 +57,13 @@ func (peer *PeerInfo) cmdAnouncement(msg *protocol.MessageAnnouncement, connecti
 	allowIPv4 := msg.Features&(1<<protocol.FeatureIPv4Listen) > 0
 	allowIPv6 := msg.Features&(1<<protocol.FeatureIPv6Listen) > 0
 
-	// closestPeers returns the count closest peers to the key, excluding the sender. addressesMax is the maximum count of addresses per family in each peer record.
-	closestPeers := func(key []byte, count, addressesMax int) (closest []protocol.PeerRecord) {
-		for _, node := range peer.Backend.nodesDHT.GetClosestContacts(count, key, filterFunc(connection.IsLocal(), allowIPv4, allowIPv6), peer.PublicKey) {
-			if info := node.Info.(*PeerInfo).peer2Record(connection.IsLocal(), allowIPv4, allowIPv6, addressesMax); info != nil {
+	// closestPeers returns the closest peers to the key for the response records of DHT A, excluding the sender, at most as many as the limit of the request.
+	closestPeers := func(key []byte, limit uint8) (closest []protocol.PeerRecord) {
+		for _, node := range peer.Backend.nodesDHT.GetClosestContacts(min(int(limit), respondPeersMax), key, filterFunc(connection.IsLocal(), allowIPv4, allowIPv6), peer.PublicKey) {
+			if info := node.Info.(*PeerInfo).peer2Record(connection.IsLocal(), allowIPv4, allowIPv6, respondAddressesMaxDHTA); info != nil {
 				closest = append(closest, *info)
 			}
 		}
-		return closest
-	}
-
-	// closestPeersDHTA returns the closest peers to the key for a response record of DHT A.
-	closestPeersDHTA := func(key []byte) (closest []protocol.PeerRecord) {
-		closest = closestPeers(key, respondClosesContactsCount, respondAddressesMaxDHTA)
 		limitPeerRecordsSize(closest, respondPeerRecordsSizeTarget)
 		return closest
 	}
@@ -79,50 +72,39 @@ func (peer *PeerInfo) cmdAnouncement(msg *protocol.MessageAnnouncement, connecti
 	keyBudget := announcementMaxKeys
 
 	// A_FIND_SELF: peers close to the sender
-	if msg.FindSelf {
+	if msg.FindSelf > 0 {
 		peer.Backend.Filters.IncomingRequest(peer, protocol.RequestAFindSelf, peer.PublicKey, nil)
 
-		records = append(records, protocol.ResponseRecord{Type: protocol.ResponseASelf, Closest: closestPeersDHTA(peer.PublicKey), IsLast: true})
+		records = append(records, closestRecords(protocol.ResponseRecord{Type: protocol.ResponseASelf}, closestPeers(peer.PublicKey, msg.FindSelf))...)
 	}
 
 	// A_FIND_PEER: peers close to each key
-	for _, key := range msg.FindPeer {
+	for _, find := range msg.FindPeer {
 		if keyBudget == 0 {
 			break
 		}
 		keyBudget--
-		peer.Backend.Filters.IncomingRequest(peer, protocol.RequestAFindPeer, key, nil)
+		peer.Backend.Filters.IncomingRequest(peer, protocol.RequestAFindPeer, find.Key, nil)
 
-		records = append(records, protocol.ResponseRecord{Type: protocol.ResponseAPeer, Key: key, Closest: closestPeersDHTA(key), IsLast: true})
+		records = append(records, closestRecords(protocol.ResponseRecord{Type: protocol.ResponseAPeer, Key: find.Key}, closestPeers(find.Key, find.Limit))...)
 	}
 
-	// B_FIND_BLOCKCHAIN: self if the peer stores the blockchain, the peers listed as storing the blockchain, and the gamma peers closest to the key
+	// B_FIND_BLOCKCHAIN: self if the peer stores the blockchain and the peers listed as storing the blockchain, at most as many as the limit of the request
 	now := time.Now()
-	for _, key := range msg.FindBlockchain {
+	for _, find := range msg.FindBlockchain {
 		if keyBudget == 0 {
 			break
 		}
 		keyBudget--
-		peer.Backend.Filters.IncomingRequest(peer, protocol.RequestBFindBlockchain, key, nil)
+		peer.Backend.Filters.IncomingRequest(peer, protocol.RequestBFindBlockchain, find.Key, nil)
 
-		record := protocol.ResponseRecord{Type: protocol.ResponseBBlockchain, Key: key}
-		if version, height, found := peer.Backend.storedBlockchain(key); found {
-			record.Storing = []protocol.StoringPeer{peer.Backend.selfStoringPeer(key, version, height)}
+		var storing []protocol.StoringPeer
+		if version, height, found := peer.Backend.storedBlockchain(find.Key); found {
+			storing = []protocol.StoringPeer{peer.Backend.selfStoringPeer(find.Key, version, height)}
 		}
-		record.Storing = append(record.Storing, peer.Backend.listingsStoring(key, peer.PublicKey, connection.IsLocal(), allowIPv4, allowIPv6, respondStoringCountDHTB-len(record.Storing), now)...)
+		storing = append(storing, peer.Backend.listingsStoring(find.Key, peer.PublicKey, connection.IsLocal(), allowIPv4, allowIPv6, min(int(find.Limit), respondPeersMax)-len(storing), now)...)
 
-		// The closest peers are spread over response records for the key. The last one indicates the last result.
-		closest := closestPeers(key, gamma, respondAddressesMaxDHTB)
-		for len(closest) > respondClosestRecordDHTB {
-			record.Closest = closest[:respondClosestRecordDHTB]
-			records = append(records, record)
-
-			record = protocol.ResponseRecord{Type: protocol.ResponseBBlockchain, Key: key}
-			closest = closest[respondClosestRecordDHTB:]
-		}
-
-		record.Closest, record.IsLast = closest, true
-		records = append(records, record)
+		records = append(records, storingRecords(find.Key, storing)...)
 	}
 
 	// B_STORE_BLOCKCHAIN: a blockchain record that is not valid is ignored. Store requests do not trigger a response.
@@ -138,12 +120,45 @@ func (peer *PeerInfo) cmdAnouncement(msg *protocol.MessageAnnouncement, connecti
 	}
 
 	// An announcement whose only requests are store requests is not answered.
-	if len(msg.StoreBlockchain) > 0 && !msg.FindSelf && len(msg.FindPeer) == 0 && len(msg.FindBlockchain) == 0 {
+	if len(msg.StoreBlockchain) > 0 && msg.FindSelf == 0 && len(msg.FindPeer) == 0 && len(msg.FindBlockchain) == 0 {
 		return
 	}
 
 	sendUA := msg.UserAgent != "" // Send user agent if one was provided. Per protocol the first announcement message must have the User Agent set.
 	peer.sendResponse(msg.Sequence, sendUA, records, connection)
+}
+
+// closestRecords returns the response records for one request or key: the closest peers are spread over response records that start with the given one.
+// The last one indicates the last result.
+func closestRecords(record protocol.ResponseRecord, closest []protocol.PeerRecord) (records []protocol.ResponseRecord) {
+	for len(closest) > respondClosestRecord {
+		record.Closest = closest[:respondClosestRecord]
+		records = append(records, record)
+
+		record = protocol.ResponseRecord{Type: record.Type, Key: record.Key}
+		closest = closest[respondClosestRecord:]
+	}
+
+	record.Closest, record.IsLast = closest, true
+
+	return append(records, record)
+}
+
+// storingRecords returns the response records of B_RESPONSE_BLOCKCHAIN for one key: the storing peers are spread over response records.
+// The last one indicates the last result.
+func storingRecords(key []byte, storing []protocol.StoringPeer) (records []protocol.ResponseRecord) {
+	record := protocol.ResponseRecord{Type: protocol.ResponseBBlockchain, Key: key}
+
+	for len(storing) > respondStoringRecord {
+		record.Storing = storing[:respondStoringRecord]
+		records = append(records, record)
+
+		storing = storing[respondStoringRecord:]
+	}
+
+	record.Storing, record.IsLast = storing, true
+
+	return append(records, record)
 }
 
 // peer2Record returns the peer record of the peer to share with a peer that listens on the given IP versions. Nil if the peer has no address to share.
@@ -225,20 +240,29 @@ func (peer *PeerInfo) cmdResponse(msg *protocol.MessageResponse, connection *Con
 	if info, ok := msg.SequenceInfo.Data.(*dht.InformationRequest); ok {
 		// Future: Once multiple information requests are pooled (multiplexed) into one or multiple Announcement sequences (messages), the responses need to be de-pooled.
 		// A simple multiplex structure linked via the sequence containing a map (hash 2 IR) could simplify this.
+		// The response records of the message for the request are one result. Until the last response message arrived, further results follow.
+		result, found := &dht.NodeMessage{SenderID: peer.PublicKey, SenderInfo: peer, More: !msg.SequenceLast}, false
+
 		for _, record := range msg.Records {
 			// A_RESPONSE_SELF answers the own key; every other record carries the key.
 			if record.Type != protocol.ResponseASelf && !bytes.Equal(record.Key, info.Key) || record.Type == protocol.ResponseASelf && !bytes.Equal(info.Key, peer.Backend.peerPublicKey) {
 				continue
 			}
 
-			// The type of the record is the one that answers the request.
+			// The type of the record is the one that answers the request. A lookup for a blockchain sends A_FIND_PEER and B_FIND_BLOCKCHAIN.
 			switch {
-			case info.Action == dht.ActionFindNode && (record.Type == protocol.ResponseASelf || record.Type == protocol.ResponseAPeer):
-				info.QueueResult(&dht.NodeMessage{SenderID: peer.PublicKey, SenderInfo: peer, Closest: peer.records2Nodes(record.Closest, connection.IsLocal())})
+			case info.Action == dht.ActionFindNode && record.Type == protocol.ResponseASelf, record.Type == protocol.ResponseAPeer:
+				result.Closest = append(result.Closest, peer.records2Nodes(record.Closest, connection.IsLocal())...)
+				found = true
 
 			case info.Action == dht.ActionFindBlockchain && record.Type == protocol.ResponseBBlockchain:
-				info.QueueResult(&dht.NodeMessage{SenderID: peer.PublicKey, Closest: peer.records2Nodes(record.Closest, connection.IsLocal()), Storing: peer.storing2Nodes(record.Key, record.Storing, connection.IsLocal())})
+				result.Storing = append(result.Storing, peer.storing2Nodes(record.Key, record.Storing, connection.IsLocal())...)
+				found = true
 			}
+		}
+
+		if found {
+			info.QueueResult(result)
 		}
 
 		// The node is done with the announcement once the last response message arrived. A request without a response record by then was declined.
@@ -283,7 +307,7 @@ func (peer *PeerInfo) cmdLocalDiscovery(msg *protocol.MessageAnnouncement, conne
 	//	return
 	//}
 
-	peer.sendAnnouncement(true, &protocol.Requests{FindSelf: true}, &bootstrapFindSelf{})
+	peer.sendAnnouncement(true, &protocol.Requests{FindSelf: bootstrapAcceptContacts}, &bootstrapFindSelf{})
 }
 
 // SendChatAll sends a text message to all peers

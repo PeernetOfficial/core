@@ -161,7 +161,7 @@ func TestBootstrapFindSelf(t *testing.T) {
 	backend.Filters.MessageOutAnnouncement = func(receiverPublicKey ed25519.PublicKey, peer *PeerInfo, packet *protocol.PacketRaw, requests *protocol.Requests) {
 		mutex.Lock()
 		defer mutex.Unlock()
-		findSelf[publicKey2Array(receiverPublicKey)] = append(findSelf[publicKey2Array(receiverPublicKey)], requests != nil && requests.FindSelf)
+		findSelf[publicKey2Array(receiverPublicKey)] = append(findSelf[publicKey2Array(receiverPublicKey)], requests != nil && requests.FindSelf == bootstrapAcceptContacts)
 	}
 	backend.Filters.PacketOut = func(packet *protocol.PacketRaw, receiverPublicKey ed25519.PublicKey, connection *Connection) {
 		mutex.Lock()
@@ -216,5 +216,22 @@ func TestBootstrapFindSelf(t *testing.T) {
 
 	if announcements, _ := sent(furtherPublicKey); len(announcements) != 0 {
 		t.Errorf("peer reported by the reported peer: %d Announcements sent, expected none", len(announcements))
+	}
+}
+
+// TestLocalDiscoveryFindSelf checks that the Announcement that answers a Local Discovery message carries A_FIND_SELF with the limit of contacts that are accepted from the answer.
+func TestLocalDiscoveryFindSelf(t *testing.T) {
+	backend, network := testBackendLoopback(t)
+
+	var out []*protocol.Requests
+	backend.Filters.MessageOutAnnouncement = func(receiverPublicKey ed25519.PublicKey, peer *PeerInfo, packet *protocol.PacketRaw, requests *protocol.Requests) {
+		out = append(out, requests)
+	}
+
+	peer, _, _ := testPeerSocket(t, backend, network)
+	peer.cmdLocalDiscovery(nil, nil)
+
+	if len(out) != 1 || out[0] == nil || out[0].FindSelf != bootstrapAcceptContacts || bootstrapAcceptContacts != 5 || len(out[0].FindPeer) != 0 || len(out[0].FindBlockchain) != 0 || len(out[0].StoreBlockchain) != 0 {
+		t.Fatalf("%d Announcements, requests %+v", len(out), out)
 	}
 }

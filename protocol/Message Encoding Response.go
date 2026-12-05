@@ -35,8 +35,8 @@ type ResponseRecord struct {
 	Type    uint8         // ResponseX
 	Key     []byte        // Requested key. nil for A_RESPONSE_SELF.
 	Storing []StoringPeer // B_RESPONSE_BLOCKCHAIN: peers that store the blockchain
-	Closest []PeerRecord  // Peers close to the key (to the sender for A_RESPONSE_SELF)
-	IsLast  bool          // Bit 7 of the first peer record count: no more results follow for the key. A key with no peer records and IsLast was not found.
+	Closest []PeerRecord  // A_RESPONSE_SELF, A_RESPONSE_PEER: peers close to the key (to the sender for A_RESPONSE_SELF)
+	IsLast  bool          // Bit 7 of the peer record count: no more results follow for the key. A key with no peer records and IsLast was not found.
 }
 
 // StoringPeer is a peer that stores the requested blockchain: its peer record and the fields of its blockchain record.
@@ -90,10 +90,10 @@ const storingBlockchainInfoSize = 84
 // A packet of that payload size is 1232 bytes, the size a packet should not exceed.
 const responsePayloadTarget = internetSafeMTU - PacketLengthMin
 
-// peerCountLastFlag is bit 7 of the first peer record count: the last result for the key.
+// peerCountLastFlag is bit 7 of the peer record count: the last result for the key.
 const peerCountLastFlag = 0x80
 
-// peerCountMax is the maximum count of peer records in one list of a response record (7 bits).
+// peerCountMax is the maximum count of peer records of a response record (7 bits).
 const peerCountMax = 0x7F
 
 // Size returns the encoded size of the peer record in bytes. It follows from the count of addresses.
@@ -144,13 +144,7 @@ func DecodeResponse(msg *MessageRaw) (result *MessageResponse, err error) {
 			data = data[1:]
 
 			if raw.Type == ResponseBBlockchain {
-				// count is the storing peers, followed by the count of closest peers
-				if len(data) < 1 {
-					return nil, errors.New("response: record too short for count")
-				}
-				countClosest := int(data[0] & peerCountMax)
-				data = data[1:]
-
+				// The peer records are storing peer records.
 				for n := 0; n < count; n++ {
 					storing := StoringPeer{}
 					size, err := decodePeerRecord(data, &storing.PeerRecord)
@@ -170,19 +164,17 @@ func DecodeResponse(msg *MessageRaw) (result *MessageResponse, err error) {
 
 					record.Storing = append(record.Storing, storing)
 				}
+			} else {
+				for n := 0; n < count; n++ {
+					peer := PeerRecord{}
+					size, err := decodePeerRecord(data, &peer)
+					if err != nil {
+						return nil, err
+					}
+					data = data[size:]
 
-				count = countClosest
-			}
-
-			for n := 0; n < count; n++ {
-				peer := PeerRecord{}
-				size, err := decodePeerRecord(data, &peer)
-				if err != nil {
-					return nil, err
+					record.Closest = append(record.Closest, peer)
 				}
-				data = data[size:]
-
-				record.Closest = append(record.Closest, peer)
 			}
 
 			// Data after the counted peer records is ignored.
@@ -303,7 +295,12 @@ func encodeResponseRecord(record *ResponseRecord) (data []byte, err error) {
 			return nil, errors.New("too many peer records")
 		}
 
-		// The first count carries the last result flag. In B_RESPONSE_BLOCKCHAIN it is the count of storing peers, followed by the count of closest peers.
+		// B_RESPONSE_BLOCKCHAIN carries storing peers, the other records closest peers.
+		if record.Type == ResponseBBlockchain && len(record.Closest) > 0 || record.Type != ResponseBBlockchain && len(record.Storing) > 0 {
+			return nil, errors.New("peer records of another response record type")
+		}
+
+		// The count carries the last result flag. In B_RESPONSE_BLOCKCHAIN it is the count of storing peers.
 		countField := byte(len(record.Closest))
 		if record.Type == ResponseBBlockchain {
 			countField = byte(len(record.Storing))
@@ -314,8 +311,6 @@ func encodeResponseRecord(record *ResponseRecord) (data []byte, err error) {
 		data = append(data, countField)
 
 		if record.Type == ResponseBBlockchain {
-			data = append(data, byte(len(record.Closest)))
-
 			for n := range record.Storing {
 				if data, err = encodePeerRecord(data, &record.Storing[n].PeerRecord); err != nil {
 					return nil, err
