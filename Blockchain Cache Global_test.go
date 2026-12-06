@@ -12,6 +12,7 @@ import (
 	"crypto/rand"
 	mathrand "math/rand"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 	"uuid"
@@ -102,6 +103,7 @@ func TestBlockchainCacheHeight(t *testing.T) {
 	cache := testBlockchainCache(t, backend)
 	peer := testConnect(backend, network, owner, networkOwner)
 	testCacheKeep(t, cache, owner.peerPublicKey)
+	sent := testGetBlockSent(backend)
 
 	// update reports the version and height to the cache and checks the copy after it.
 	update := func(name string, reportVersion, reportHeight, expectVersion, expectHeight uint64) {
@@ -113,8 +115,11 @@ func TestBlockchainCacheHeight(t *testing.T) {
 		testCacheExpect(t, name, cache, owner, expectVersion, expectHeight)
 	}
 
-	// The owner reports 2 blocks more than it sends.
+	// The owner reports 2 blocks more than it sends. The download ends at the request that is not answered in full.
 	update("owner reports more blocks than it sends", 0, height+2, 0, height)
+	if requested := sent(); !slices.Equal(requested, testRanges(0, height+2)) {
+		t.Fatalf("owner reports more blocks than it sends: blocks %v requested, expected one request for all blocks", requested)
+	}
 
 	// The 2 blocks are available now.
 	testBlockchainAppend(t, owner, 2)
@@ -540,8 +545,10 @@ func TestBlockchainCacheKeepReported(t *testing.T) {
 
 	// A blockchain of another peer is kept for a reason of its own.
 	other, _, _ := ed25519.GenerateKey(rand.Reader)
-	if cache.isKept(other) || !cache.isKept(owner.peerPublicKey) {
-		t.Fatalf("kept: other blockchain %t, blockchain of the owner %t", cache.isKept(other), cache.isKept(owner.peerPublicKey))
+	keptOther, _ := cache.isKept(other)
+	keptOwner, copyOwner := cache.isKept(owner.peerPublicKey)
+	if keptOther || !keptOwner || !copyOwner {
+		t.Fatalf("kept: other blockchain %t, blockchain of the owner %t, for its copy %t", keptOther, keptOwner, copyOwner)
 	}
 }
 
@@ -817,4 +824,432 @@ func TestBlockchainCacheDownloads(t *testing.T) {
 	peer.remoteBlockchainUpdate(true)
 	testCacheWait(t, "max count of 0", peer, 10*time.Second)
 	testCacheExpect(t, "max count of 0", cache, owner, 0, 3)
+}
+
+// testBlockRaw returns the block of the blockchain of the backend.
+func testBlockRaw(t *testing.T, backend *Backend, number uint64) (raw []byte) {
+	t.Helper()
+
+	raw, status, err := backend.UserBlockchain.GetBlockRaw(number)
+	if err != nil || status != blockchain.StatusOK {
+		t.Fatalf("reading block %d: status %d (%v)", number, status, err)
+	}
+
+	return raw
+}
+
+// testCacheBlocks checks the blocks that the cache stores of the blockchain of the owner: the version, the block ranges, their count, the height and the size in the header,
+// and that each block stored is the block of the owner. Without a block range the cache stores nothing of the blockchain.
+func testCacheBlocks(t *testing.T, name string, cache *BlockchainCache, owner *Backend, version uint64, ranges ...protocol.BlockRange) {
+	t.Helper()
+
+	header, found, err := cache.Store.ReadBlockchainHeader(owner.peerPublicKey)
+	if err != nil {
+		t.Fatalf("%s: reading the header: %v", name, err)
+	} else if len(ranges) == 0 {
+		if found {
+			t.Fatalf("%s: the cache stores the blocks %v of version %d, expected nothing", name, header.Blocks, header.Version)
+		}
+		return
+	} else if !found {
+		t.Fatalf("%s: the cache stores nothing, expected the blocks %v of version %d", name, ranges, version)
+	} else if header.Version != version || !slices.Equal(header.Blocks, ranges) {
+		t.Fatalf("%s: the cache stores the blocks %v of version %d, expected %v of version %d", name, header.Blocks, header.Version, ranges, version)
+	}
+
+	count, size, height := uint64(0), uint64(0), uint64(0)
+	for _, blocks := range ranges {
+		for number := blocks.Offset; number < blocks.Offset+blocks.Limit; number++ {
+			raw, found := cache.Store.ReadBlock(owner.peerPublicKey, version, number)
+			if !found || !bytes.Equal(raw, testBlockRaw(t, owner, number)) {
+				t.Fatalf("%s: block %d found %t in the cache, or it differs from the block of the owner", name, number, found)
+			}
+			size += uint64(len(raw))
+		}
+		count += blocks.Limit
+	}
+	if ranges[0].Offset == 0 {
+		height = ranges[0].Limit
+	}
+
+	if header.Count != count || header.Height != height || header.Size != size {
+		t.Fatalf("%s: header with the count %d, height %d, size %d, expected %d, %d, %d", name, header.Count, header.Height, header.Size, count, height, size)
+	}
+}
+
+// testGetBlockSent records the block ranges of the Get Block requests that the backend sends. The function returned returns them and starts anew.
+func testGetBlockSent(backend *Backend) (sent func() []protocol.BlockRange) {
+	var mutex sync.Mutex
+	var requested []protocol.BlockRange
+
+	backend.Filters.PacketOut = func(packet *protocol.PacketRaw, receiverPublicKey ed25519.PublicKey, connection *Connection) {
+		if packet.Command != protocol.CommandGetBlock {
+			return
+		}
+
+		if msg, err := protocol.DecodeGetBlock(&protocol.MessageRaw{PacketRaw: *packet}); err == nil && msg.Control == protocol.GetBlockControlRequestStart {
+			mutex.Lock()
+			requested = append(requested, msg.TargetBlocks...)
+			mutex.Unlock()
+		}
+	}
+
+	return func() []protocol.BlockRange {
+		mutex.Lock()
+		defer mutex.Unlock()
+
+		result := requested
+		requested = nil
+
+		return result
+	}
+}
+
+// TestBlockchainCacheStoreBlock checks that the blockchain cache stores single blocks of a blockchain while a reason is set for it, in any order, and indexes them for search.
+// The peer reports the count of the blocks stored, with COMPLETE_BLOCKS if they are the blocks 0 to count-1. A block is stored while the blocks stored of the blockchain and the cache
+// have room for a block of the maximum size. A block of a higher version replaces the blocks stored, and a block of a lower version is refused.
+func TestBlockchainCacheStoreBlock(t *testing.T) {
+	backend := testListingBackend(t, 0)
+	owner := testListingBackend(t, 3)
+	other := testListingBackend(t, 2)
+	cache := testBlockchainCache(t, backend)
+	backend.SearchIndex = &search.SearchIndexStore{Database: store.NewMemoryStore()}
+	publicKey := owner.peerPublicKey
+
+	// Block 3 of the owner holds a file. Blocks 4 and 5 follow it.
+	file := blockchain.BlockRecordFile{Hash: protocol.HashData([]byte("test")), MerkleRootHash: protocol.HashData([]byte("test")), ID: uuid.New(), Size: 4, Tags: []blockchain.BlockRecordFileTag{blockchain.TagFromText(blockchain.TagName, "storeblock.txt")}}
+	if _, _, status := owner.UserBlockchain.AddFiles([]blockchain.BlockRecordFile{file}); status != blockchain.StatusOK {
+		t.Fatalf("adding the file: status %d", status)
+	}
+	testBlockchainAppend(t, owner, 2)
+	searchCount := func() int { return len(backend.SearchIndex.Search("storeblock")) }
+
+	var blocks [6][]byte
+	for n := range blocks {
+		blocks[n] = testBlockRaw(t, owner, uint64(n))
+	}
+
+	// expect checks the blocks that the cache stores, and what the peer reports and serves of the blockchain.
+	expect := func(name string, version uint64, flags uint8, ranges ...protocol.BlockRange) {
+		t.Helper()
+
+		testCacheBlocks(t, name, cache, owner, version, ranges...)
+
+		count := uint64(0)
+		for _, blocks := range ranges {
+			count += blocks.Limit
+		}
+
+		versionStored, countStored, flagsStored, found := backend.storedBlockchain(publicKey)
+		if found != (count > 0) || found && (versionStored != version || countStored != count || flagsStored != flags) {
+			t.Fatalf("%s: the peer reports found %t, version %d, count %d, flags %#x, expected version %d, count %d, flags %#x", name, found, versionStored, countStored, flagsStored, version, count, flags)
+		}
+
+		if stored, _ := backend.storedBlocks(publicKey, version); !slices.Equal(stored, ranges) {
+			t.Fatalf("%s: the peer serves the blocks %v, expected %v", name, stored, ranges)
+		}
+
+		if cache.sizeReserved != 0 {
+			t.Fatalf("%s: %d bytes are reserved in the cache", name, cache.sizeReserved)
+		}
+	}
+
+	store := func(name string, raw []byte) {
+		t.Helper()
+
+		if err := cache.StoreBlock(publicKey, raw); err != nil {
+			t.Fatalf("%s: not stored: %v", name, err)
+		}
+	}
+
+	refuse := func(name string, raw []byte) {
+		t.Helper()
+
+		if err := cache.StoreBlock(publicKey, raw); err == nil {
+			t.Fatalf("%s: block stored", name)
+		}
+	}
+
+	// Without a reason no block is stored. A reason that has ended is none.
+	refuse("no reason", blocks[3])
+
+	if err := cache.Store.WriteReasons(publicKey, map[uint8]blockchain.MultiReason{testReason: {Since: time.Now().Add(-2 * time.Hour), Until: time.Now().Add(-time.Hour)}}); err != nil {
+		t.Fatal(err)
+	}
+	refuse("reason that has ended", blocks[3])
+	expect("no reason", 0, 0)
+
+	// A reason that keeps the blocks stored.
+	if err := cache.KeepBlocks(publicKey, testReason, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	} else if isKept, isCopy := cache.isKept(publicKey); !isKept || isCopy {
+		t.Fatalf("reason that keeps the blocks stored: kept %t, for the copy %t", isKept, isCopy)
+	}
+
+	store("block 3", blocks[3])
+	expect("block 3", 0, 0, testRanges(3, 1)...)
+
+	if count := searchCount(); count != 1 {
+		t.Fatalf("block 3: %d search results for its file, expected 1", count)
+	}
+	if _, read := backend.storedBlocks(publicKey, 0); read == nil {
+		t.Fatalf("block 3: the peer serves no block")
+	} else if raw, found := read(3); !found || !bytes.Equal(raw, blocks[3]) {
+		t.Fatalf("block 3: served block found %t, or it differs", found)
+	} else if _, found := read(0); found {
+		t.Fatalf("block 3: block 0 is served")
+	}
+
+	refuse("block stored a second time", blocks[3])
+	refuse("block of another owner", testBlockRaw(t, other, 1))
+	refuse("data that is not a block", make([]byte, 200))
+	expect("blocks refused", 0, 0, testRanges(3, 1)...)
+
+	// A block is stored while the blocks stored of the blockchain have room for a block of the maximum size, and while the cache has.
+	cache.MaxBlockchainSize = uint64(len(blocks[3])) + blockchain.MaxBlockSize - 1
+	refuse("blocks of the blockchain without room for a block of the maximum size", blocks[5])
+	cache.MaxBlockchainSize++
+	store("blocks of the blockchain with room for a block of the maximum size", blocks[5])
+	cache.MaxBlockchainSize = testCacheMaxBlockchainSize
+	expect("block 5", 0, 0, testRanges(3, 1, 5, 1)...)
+
+	cache.MaxSize = cache.Store.Size() + blockchain.MaxBlockSize - 1
+	refuse("cache without room for a block of the maximum size", blocks[0])
+	cache.MaxSize++
+	store("cache with room for a block of the maximum size", blocks[0])
+	cache.MaxSize = 0
+	expect("block 0", 0, 0, testRanges(0, 1, 3, 1, 5, 1)...)
+
+	store("block 2", blocks[2])
+	store("block 1", blocks[1])
+	expect("blocks 0 to 3 and block 5", 0, 0, testRanges(0, 4, 5, 1)...)
+
+	// The blocks stored are the blocks 0 to count-1.
+	store("block 4", blocks[4])
+	expect("all blocks", 0, protocol.BlockchainFlagCompleteBlocks, testRanges(0, 6)...)
+
+	// A block of a higher version replaces the blocks stored. A block of a lower version is refused.
+	owner.UserBlockchain.DeleteBlockchain()
+	testBlockchainAppend(t, owner, 3)
+
+	store("block of a higher version", testBlockRaw(t, owner, 2))
+	expect("block of a higher version", 1, 0, testRanges(2, 1)...)
+
+	if count := searchCount(); count != 0 {
+		t.Fatalf("block of a higher version: %d search results for the file of the version before", count)
+	}
+	for n := range blocks {
+		if _, found := cache.Store.ReadBlock(publicKey, 0, uint64(n)); found {
+			t.Fatalf("block of a higher version: block %d of the version before is stored", n)
+		}
+	}
+
+	refuse("block of a lower version", blocks[3])
+	expect("block of a lower version", 1, 0, testRanges(2, 1)...)
+
+	// The reason has ended: the blocks are deleted.
+	cache.expire(time.Now().Add(2 * time.Hour))
+	expect("reason ended", 0, 0)
+	refuse("block after the reason ended", testBlockRaw(t, owner, 2))
+}
+
+// TestBlockchainCacheKeepBlocks checks the two kinds of reason, through the packet workers of three backends on the loopback address.
+// A reason that keeps the blocks stored starts no download: the cache stores the blocks that are handed to it, and another peer is served those blocks and is told which ones they are.
+// A reason that asks for the copy downloads the blocks that are not stored.
+func TestBlockchainCacheKeepBlocks(t *testing.T) {
+	testRootPeers(t)
+
+	height := uint64(6 + mathrand.Intn(4))
+	single := 1 + uint64(mathrand.Intn(int(height)-2))
+	t.Logf("blockchain of %d blocks, block %d is stored on its own", height, single)
+
+	owner, networkOwner := testBackendLive(t, int(height))
+	backend, network := testBackendLive(t, 0)
+	requester, networkRequester := testBackendLive(t, 0)
+
+	cache := testBlockchainCache(t, backend)
+	peerOwner := testConnect(backend, network, owner, networkOwner)
+	peer := testConnect(requester, networkRequester, backend, network)
+	publicKey := owner.peerPublicKey
+	sent := testGetBlockSent(backend)
+
+	// report passes a message of the owner that reports its blockchain and waits for the update. It returns the block ranges that were requested from the owner.
+	report := func(name string, version, reportHeight uint64) []protocol.BlockRange {
+		t.Helper()
+
+		sent()
+		peerOwner.BlockchainVersion, peerOwner.BlockchainHeight = version, reportHeight
+		peerOwner.remoteBlockchainUpdate(true)
+		testCacheWait(t, name, peerOwner, 10*time.Second)
+
+		return sent()
+	}
+
+	// fetch requests the single block from the owner and hands it to the cache.
+	fetch := func(name string) {
+		t.Helper()
+
+		blocks, err := testBlockRequest(t, name, peerOwner, publicKey, 0, protocol.BlockRange{Offset: single, Limit: 1}, 10*time.Second)
+		if err != nil || len(blocks) != 1 {
+			t.Fatalf("%s: %d blocks received (%v)", name, len(blocks), err)
+		} else if err := cache.StoreBlock(publicKey, blocks[0]); err != nil {
+			t.Fatalf("%s: not stored: %v", name, err)
+		}
+
+		testCacheBlocks(t, name, cache, owner, 0, testRanges(single, 1)...)
+	}
+
+	// A reason that keeps the blocks stored: the blockchain is not downloaded.
+	if err := cache.KeepBlocks(publicKey, testReason, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if requested := report("reason that keeps the blocks stored", 0, height); len(requested) != 0 {
+		t.Fatalf("reason that keeps the blocks stored: blocks %v requested", requested)
+	}
+	testCacheBlocks(t, "reason that keeps the blocks stored", cache, owner, 0)
+
+	fetch("single block")
+
+	if requested := report("single block stored", 0, height); len(requested) != 0 {
+		t.Fatalf("single block stored: blocks %v requested", requested)
+	}
+	testCacheBlocks(t, "single block stored, blockchain reported", cache, owner, 0, testRanges(single, 1)...)
+
+	// Another peer requests blocks: the single block is served.
+	blocks, err := testBlockRequest(t, "all blocks requested", peer, publicKey, 0, protocol.BlockRange{Offset: 0, Limit: height}, 10*time.Second)
+	if err != nil || len(blocks) != 1 || !bytes.Equal(blocks[0], testBlockRaw(t, owner, single)) {
+		t.Fatalf("all blocks requested: %d blocks received (%v), expected block %d", len(blocks), err, single)
+	}
+	if _, err := testBlockRequest(t, "blocks before the single block requested", peer, publicKey, 0, protocol.BlockRange{Offset: 0, Limit: single}, 10*time.Second); err != errTransferNotAvailable {
+		t.Fatalf("blocks before the single block requested: %v, expected %v", err, errTransferNotAvailable)
+	}
+	if _, err := testBlockRequest(t, "other version requested", peer, publicKey, 1, protocol.BlockRange{Offset: single, Limit: 1}, 10*time.Second); err != errTransferNotAvailable {
+		t.Fatalf("other version requested: %v, expected %v", err, errTransferNotAvailable)
+	}
+
+	testWait(t, "request for stored data", 10*time.Second, func() {
+		version, stored, _, err := peer.SwarmRequestStored(publicKey, testRanges(0, height), nil)
+		if err != nil || version != 0 || !slices.Equal(stored, testRanges(single, 1)) {
+			t.Errorf("request for stored data: version %d, blocks %v (%v), expected block %d", version, stored, err, single)
+		}
+	})
+
+	if version, count, flags, found := backend.storedBlockchain(publicKey); !found || version != 0 || count != 1 || flags != 0 {
+		t.Fatalf("single block stored: the peer reports found %t, version %d, count %d, flags %#x", found, version, count, flags)
+	}
+
+	// The owner reports a height that the block stored is not below: the block is deleted.
+	if requested := report("height at the block stored", 0, single); len(requested) != 0 {
+		t.Fatalf("height at the block stored: blocks %v requested", requested)
+	}
+	testCacheBlocks(t, "height at the block stored", cache, owner, 0)
+
+	report("height above the block again", 0, height)
+	fetch("single block again")
+	sent()
+
+	// A reason that asks for the copy is set: the blocks that are not stored are downloaded at once.
+	if err := cache.Keep(publicKey, testReason+1, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	testCacheWait(t, "reason that asks for the copy", peerOwner, 10*time.Second)
+	testCacheExpect(t, "reason that asks for the copy", cache, owner, 0, height)
+
+	if requested := sent(); !slices.Equal(requested, testRanges(0, single, single+1, height-single-1)) {
+		t.Fatalf("reason that asks for the copy: blocks %v requested, expected the blocks before and after block %d", requested, single)
+	}
+	if version, count, flags, found := backend.storedBlockchain(publicKey); !found || version != 0 || count != height || flags != protocol.BlockchainFlagCompleteBlocks {
+		t.Fatalf("copy: the peer reports found %t, version %d, count %d, flags %#x", found, version, count, flags)
+	}
+
+	// The reason that asks for the copy ends. The blocks stay for the other reason, and no further block is downloaded.
+	if err := cache.Drop(publicKey, testReason+1); err != nil {
+		t.Fatal(err)
+	}
+	cache.expire(time.Now())
+	testCacheExpect(t, "reason that asks for the copy ended", cache, owner, 0, height)
+
+	testBlockchainAppend(t, owner, 2)
+	if requested := report("blockchain grows", 0, height+2); len(requested) != 0 {
+		t.Fatalf("blockchain grows: blocks %v requested", requested)
+	}
+	testCacheExpect(t, "blockchain grows", cache, owner, 0, height)
+
+	// A new version of the blockchain: the blocks stored are deleted.
+	owner.UserBlockchain.DeleteBlockchain()
+	testBlockchainAppend(t, owner, 2)
+	if requested := report("new version", 1, 2); len(requested) != 0 {
+		t.Fatalf("new version: blocks %v requested", requested)
+	}
+	testCacheBlocks(t, "new version", cache, owner, 1)
+}
+
+// TestBlockchainCacheDownloadGaps checks the download of a copy of which single blocks are stored: the blocks that are not stored are requested, range by range.
+// A block that does not match a block stored next to it is refused: the block stored stays, and the download ends at the block refused.
+func TestBlockchainCacheDownloadGaps(t *testing.T) {
+	testRootPeers(t)
+
+	backend, network := testBackendLive(t, 0)
+	owner1, networkOwner1 := testBackendLive(t, 8)
+	owner2, networkOwner2 := testBackendLive(t, 8)
+	cache := testBlockchainCache(t, backend)
+	peer1 := testConnect(backend, network, owner1, networkOwner1)
+	peer2 := testConnect(backend, network, owner2, networkOwner2)
+	sent := testGetBlockSent(backend)
+
+	peer1.BlockchainVersion, peer1.BlockchainHeight = 0, 8
+	peer2.BlockchainVersion, peer2.BlockchainHeight = 0, 8
+
+	// download stores the blocks in the cache, sets a reason that asks for the copy and waits for the download.
+	download := func(name string, peer *PeerInfo, blocks ...[]byte) {
+		t.Helper()
+
+		header := blockchain.NewBlockchainHeader(peer.PublicKey, 0)
+		for _, raw := range blocks {
+			if _, err := cache.Store.IngestBlock(header, raw); err != nil {
+				t.Fatalf("%s: block not stored: %v", name, err)
+			}
+		}
+
+		testCacheKeep(t, cache, peer.PublicKey)
+		testCacheWait(t, name, peer, 10*time.Second)
+	}
+
+	// Blocks 2 and 5 are stored.
+	download("blocks 2 and 5 stored", peer1, testBlockRaw(t, owner1, 2), testBlockRaw(t, owner1, 5))
+	testCacheExpect(t, "blocks 2 and 5 stored", cache, owner1, 0, 8)
+
+	if requested := sent(); !slices.Equal(requested, testRanges(0, 2, 3, 2, 6, 2)) {
+		t.Fatalf("blocks 2 and 5 stored: blocks %v requested, expected the blocks 0 to 1, 3 to 4 and 6 to 7", requested)
+	}
+
+	// A block 3 that its owner signed with another hash of the block before it is stored. Block 2 of the owner is refused, and the download ends at it.
+	altered := bytes.Clone(testBlockRaw(t, owner2, 3))
+	altered[64] ^= 0xff
+	copy(altered[0:64], ed25519.Sign(owner2.peerPrivateKey, altered[64:]))
+
+	download("block 3 with another hash of the block before it", peer2, altered)
+
+	expect := func(name string) {
+		t.Helper()
+
+		header, found, err := cache.Store.ReadBlockchainHeader(owner2.peerPublicKey)
+		if err != nil || !found || !slices.Equal(header.Blocks, testRanges(0, 2, 3, 1)) || header.Height != 2 || header.Count != 3 {
+			t.Fatalf("%s: header found %t (%v) with the blocks %v, expected blocks 0, 1 and 3", name, found, err, header.Blocks)
+		} else if raw, found := cache.Store.ReadBlock(owner2.peerPublicKey, 0, 3); !found || !bytes.Equal(raw, altered) {
+			t.Fatalf("%s: block 3 found %t, or it differs from the block stored first", name, found)
+		}
+	}
+
+	expect("block 3 with another hash of the block before it")
+	if requested := sent(); !slices.Equal(requested, testRanges(0, 3)) {
+		t.Fatalf("block 3 with another hash of the block before it: blocks %v requested, expected the blocks 0 to 2", requested)
+	}
+
+	// The next update requests block 2 again.
+	cache.SeenBlockchainVersion(peer2)
+	expect("next update")
+	if requested := sent(); !slices.Equal(requested, testRanges(2, 1)) {
+		t.Fatalf("next update: blocks %v requested, expected block 2", requested)
+	}
 }
