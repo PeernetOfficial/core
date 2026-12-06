@@ -3,7 +3,7 @@ File Name:  Command Swarm.go
 Copyright:  2026 Kleissner Ventures Ltd
 Author:     Peter Kleissner
 
-The Swarm message (whitepaper § Swarm): a peer joins and leaves the swarm of a blockchain with it.
+The Swarm message (whitepaper § Swarm): a peer joins and leaves the swarm of a blockchain with it, and requests which blocks and files another peer stores.
 */
 
 package core
@@ -26,5 +26,11 @@ func (peer *PeerInfo) cmdSwarm(msg *protocol.MessageSwarm, connection *Connectio
 	case protocol.SwarmControlLeave:
 		// The sender no longer stores data of the blockchain: its listing is removed. A Leave does not trigger a response.
 		peer.listingRemove(msg.BlockchainPublicKey, msg.LeaveTime)
+
+	case protocol.SwarmControlRequestStored:
+		peer.cmdSwarmRequestStored(msg)
+
+	case protocol.SwarmControlStored, protocol.SwarmControlNotAvailable:
+		peer.cmdSwarmAnswer(msg)
 	}
 }
