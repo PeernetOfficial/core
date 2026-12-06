@@ -3,7 +3,7 @@ File Name:  Command Relay.go
 Copyright:  2026 Kleissner Ventures Ltd
 Author:     Peter Kleissner
 
-A Relay message carries an Announcement, a Response, a Get Block or a Transfer message, or a lite packet between 2 peers that cannot establish a direct connection.
+A Relay message carries an Announcement, a Response, a Get Block, a Transfer or a Swarm message, or a lite packet between 2 peers that cannot establish a direct connection.
 The relay sets the FORWARDED flag in the message it forwards. A peer that receives a Relay message with the flag is the end receiver. Otherwise it is the relay.
 
 For now the 2 peers keep no state about each other: a peer that is reached via a relay is not added to the peer list and the routing table, and it is not pinged.
@@ -56,7 +56,8 @@ func (peer *PeerInfo) cmdRelayForward(msg *protocol.MessageRelay) {
 
 // cmdRelayReceive handles the packet embedded in a relay message for this peer. peer is the relay that sent the message, the peer named in the message the original sender.
 // The embedded packet is encrypted for self, with the Peer ID of the relay followed by the command number of the Relay message as additional authenticated data.
-// It must be an Announcement, a Response, a Get Block or a Transfer message. It is processed as if it were sent from the original sender directly.
+// It must be an Announcement, a Response, a Get Block, a Transfer or a Swarm message. It is processed as if it were sent from the original sender directly;
+// a Join or a Leave of a Swarm message is ignored.
 // The FILE flag of the message is set for a Transfer message and not set for any other; the message is dropped otherwise.
 // With the LITE flag the embedded packet is a lite packet, see cmdRelayReceiveLite.
 // The original sender is a virtual peer that is reached via the relay: a message and the lite packets of a transfer are sent to it in relay messages to the relay, see sendRelay.
@@ -125,6 +126,13 @@ func (peer *PeerInfo) cmdRelayReceive(msg *protocol.MessageRelay) {
 	case protocol.CommandTransfer:
 		if transfer, _ := protocol.DecodeTransfer(raw); transfer != nil {
 			peerV.cmdTransfer(transfer, nil)
+		}
+
+	case protocol.CommandSwarm:
+		if swarm, _ := protocol.DecodeSwarm(raw); swarm != nil {
+			peer.Backend.Filters.MessageIn(peerV, raw, swarm)
+
+			peerV.cmdSwarm(swarm, nil)
 		}
 	}
 }

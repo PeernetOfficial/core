@@ -75,12 +75,18 @@ func (backend *Backend) swarmStored(blockchainPublicKey ed25519.PublicKey, block
 }
 
 // swarmPayloadMax returns the max size of the payload of a Swarm message to the peer whose packet does not exceed 1232 bytes.
+// To a peer that is reached via a relay the packet is the one of the Relay message that carries it.
 func (peer *PeerInfo) swarmPayloadMax() int {
+	if peer.relayPeer != nil {
+		return protocol.SwarmPayloadMaxRelay
+	}
+
 	return protocol.SwarmPayloadMax
 }
 
 // cmdSwarmRequestStored answers a request for stored data with what the peer stores of it, or with Not available if it stores no data of the blockchain.
 // The answer is one packet of at most 1232 bytes: an answer that does not fit ends early and sets MORE. It has the sequence of the request.
+// The answer to a request that arrived in a Relay message is sent in a Relay message to that relay.
 func (peer *PeerInfo) cmdSwarmRequestStored(msg *protocol.MessageSwarm) {
 	var packetRaw []byte
 	var err error
@@ -120,8 +126,15 @@ func (peer *PeerInfo) swarmRequest(blockchainPublicKey ed25519.PublicKey, blocks
 		return nil, 0, 0, err
 	}
 
+	// A virtual peer has no count of sequences that is shared by the requests to that peer: its sequence is a random one.
 	answers := make(chan *protocol.MessageSwarm, 1)
-	sequence := peer.Backend.networks.Sequences.NewSequence(peer.PublicKey, &peer.messageSequence, answers)
+
+	var sequence *protocol.SequenceExpiry
+	if peer.isVirtual {
+		sequence = peer.Backend.networks.Sequences.ArbitrarySequence(peer.PublicKey, answers)
+	} else {
+		sequence = peer.Backend.networks.Sequences.NewSequence(peer.PublicKey, &peer.messageSequence, answers)
+	}
 
 	if err = peer.sendSwarm(packetRaw, sequence.SequenceNumber); err != nil {
 		return nil, 0, 0, err

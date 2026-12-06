@@ -622,3 +622,58 @@ func testHashesCore(count int) (hashes [][]byte) {
 	}
 	return hashes
 }
+
+// TestSwarmRequestStoredVirtual checks two requests for stored data that run at the same time to a peer that is reached via a relay, sent through two virtual peers of it:
+// their sequences differ, and each request receives its own answer.
+func TestSwarmRequestStoredVirtual(t *testing.T) {
+	backend, network := testBackendLoopback(t)
+	server := testSwarmServerNew(t, backend, network)
+	relay := server.peer
+	key, _, _ := ed25519.GenerateKey(rand.Reader)
+	target, _, _ := ed25519.GenerateKey(rand.Reader)
+
+	virtual1 := &PeerInfo{Backend: backend, PublicKey: target, isVirtual: true, relayPeer: relay}
+	virtual2 := &PeerInfo{Backend: backend, PublicKey: target, isVirtual: true, relayPeer: relay}
+	server.peer = virtual1
+
+	// Both requests are answered once the second one arrived, the first one first. The version of an answer is the block number that its request names.
+	server.answer = func(number int, request *protocol.MessageSwarm) []byte {
+		if number == 0 {
+			return nil
+		}
+
+		server.Lock()
+		first := server.requests[0]
+		server.Unlock()
+
+		go func() {
+			for _, request := range []*protocol.MessageSwarm{first, request} {
+				payload, _, _, _ := protocol.EncodeSwarmStored(key, &protocol.SwarmStored{Version: request.RequestBlocks[0].Offset, Blocks: request.RequestBlocks}, protocol.SwarmPayloadMaxRelay)
+				server.send(payload, request.Sequence)
+			}
+		}()
+
+		return nil
+	}
+
+	var wait sync.WaitGroup
+	for n, virtual := range []*PeerInfo{virtual1, virtual2} {
+		wait.Add(1)
+
+		go func() {
+			defer wait.Done()
+
+			block := uint64(100 + n)
+			version, blocksStored, _, err := virtual.SwarmRequestStored(key, testRanges(block, 1), nil)
+			if err != nil || version != block || !slices.Equal(blocksStored, testRanges(block, 1)) {
+				t.Errorf("request for block %d: version %d with the blocks %v: %v", block, version, blocksStored, err)
+			}
+		}()
+	}
+
+	testWait(t, "two requests", 20*time.Second, wait.Wait)
+
+	if len(server.requests) != 2 || server.requests[0].Sequence == server.requests[1].Sequence {
+		t.Errorf("%d requests, or both with the sequence %d", len(server.requests), server.requests[0].Sequence)
+	}
+}

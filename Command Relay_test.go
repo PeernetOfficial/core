@@ -524,6 +524,26 @@ func TestSendRelay(t *testing.T) {
 		}
 	}
 
+	// A Swarm message with every control. The Relay message has no flag.
+	record := protocol.BlockchainRecordSign(backend.peerPrivateKey, keyPeer, 1, 2, 0, uint32(time.Now().Unix()))
+	join, _ := protocol.EncodeSwarmJoin(&record)
+	leave, _ := protocol.EncodeSwarmLeave(keyPeer, 5)
+	request, _, _, _ := protocol.EncodeSwarmRequestStored(keyPeer, []protocol.BlockRange{{Offset: 0, Limit: 1}}, nil, protocol.SwarmPayloadMaxRelay)
+	stored, _, _, _ := protocol.EncodeSwarmStored(keyPeer, &protocol.SwarmStored{Version: 1}, protocol.SwarmPayloadMaxRelay)
+	notAvailable, _ := protocol.EncodeSwarmNotAvailable(keyPeer)
+
+	for control, payload := range [][]byte{join, leave, request, stored, notAvailable} {
+		if err := virtual.sendSwarm(payload, 300+uint32(control)); err != nil {
+			t.Fatalf("Swarm message with control %d: %v", control, err)
+		} else if len(out.relays) != 1 || out.relays[0].Flags != 0 {
+			t.Fatalf("Swarm message with control %d: %d Relay messages sent, expected 1 without a flag", control, len(out.relays))
+		}
+		decoded := embedded("Swarm")
+		if msg, err := protocol.DecodeSwarm(&protocol.MessageRaw{PacketRaw: *decoded}); err != nil || decoded.Command != 9 || decoded.Sequence != 300+uint32(control) || msg.Control != uint8(control) || !msg.BlockchainPublicKey.Equal(keyPeer) {
+			t.Errorf("Swarm message with control %d: embedded packet has command %d sequence %d: %v", control, decoded.Command, decoded.Sequence, err)
+		}
+	}
+
 	// Other messages are not sent via a relay.
 	virtual.Ping()
 	virtual.Chat("hello")

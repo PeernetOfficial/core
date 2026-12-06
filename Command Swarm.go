@@ -14,8 +14,12 @@ import (
 	"github.com/PeernetOfficial/core/protocol"
 )
 
-// cmdSwarm handles an incoming Swarm message.
+// cmdSwarm handles an incoming Swarm message. A Join or a Leave that arrives in a Relay message is ignored: its sender is a virtual peer.
 func (peer *PeerInfo) cmdSwarm(msg *protocol.MessageSwarm, connection *Connection) {
+	if peer.isVirtual && (msg.Control == protocol.SwarmControlJoin || msg.Control == protocol.SwarmControlLeave) {
+		return
+	}
+
 	switch msg.Control {
 	case protocol.SwarmControlJoin:
 		// The sender stores data of the blockchain: its blockchain record is kept as listing. A blockchain record that is not valid is ignored. A Join does not trigger a response.
