@@ -345,15 +345,20 @@ Offset  Size   Info
 0       1      Reason
 1       8      Date the reason was set
 9       8      Date the reason ends
+17      1      Flags. Bit 0: The reason asks for the copy of the blockchain. Without it, the reason keeps the blocks that are stored.
 
 */
 
-const multiReasonSize = 17
+const multiReasonSize = 18
+
+// multiReasonFlagCopy is the flag of a reason that asks for the copy of the blockchain.
+const multiReasonFlagCopy = 1 << 0
 
 // MultiReason is a reason for which a blockchain is kept in a multi store.
 type MultiReason struct {
 	Since time.Time // Date the reason was set
 	Until time.Time // Date the reason ends
+	Copy  bool      // Whether the reason asks for the copy of the blockchain: the blocks from block 0 on. A reason without it keeps the blocks that are stored.
 }
 
 func lookupKeyForReasons(publicKey ed25519.PublicKey) (key []byte) {
@@ -376,6 +381,7 @@ func (multi *MultiStore) ReadReasons(publicKey ed25519.PublicKey) (reasons map[u
 		reasons[buffer[0]] = MultiReason{
 			Since: time.Unix(int64(binary.LittleEndian.Uint64(buffer[1:9])), 0),
 			Until: time.Unix(int64(binary.LittleEndian.Uint64(buffer[9:17])), 0),
+			Copy:  buffer[17]&multiReasonFlagCopy != 0,
 		}
 	}
 
@@ -403,6 +409,12 @@ func (multi *MultiStore) WriteReasons(publicKey ed25519.PublicKey, reasons map[u
 		raw = append(raw, uint8(number))
 		raw = binary.LittleEndian.AppendUint64(raw, uint64(reason.Since.UTC().Unix()))
 		raw = binary.LittleEndian.AppendUint64(raw, uint64(reason.Until.UTC().Unix()))
+
+		var flags uint8
+		if reason.Copy {
+			flags |= multiReasonFlagCopy
+		}
+		raw = append(raw, flags)
 	}
 
 	return multi.Database.Set(lookupKeyForReasons(publicKey), raw)

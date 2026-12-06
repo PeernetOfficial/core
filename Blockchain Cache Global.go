@@ -23,8 +23,9 @@ const blockchainCacheRetry = 10 * time.Minute
 // blockchainCacheExpire is the interval at which the blockchain cache removes the reasons that have ended and deletes the copies that no reason is left for.
 const blockchainCacheExpire = time.Hour
 
-// The blockchain cache stores blockchains.
-// A copy of a blockchain is kept while a reason is set for it. The client sets the reasons, see Keep. A copy that no reason is left for is deleted.
+// The blockchain cache stores blocks of the blockchains of other peers. They may be any blocks of a blockchain.
+// The blocks of a blockchain are kept while a reason is set for it. The client sets the reasons: Keep asks for the copy of the blockchain, which the cache downloads from block 0 on,
+// and KeepBlocks keeps the blocks that are stored. The blocks of a blockchain that no reason is left for are deleted.
 type BlockchainCache struct {
 	BlockchainDirectory string // The directory for storing blockchains in a key-value store.
 	MaxBlockchainSize   uint64 // Max size of one cached blockchain in bytes.
@@ -79,9 +80,21 @@ func (backend *Backend) initBlockchainCache() {
 }
 
 // Keep sets a reason for which the blockchain is kept in the cache, until the given time. A reason is a number; its meaning is the client's.
+// The reason asks for the copy of the blockchain: the cache downloads its blocks from block 0 on from the owner, while the copy and the cache have room.
 // Setting a reason that has not ended changes the time it ends and leaves the time it was set.
-// If the blockchain was kept for no reason before and its owner is in the peer list, the copy is updated at once.
+// If no reason asked for the copy before and the owner of the blockchain is in the peer list, the copy is updated at once.
 func (cache *BlockchainCache) Keep(publicKey ed25519.PublicKey, reason uint8, until time.Time) (err error) {
+	return cache.keep(publicKey, reason, until, true)
+}
+
+// KeepBlocks sets a reason for which the blocks of the blockchain that are stored are kept in the cache, until the given time.
+// The reason starts no download. As with Keep, a reason is a number, and setting one that has not ended changes the time it ends and leaves the time it was set.
+func (cache *BlockchainCache) KeepBlocks(publicKey ed25519.PublicKey, reason uint8, until time.Time) (err error) {
+	return cache.keep(publicKey, reason, until, false)
+}
+
+// keep sets a reason for the blockchain until the given time. isCopy is whether the reason asks for the copy of the blockchain, see Keep; otherwise it keeps the blocks that are stored, see KeepBlocks.
+func (cache *BlockchainCache) keep(publicKey ed25519.PublicKey, reason uint8, until time.Time, isCopy bool) (err error) {
 	now := time.Now()
 
 	cache.reasonsMutex.Lock()
@@ -92,16 +105,16 @@ func (cache *BlockchainCache) Keep(publicKey ed25519.PublicKey, reason uint8, un
 		return err
 	}
 
-	kept := false
+	copyBefore := false
 	for _, existing := range reasons {
-		kept = kept || existing.Until.After(now)
+		copyBefore = copyBefore || existing.Copy && existing.Until.After(now)
 	}
 
 	since := now
 	if existing, ok := reasons[reason]; ok && existing.Until.After(now) {
 		since = existing.Since
 	}
-	reasons[reason] = blockchain.MultiReason{Since: since, Until: until}
+	reasons[reason] = blockchain.MultiReason{Since: since, Until: until, Copy: isCopy}
 
 	err = cache.Store.WriteReasons(publicKey, reasons)
 	cache.reasonsMutex.Unlock()
@@ -110,7 +123,7 @@ func (cache *BlockchainCache) Keep(publicKey ed25519.PublicKey, reason uint8, un
 		return err
 	}
 
-	if !kept && until.After(now) {
+	if isCopy && !copyBefore && until.After(now) {
 		if peer := cache.backend.PeerlistLookup(publicKey); peer != nil {
 			peer.blockchainCacheUpdate(true)
 		}
@@ -135,7 +148,7 @@ func (cache *BlockchainCache) Drop(publicKey ed25519.PublicKey, reason uint8) (e
 	if !ok || !existing.Until.After(now) {
 		return nil
 	}
-	reasons[reason] = blockchain.MultiReason{Since: existing.Since, Until: now}
+	reasons[reason] = blockchain.MultiReason{Since: existing.Since, Until: now, Copy: existing.Copy}
 
 	return cache.Store.WriteReasons(publicKey, reasons)
 }
@@ -158,24 +171,25 @@ func (cache *BlockchainCache) Reason(publicKey ed25519.PublicKey, reason uint8) 
 	return existing.Since, existing.Until, true
 }
 
-// isKept returns whether a reason is set for the blockchain that has not ended.
-func (cache *BlockchainCache) isKept(publicKey ed25519.PublicKey) bool {
+// isKept returns whether a reason is set for the blockchain that has not ended, and whether such a reason asks for the copy of the blockchain.
+func (cache *BlockchainCache) isKept(publicKey ed25519.PublicKey) (isKept, isCopy bool) {
 	cache.reasonsMutex.Lock()
 	defer cache.reasonsMutex.Unlock()
 
 	reasons, err := cache.Store.ReadReasons(publicKey)
 	if err != nil {
-		return false
+		return false, false
 	}
 
 	now := time.Now()
 	for _, existing := range reasons {
 		if existing.Until.After(now) {
-			return true
+			isKept = true
+			isCopy = isCopy || existing.Copy
 		}
 	}
 
-	return false
+	return isKept, isCopy
 }
 
 // autoExpire removes the reasons that have ended and deletes the copies that no reason is left for, at start and every hour.
@@ -249,21 +263,21 @@ func (cache *BlockchainCache) expireBlockchain(publicKey ed25519.PublicKey, now 
 
 	// The copy is deleted before the reasons are removed. A reason that is set in between stays, and the copy is downloaded again for it.
 	if header, found, _ := cache.Store.ReadBlockchainHeader(publicKey); found {
-		cache.Store.DeleteBlockchain(header)
-		cache.backend.SearchIndex.UnindexBlockchain(publicKey)
+		cache.deleteBlockchain(header)
 	}
 
 	removeEnded()
 }
 
-// SeenBlockchainVersion shall be called with information about another peer's blockchain. It updates the copy if a reason is set to keep the blockchain.
-// It requests the blocks that the cache does not hold yet, up to the height the peer reports, while the copy and the cache have room for them.
+// SeenBlockchainVersion shall be called with information about another peer's blockchain. It updates what the cache stores of the blockchain if a reason is set to keep it.
 // If the reported version number is newer, all existing blocks are immediately deleted.
+// If a reason asks for the copy, it requests the blocks below the height the peer reports that the cache does not hold yet, while the copy and the cache have room for them.
 func (cache *BlockchainCache) SeenBlockchainVersion(peer *PeerInfo) {
 	cache.peerLock.Lock(string(peer.PublicKey))
 	defer cache.peerLock.Unlock(string(peer.PublicKey))
 
-	if !cache.isKept(peer.PublicKey) {
+	isKept, isCopy := cache.isKept(peer.PublicKey)
+	if !isKept {
 		return
 	}
 
@@ -274,25 +288,42 @@ func (cache *BlockchainCache) SeenBlockchainVersion(peer *PeerInfo) {
 		return
 	}
 
-	if found && (header.Version > version || header.Version == version && header.Height > height) {
-		// The cache holds a newer version or more blocks than the peer reports.
-		cache.Store.DeleteBlockchain(header)
-		cache.backend.SearchIndex.UnindexBlockchain(peer.PublicKey)
+	if found && (header.Version > version || header.Version == version && blocksEnd(header.Blocks) > height) {
+		// The cache holds a newer version than the peer reports, or a block at or above the height that it reports.
+		cache.deleteBlockchain(header)
 		return
 	} else if found && header.Version < version {
 		// A new version of the blockchain: Delete the existing blocks first.
-		cache.Store.DeleteBlockchain(header)
-		cache.backend.SearchIndex.UnindexBlockchain(peer.PublicKey)
+		cache.deleteBlockchain(header)
 		found = false
+	}
+
+	if !isCopy {
+		return
 	}
 
 	if !found {
 		header = blockchain.NewBlockchainHeader(peer.PublicKey, version)
 	}
 
-	if header.Height < height && cache.hasRoom(header) {
+	if header.Missing(height).Limit > 0 && cache.hasRoom(header) {
 		cache.download(peer, header, height)
 	}
+}
+
+// blocksEnd returns the block number after the highest block of the block ranges, which are in ascending order. It is 0 without a block.
+func blocksEnd(blocks []protocol.BlockRange) uint64 {
+	if len(blocks) == 0 {
+		return 0
+	}
+
+	return blocks[len(blocks)-1].Offset + blocks[len(blocks)-1].Limit
+}
+
+// deleteBlockchain deletes the blocks stored of the blockchain from the cache and from the search index. The caller holds the lock of the blockchain.
+func (cache *BlockchainCache) deleteBlockchain(header *blockchain.MultiBlockchainHeader) {
+	cache.Store.DeleteBlockchain(header)
+	cache.backend.SearchIndex.UnindexBlockchain(header.PublicKey)
 }
 
 // hasRoom returns whether the copy and the cache have room for a block of the maximum size.
@@ -344,9 +375,10 @@ func (cache *BlockchainCache) release(count uint64) {
 	cache.sizeReserved -= count * blockchain.MaxBlockSize
 }
 
-// download requests the blocks from the height of the header up to the given height from the peer and stores them.
+// download requests the blocks below the given height that are not stored from the peer and stores them.
 // It waits until fewer blockchains are downloaded than the max count at the same time.
-// Each request is for as many blocks as the copy and the cache have room for at the maximum block size; the download ends when there is room for none.
+// Each request is for one range of blocks that are not stored, see blockchain.MultiBlockchainHeader.Missing, and for as many blocks of it as the copy and the cache have room for
+// at the maximum block size; the download ends when there is room for none.
 func (cache *BlockchainCache) download(peer *PeerInfo, header *blockchain.MultiBlockchainHeader, height uint64) {
 	// With a max count of 0 nothing is downloaded.
 	if cap(cache.downloads) == 0 {
@@ -356,13 +388,18 @@ func (cache *BlockchainCache) download(peer *PeerInfo, header *blockchain.MultiB
 	cache.downloads <- struct{}{}
 	defer func() { <-cache.downloads }()
 
-	for header.Height < height {
-		count := cache.reserve(header, height-header.Height)
+	for {
+		missing := header.Missing(height)
+		if missing.Limit == 0 {
+			return
+		}
+
+		count := cache.reserve(header, missing.Limit)
 		if count == 0 {
 			return
 		}
 
-		isComplete := cache.downloadBlocks(peer, header, count)
+		isComplete := cache.downloadBlocks(peer, header, protocol.BlockRange{Offset: missing.Offset, Limit: count})
 		cache.release(count)
 
 		if !isComplete {
@@ -371,23 +408,24 @@ func (cache *BlockchainCache) download(peer *PeerInfo, header *blockchain.MultiB
 	}
 }
 
-// downloadBlocks requests the count of blocks from the height of the header on from the peer and stores them. It returns whether all of them were stored.
-// The blocks are stored in the order of their numbers. The download ends at the first block that the peer does not send or that is not valid as next block.
-func (cache *BlockchainCache) downloadBlocks(peer *PeerInfo, header *blockchain.MultiBlockchainHeader, count uint64) (isComplete bool) {
-	target := protocol.BlockRange{Offset: header.Height, Limit: count}
+// downloadBlocks requests the block range from the peer and stores its blocks. It returns whether all of them were stored.
+// The download ends at the first block that is not stored, see blockchain.MultiStore.IngestBlock.
+func (cache *BlockchainCache) downloadBlocks(peer *PeerInfo, header *blockchain.MultiBlockchainHeader, target protocol.BlockRange) (isComplete bool) {
+	stored := uint64(0)
 
 	err := peer.BlockDownload(peer.PublicKey, header.Version, []protocol.BlockRange{target}, func(data []byte, blockNumber uint64) (err error) {
 		decoded, err := cache.Store.IngestBlock(header, data)
 		if err != nil {
 			return err
 		}
+		stored++
 
 		// index it for search
 		cache.backend.SearchIndex.IndexNewBlockDecoded(peer.PublicKey, header.Version, decoded.Number, decoded.RecordsDecoded)
 		return nil
 	})
 
-	return err == nil && header.Height == target.Offset+target.Limit
+	return err == nil && stored == target.Limit
 }
 
 // remoteBlockchainUpdate shall be called for each message of the peer that reports its blockchain version and height.

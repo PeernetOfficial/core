@@ -447,10 +447,10 @@ func TestReasons(t *testing.T) {
 		t.Fatalf("no reasons written: reasons stored for %d blockchains", len(stored))
 	}
 
-	// Reasons with random numbers and times.
-	written := make(map[uint8]MultiReason)
+	// Reasons with random numbers and times. Reason 0 asks for the copy of the blockchain, reason 1 keeps the blocks stored.
+	written := map[uint8]MultiReason{0: {Since: time.Unix(5, 0), Until: time.Unix(6, 0), Copy: true}, 1: {Since: time.Unix(7, 0), Until: time.Unix(8, 0)}}
 	for n := 0; n < 1+mathrand.Intn(10); n++ {
-		written[uint8(mathrand.Intn(256))] = MultiReason{Since: time.Unix(mathrand.Int63n(1<<40), 0), Until: time.Unix(mathrand.Int63n(1<<40), 0)}
+		written[uint8(2+mathrand.Intn(254))] = MultiReason{Since: time.Unix(mathrand.Int63n(1<<40), 0), Until: time.Unix(mathrand.Int63n(1<<40), 0), Copy: mathrand.Intn(2) == 1}
 	}
 	t.Logf("reasons %v", written)
 
@@ -465,7 +465,7 @@ func TestReasons(t *testing.T) {
 		t.Fatalf("%d reasons read (%v), expected %d", len(reasons), err, len(written))
 	}
 	for number, reason := range written {
-		if !reasons[number].Since.Equal(reason.Since) || !reasons[number].Until.Equal(reason.Until) {
+		if !reasons[number].Since.Equal(reason.Since) || !reasons[number].Until.Equal(reason.Until) || reasons[number].Copy != reason.Copy {
 			t.Fatalf("reason %d read as %v, expected %v", number, reasons[number], reason)
 		}
 	}
@@ -491,9 +491,11 @@ func TestReasons(t *testing.T) {
 	}
 
 	// A record of another length is not read.
-	multi.Database.Set(lookupKeyForReasons(publicKey2), make([]byte, multiReasonSize+1))
-	if _, err := multi.ReadReasons(publicKey2); err == nil {
-		t.Fatalf("record of an invalid length: no error")
+	for _, size := range []int{multiReasonSize - 1, multiReasonSize + 1} {
+		multi.Database.Set(lookupKeyForReasons(publicKey2), make([]byte, size))
+		if _, err := multi.ReadReasons(publicKey2); err == nil {
+			t.Fatalf("record of %d bytes: no error", size)
+		}
 	}
 }
 

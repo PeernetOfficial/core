@@ -242,13 +242,25 @@ func (backend *Backend) SwarmLeave(blockchainPublicKey ed25519.PublicKey) (sent 
 	delete(backend.swarms.requested, publicKey2Array(blockchainPublicKey))
 	backend.swarms.Unlock()
 
-	if backend.Config.CacheJoinSwarm {
-		if _, _, _, found := backend.storedBlockchain(blockchainPublicKey); found {
-			return 0
-		}
+	if backend.swarmCacheJoins(blockchainPublicKey) {
+		return 0
 	}
 
 	return backend.swarmLeave(blockchainPublicKey, time.Now())
+}
+
+// swarmCacheJoins returns whether the swarm of the blockchain is joined for the copy that the blockchain cache keeps of it:
+// the setting CacheJoinSwarm is on, a reason asks for the copy, see BlockchainCache.Keep, and a block of the blockchain is stored.
+func (backend *Backend) swarmCacheJoins(blockchainPublicKey ed25519.PublicKey) bool {
+	cache := backend.GlobalBlockchainCache
+	if cache == nil || !backend.Config.CacheJoinSwarm {
+		return false
+	} else if _, isCopy := cache.isKept(blockchainPublicKey); !isCopy {
+		return false
+	}
+
+	_, _, _, found := backend.storedBlockchain(blockchainPublicKey)
+	return found
 }
 
 // swarmClosest returns the gamma peers closest to the Peer ID of the blockchain that answered a lookup for it and are in the peer list. It returns when the lookup ends.
@@ -311,7 +323,7 @@ func (backend *Backend) swarmOtherDue(blockchainPublicKey ed25519.PublicKey, par
 }
 
 // swarmsDue sends the Joins and Leaves that are due at the time now: for the own blockchain, see swarmOwnDue, for each blockchain that the client requested with SwarmJoin,
-// and, if the setting CacheJoinSwarm is on, for each copy with a block that the blockchain cache keeps. The Join for such a copy goes to the closest peers only.
+// and, if the setting CacheJoinSwarm is on, for each copy with a block that the blockchain cache keeps, see swarmCacheJoins. The Join for such a copy goes to the closest peers only.
 // A swarm of another blockchain that is joined and that neither is requested nor has such a copy is left.
 func (backend *Backend) swarmsDue(now time.Time) {
 	backend.swarmOwnDue(now)
@@ -338,14 +350,19 @@ func (backend *Backend) swarmsDue(now time.Time) {
 
 	// The copies that the blockchain cache keeps.
 	if cache := backend.GlobalBlockchainCache; cache != nil && backend.Config.CacheJoinSwarm {
+		var stored []ed25519.PublicKey
 		cache.Store.IterateBlockchains(func(header *blockchain.MultiBlockchainHeader) {
-			if blockchainKey := publicKey2Array(header.PublicKey); header.Count > 0 {
+			stored = append(stored, header.PublicKey)
+		})
+
+		for _, blockchainPublicKey := range stored {
+			if blockchainKey := publicKey2Array(blockchainPublicKey); backend.swarmCacheJoins(blockchainPublicKey) {
 				if _, ok := stays[blockchainKey]; !ok {
-					due = append(due, swarmDue{blockchain: header.PublicKey})
+					due = append(due, swarmDue{blockchain: blockchainPublicKey})
 					stays[blockchainKey] = struct{}{}
 				}
 			}
-		})
+		}
 	}
 
 	for _, swarm := range due {
