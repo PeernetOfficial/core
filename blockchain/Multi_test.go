@@ -11,7 +11,9 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"math"
 	mathrand "math/rand"
+	"slices"
 	"testing"
 	"time"
 
@@ -63,19 +65,44 @@ func testMultiStore(t *testing.T) (multi *MultiStore) {
 	return multi
 }
 
-// TestIngestBlock checks that the multi store takes a block only as the next block of the blockchain.
-// The height in the header is the count of blocks stored, and the blocks stored are block 0 to height-1.
+// testBlockAlter returns a copy of the block with the byte at the offset changed, signed by the owner.
+// Offset 64 is the first byte of the hash of the block before it. The last byte of the block is data of its last record.
+func testBlockAlter(raw []byte, offset int, privateKey ed25519.PrivateKey) (altered []byte) {
+	altered = bytes.Clone(raw)
+	altered[offset] ^= 0xff
+	copy(altered[0:64], ed25519.Sign(privateKey, altered[64:]))
+
+	return altered
+}
+
+// testStoredRanges returns the blocks stored as block ranges in ascending order.
+func testStoredRanges(stored []bool) (ranges []protocol.BlockRange) {
+	for n, isStored := range stored {
+		if !isStored {
+			continue
+		} else if n > 0 && stored[n-1] {
+			ranges[len(ranges)-1].Limit++
+		} else {
+			ranges = append(ranges, protocol.BlockRange{Offset: uint64(n), Limit: 1})
+		}
+	}
+
+	return ranges
+}
+
+// TestIngestBlock checks that the multi store takes the blocks of a blockchain in any order, each block once.
+// The header states the blocks stored as block ranges, their count, and the height: the count of blocks stored from block 0 on without a gap.
 func TestIngestBlock(t *testing.T) {
 	publicKey, privateKey, _ := ed25519.GenerateKey(rand.Reader)
 	_, otherPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
 
 	height := 3 + mathrand.Intn(10)
-	t.Logf("blockchain of %d blocks", height)
+	order := mathrand.Perm(height)
+	t.Logf("blockchain of %d blocks, ingested in the order %v", height, order)
 
 	chain := testChain(t, privateKey, height, 20)
 
-	// A second blockchain of the same owner, with the same version and other records. A blockchain of another owner. A blockchain with a new version.
-	chainSecond := testChain(t, privateKey, height, 20)
+	// A blockchain of another owner. A blockchain with a new version.
 	chainOther := testChain(t, otherPrivateKey, height, 20)
 	chainVersion := testChain(t, privateKey, height, 20)
 	chainVersion.DeleteBlockchain()
@@ -86,65 +113,109 @@ func TestIngestBlock(t *testing.T) {
 
 	multi := testMultiStore(t)
 	header := NewBlockchainHeader(publicKey, 0)
+	stored := make([]bool, height)
+	size := uint64(0)
 
-	// expect checks the header in memory and the one stored against the count of blocks ingested.
-	expect := func(name string, count uint64) {
+	// expect checks the header in memory and the one stored against the blocks ingested.
+	expect := func(name string) {
 		t.Helper()
 
-		if header.Height != count {
-			t.Fatalf("%s: height %d, expected %d", name, header.Height, count)
+		ranges := testStoredRanges(stored)
+		count, heightStored := uint64(0), uint64(0)
+		for _, isStored := range stored {
+			if isStored {
+				count++
+			}
+		}
+		for heightStored < uint64(height) && stored[heightStored] {
+			heightStored++
 		}
 
-		stored, found, err := multi.ReadBlockchainHeader(publicKey)
+		check := func(where string, checked *MultiBlockchainHeader) {
+			t.Helper()
+
+			if !slices.Equal(checked.Blocks, ranges) || checked.Count != count || checked.Height != heightStored || checked.Size != size || checked.Version != 0 {
+				t.Fatalf("%s: header %s with the blocks %v, count %d, height %d, size %d, expected %v, %d, %d, %d", name, where, checked.Blocks, checked.Count, checked.Height, checked.Size, ranges, count, heightStored, size)
+			}
+
+			for n := 0; n <= height; n++ {
+				if isStored := n < height && stored[n]; checked.IsStored(uint64(n)) != isStored {
+					t.Fatalf("%s: header %s: block %d stored %t, expected %t", name, where, n, !isStored, isStored)
+				}
+			}
+
+			// The first range of blocks below a height that are not stored.
+			for below := uint64(0); below <= uint64(height)+1; below++ {
+				end := heightStored
+				for end < below && (end >= uint64(height) || !stored[end]) {
+					end++
+				}
+
+				var expected protocol.BlockRange
+				if end > heightStored {
+					expected = protocol.BlockRange{Offset: heightStored, Limit: end - heightStored}
+				}
+				if missing := checked.Missing(below); missing != expected {
+					t.Fatalf("%s: header %s: blocks %v missing below the height %d, expected %v", name, where, missing, below, expected)
+				}
+			}
+		}
+
+		check("in memory", header)
+
+		read, found, err := multi.ReadBlockchainHeader(publicKey)
 		if count == 0 && !found && err == nil {
 			return
-		} else if err != nil || !found || stored.Height != count || stored.Version != header.Version {
-			t.Fatalf("%s: stored header found %t (%v), expected height %d", name, found, err, count)
+		} else if err != nil || !found {
+			t.Fatalf("%s: stored header found %t (%v)", name, found, err)
 		}
+		check("stored", read)
 	}
 
 	// reject checks that the block is not ingested.
-	reject := func(name string, raw []byte, count uint64) {
+	reject := func(name string, raw []byte) {
 		t.Helper()
 
 		if _, err := multi.IngestBlock(header, raw); err == nil {
 			t.Fatalf("%s: block ingested", name)
 		}
-		expect(name, count)
+		expect(name)
 	}
 
-	reject("block above the maximum size", testChainBlock(t, chainLarge, 0), 0)
-	reject("block 1 as first block", testChainBlock(t, chain, 1), 0)
-	reject("block 0 of another owner", testChainBlock(t, chainOther, 0), 0)
-	reject("block 0 of another version", testChainBlock(t, chainVersion, 0), 0)
+	reject("block above the maximum size", testChainBlock(t, chainLarge, 0))
 
-	for n := uint64(0); n < uint64(height); n++ {
-		if n > 0 {
-			reject("block before the next one", testChainBlock(t, chain, n-1), n)
-			reject("next block of a blockchain with other blocks before it", testChainBlock(t, chainSecond, n), n)
-			reject("next block of another owner", testChainBlock(t, chainOther, n), n)
-			reject("next block of another version", testChainBlock(t, chainVersion, n), n)
+	// A block with the highest number of 64 bits: the height of a blockchain with it would exceed 64 bits.
+	highest, err := encodeBlock(&Block{OwnerPublicKey: publicKey, LastBlockHash: make([]byte, protocol.HashSize), Number: math.MaxUint64, RecordsRaw: []BlockRecordRaw{{Type: RecordTypeProfile, Data: make([]byte, 20)}}}, privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reject("block with the highest number of 64 bits", highest)
+
+	for _, n := range order {
+		number := uint64(n)
+		raw := testChainBlock(t, chain, number)
+
+		reject("block of another owner", testChainBlock(t, chainOther, number))
+		reject("block of another version", testChainBlock(t, chainVersion, number))
+
+		// A block of the owner with another hash of the block before it, if that block is stored. One with other records, if the block after it is stored.
+		if n > 0 && stored[n-1] {
+			reject("block with another hash of the block before it", testBlockAlter(raw, 64, privateKey))
 		}
-		if n+1 < uint64(height) {
-			reject("block after the next one", testChainBlock(t, chain, n+1), n)
+		if n+1 < height && stored[n+1] {
+			reject("block with other records than the block after it has the hash of", testBlockAlter(raw, len(raw)-1, privateKey))
 		}
 
-		// A block of the owner that contains the hash of the block before it and has another number.
-		last := make([]byte, protocol.HashSize)
-		if n > 0 {
-			last = protocol.HashData(testChainBlock(t, chain, n-1))
-		}
-		raw, err := encodeBlock(&Block{OwnerPublicKey: publicKey, LastBlockHash: last, Number: n + 1, RecordsRaw: []BlockRecordRaw{{Type: RecordTypeProfile, Data: make([]byte, 20)}}}, privateKey)
-		if err != nil {
-			t.Fatal(err)
-		}
-		reject("block with the hash of the block before it and another number", raw, n)
-
-		decoded, err := multi.IngestBlock(header, testChainBlock(t, chain, n))
-		if err != nil || decoded == nil || decoded.Number != n {
+		decoded, err := multi.IngestBlock(header, raw)
+		if err != nil || decoded == nil || decoded.Number != number {
 			t.Fatalf("block %d: not ingested (%v)", n, err)
 		}
-		expect("next block", n+1)
+		stored[n] = true
+		size += uint64(len(raw))
+		expect("block ingested")
+
+		reject("block ingested a second time", raw)
+		reject("block with the number of a block stored and other records", testBlockAlter(raw, len(raw)-1, privateKey))
 	}
 
 	for n := uint64(0); n < uint64(height); n++ {
@@ -162,6 +233,141 @@ func TestIngestBlock(t *testing.T) {
 	for n := uint64(0); n < uint64(height); n++ {
 		if _, found := multi.ReadBlock(publicKey, 0, n); found {
 			t.Errorf("block %d found after the blockchain was deleted", n)
+		}
+	}
+}
+
+// TestIngestBlockNeighbours checks a block against the blocks next to it that are stored: the first block contains 0 as hash, a block contains the hash of the block before it,
+// and the block after it contains its hash. A block that is refused leaves the blocks stored as they are. Blocks that are stored with gaps are deleted with the blockchain.
+func TestIngestBlockNeighbours(t *testing.T) {
+	publicKey, privateKey, _ := ed25519.GenerateKey(rand.Reader)
+	chain := testChain(t, privateKey, 9, 20)
+
+	multi := testMultiStore(t)
+	header := NewBlockchainHeader(publicKey, 0)
+	records := multi.Database.Count()
+
+	var blocks [9][]byte
+	for n := range blocks {
+		blocks[n] = testChainBlock(t, chain, uint64(n))
+	}
+
+	// expect checks the blocks stored, their count and the height, in the header in memory and in the one stored.
+	expect := func(name string, height uint64, ranges ...protocol.BlockRange) {
+		t.Helper()
+
+		count := uint64(0)
+		for _, blocks := range ranges {
+			count += blocks.Limit
+		}
+
+		if !slices.Equal(header.Blocks, ranges) || header.Count != count || header.Height != height {
+			t.Fatalf("%s: blocks %v, count %d, height %d, expected %v, %d, %d", name, header.Blocks, header.Count, header.Height, ranges, count, height)
+		}
+
+		if stored, found, err := multi.ReadBlockchainHeader(publicKey); err != nil || found != (count > 0) || found && (!slices.Equal(stored.Blocks, ranges) || stored.Count != count || stored.Height != height) {
+			t.Fatalf("%s: stored header found %t (%v), or it differs from the header in memory", name, found, err)
+		}
+	}
+
+	ingest := func(name string, raw []byte) {
+		t.Helper()
+
+		if _, err := multi.IngestBlock(header, raw); err != nil {
+			t.Fatalf("%s: not ingested: %v", name, err)
+		}
+	}
+
+	reject := func(name string, raw []byte) {
+		t.Helper()
+
+		if _, err := multi.IngestBlock(header, raw); err == nil {
+			t.Fatalf("%s: block ingested", name)
+		}
+	}
+
+	// No block is stored.
+	reject("first block with another hash than 0", testBlockAlter(blocks[0], 64, privateKey))
+	expect("no block stored", 0)
+
+	// Block 2 is stored: block 3 contains its hash, and it contains the hash of block 1.
+	ingest("block 2", blocks[2])
+	expect("block 2", 0, protocol.BlockRange{Offset: 2, Limit: 1})
+
+	reject("block 3 with another hash of the block before it", testBlockAlter(blocks[3], 64, privateKey))
+	reject("block 1 with other records", testBlockAlter(blocks[1], len(blocks[1])-1, privateKey))
+	expect("blocks next to block 2 refused", 0, protocol.BlockRange{Offset: 2, Limit: 1})
+
+	// A block that follows a block range, one that precedes it, and one that joins two block ranges.
+	ingest("block 3", blocks[3])
+	expect("block 3", 0, protocol.BlockRange{Offset: 2, Limit: 2})
+
+	ingest("block 1", blocks[1])
+	expect("block 1", 0, protocol.BlockRange{Offset: 1, Limit: 3})
+
+	ingest("block 5", blocks[5])
+	expect("block 5", 0, protocol.BlockRange{Offset: 1, Limit: 3}, protocol.BlockRange{Offset: 5, Limit: 1})
+
+	ingest("block 4", blocks[4])
+	expect("block 4", 0, protocol.BlockRange{Offset: 1, Limit: 5})
+
+	// A block 8 with another hash of the block before it is taken while block 7 is not stored. Block 7 is refused after it, and block 8 stays as it is stored.
+	altered := testBlockAlter(blocks[8], 64, privateKey)
+	ingest("block 8 with another hash of the block before it, which is not stored", altered)
+	reject("block 7, which the block 8 stored does not have the hash of", blocks[7])
+	expect("block 7 refused", 0, protocol.BlockRange{Offset: 1, Limit: 5}, protocol.BlockRange{Offset: 8, Limit: 1})
+
+	if raw, found := multi.ReadBlock(publicKey, 0, 8); !found || !bytes.Equal(raw, altered) {
+		t.Fatalf("block 8 found %t, or it differs from the block ingested", found)
+	} else if _, found := multi.ReadBlock(publicKey, 0, 7); found {
+		t.Fatalf("block 7 found")
+	}
+
+	ingest("block 0", blocks[0])
+	expect("block 0", 6, protocol.BlockRange{Offset: 0, Limit: 6}, protocol.BlockRange{Offset: 8, Limit: 1})
+
+	if missing := header.Missing(9); missing != (protocol.BlockRange{Offset: 6, Limit: 2}) {
+		t.Fatalf("blocks %v missing below the height 9, expected the blocks 6 and 7", missing)
+	}
+
+	// The blocks are stored with a gap. Deleting the blockchain removes the header and all blocks.
+	if stored := multi.Database.Count(); stored != records+9 {
+		t.Fatalf("%d records stored for the header, the size and 7 blocks, expected 9", stored-records)
+	}
+
+	multi.DeleteBlockchain(header)
+
+	if stored := multi.Database.Count(); stored != records+1 || multi.Size() != 0 {
+		t.Fatalf("blockchain deleted: %d records stored besides the size, size of the store %d", stored-records-1, multi.Size())
+	}
+}
+
+// TestBlockchainHeaderRanges checks that a header is read with the block ranges that follow it, and that a header whose length differs from the count of block ranges it states is not read.
+func TestBlockchainHeaderRanges(t *testing.T) {
+	publicKey, _, _ := ed25519.GenerateKey(rand.Reader)
+	multi := testMultiStore(t)
+
+	ranges := []protocol.BlockRange{{Offset: 3, Limit: 2}, {Offset: 9, Limit: 1}, {Offset: 1 << 40, Limit: 7}}
+	if err := multi.WriteBlockchainHeader(&MultiBlockchainHeader{PublicKey: publicKey, Version: 5, Blocks: ranges}); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, _ := multi.Database.Get(publicKey)
+	if len(raw) != multiBlockchainHeaderSize+3*16 {
+		t.Fatalf("header of %d bytes, expected %d", len(raw), multiBlockchainHeaderSize+3*16)
+	}
+
+	if header, found, err := multi.ReadBlockchainHeader(publicKey); err != nil || !found || header.Version != 5 || !slices.Equal(header.Blocks, ranges) || header.Count != 10 || header.Height != 0 {
+		t.Fatalf("header found %t (%v)", found, err)
+	}
+
+	for _, size := range []int{multiBlockchainHeaderSize - 1, multiBlockchainHeaderSize, multiBlockchainHeaderSize + 2*16, multiBlockchainHeaderSize + 3*16 - 8, multiBlockchainHeaderSize + 3*16 + 8, multiBlockchainHeaderSize + 4*16} {
+		invalid := make([]byte, size)
+		copy(invalid, raw)
+		multi.Database.Set(publicKey, invalid)
+
+		if _, found, err := multi.ReadBlockchainHeader(publicKey); err == nil || found {
+			t.Errorf("header of %d bytes that states 3 block ranges: found %t (%v)", size, found, err)
 		}
 	}
 }
@@ -343,6 +549,10 @@ func TestStoreSize(t *testing.T) {
 
 		for block := 0; block < height; block++ {
 			testChainAppend(t, chain, 1, 2+mathrand.Intn(5000))
+		}
+
+		// The blocks are ingested in a random order.
+		for _, block := range mathrand.Perm(height) {
 			raw := testChainBlock(t, chain, uint64(block))
 			sizes[n] += uint64(len(raw))
 
@@ -365,8 +575,8 @@ func TestStoreSize(t *testing.T) {
 		_, err := multi.IngestBlock(headers[n], testChainBlock(t, chain, uint64(height)))
 		database.fail = false
 
-		if err == nil || headers[n].Size != sizes[n] || headers[n].Height != uint64(height) {
-			t.Fatalf("blockchain %d: write of a block fails: error %v, height %d, size %d", n, err, headers[n].Height, headers[n].Size)
+		if err == nil || headers[n].Size != sizes[n] || headers[n].Height != uint64(height) || headers[n].Count != uint64(height) {
+			t.Fatalf("blockchain %d: write of a block fails: error %v, height %d, count %d, size %d", n, err, headers[n].Height, headers[n].Count, headers[n].Size)
 		}
 	}
 	t.Logf("blockchains of %d and %d bytes", sizes[0], sizes[1])

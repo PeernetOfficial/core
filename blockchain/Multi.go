@@ -21,6 +21,8 @@ import (
 	"crypto/ed25519"
 	"encoding/binary"
 	"errors"
+	"math"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -111,12 +113,13 @@ Header for blockchains:
 
 Offset  Size   Info
 0       8      Version of the blockchain
-8       8      Height: Count of blocks stored. The blocks stored are block 0 to height-1.
+8       8      Count of block ranges that follow
 16      8      Date first block added
 24      8      Date last block added
 32      8      Stats: Count of file records
 40      8      Stats: Size of all files combined
 48      8      Size of the blocks stored in bytes
+56      16*n   Block ranges stored, in ascending order. Each is a block number and a count of blocks, 8 bytes each.
 
 */
 
@@ -125,12 +128,16 @@ const multiBlockchainHeaderSize = 56
 // This is a header for a single blockchain stored in a multi store.
 type MultiBlockchainHeader struct {
 	PublicKey           ed25519.PublicKey // Public Key of the blockchain
-	Height              uint64            // Count of blocks stored. The blocks stored are block 0 to Height-1. Height is exchanged as uint32 in the protocol, but stored as uint64.
+	Height              uint64            // Count of blocks stored from block 0 on without a gap: the blocks 0 to Height-1. Height is exchanged as uint32 in the protocol, but stored as uint64.
 	Version             uint64            // Version is always uint64.
 	Size                uint64            // Size of the blocks stored in bytes
 	DateFirstBlockAdded time.Time         // Date the first block was added
 	DateLastBlockAdded  time.Time         // Date the last block was added
 	Stats               BlockchainStats   // Statistics about the blockchain
+
+	// The blocks stored. They may be any blocks of the blockchain.
+	Blocks []protocol.BlockRange // Blocks stored, as block ranges in ascending order. Two block ranges are apart by at least one block.
+	Count  uint64                // Count of blocks stored
 }
 
 // Keep statistics about blocks stored for a blockchain
@@ -140,13 +147,22 @@ type BlockchainStats struct {
 }
 
 func decodeBlockchainHeader(publicKey ed25519.PublicKey, buffer []byte) (header *MultiBlockchainHeader, err error) {
-	if len(buffer) != multiBlockchainHeaderSize {
+	if len(buffer) < multiBlockchainHeaderSize {
 		return nil, errors.New("invalid header length")
 	}
 
 	header = &MultiBlockchainHeader{PublicKey: publicKey}
 	header.Version = binary.LittleEndian.Uint64(buffer[0:8])
-	header.Height = binary.LittleEndian.Uint64(buffer[8:16])
+
+	ranges := buffer[multiBlockchainHeaderSize:]
+	if countRanges := binary.LittleEndian.Uint64(buffer[8:16]); len(ranges)%16 != 0 || countRanges != uint64(len(ranges)/16) {
+		return nil, errors.New("invalid header length")
+	}
+	for ; len(ranges) > 0; ranges = ranges[16:] {
+		header.Blocks = append(header.Blocks, protocol.BlockRange{Offset: binary.LittleEndian.Uint64(ranges[0:8]), Limit: binary.LittleEndian.Uint64(ranges[8:16])})
+	}
+	header.blocksCount()
+
 	header.DateFirstBlockAdded = time.Unix(int64(binary.LittleEndian.Uint64(buffer[16:24])), 0)
 	header.DateLastBlockAdded = time.Unix(int64(binary.LittleEndian.Uint64(buffer[24:32])), 0)
 	header.Stats.CountFileRecords = binary.LittleEndian.Uint64(buffer[32:40])
@@ -169,17 +185,95 @@ func (multi *MultiStore) ReadBlockchainHeader(publicKey ed25519.PublicKey) (head
 
 // WriteBlockchainHeader writes a blockchain header. If one exists, it will be overwritten.
 func (multi *MultiStore) WriteBlockchainHeader(header *MultiBlockchainHeader) (err error) {
-	raw := make([]byte, multiBlockchainHeaderSize)
+	raw := make([]byte, multiBlockchainHeaderSize, multiBlockchainHeaderSize+16*len(header.Blocks))
 
 	binary.LittleEndian.PutUint64(raw[0:8], header.Version)
-	binary.LittleEndian.PutUint64(raw[8:16], header.Height)
+	binary.LittleEndian.PutUint64(raw[8:16], uint64(len(header.Blocks)))
 	binary.LittleEndian.PutUint64(raw[16:24], uint64(header.DateFirstBlockAdded.UTC().Unix()))
 	binary.LittleEndian.PutUint64(raw[24:32], uint64(header.DateLastBlockAdded.UTC().Unix()))
 	binary.LittleEndian.PutUint64(raw[32:40], header.Stats.CountFileRecords)
 	binary.LittleEndian.PutUint64(raw[40:48], header.Stats.SizeAllFiles)
 	binary.LittleEndian.PutUint64(raw[48:56], header.Size)
 
+	for _, blocks := range header.Blocks {
+		raw = binary.LittleEndian.AppendUint64(raw, blocks.Offset)
+		raw = binary.LittleEndian.AppendUint64(raw, blocks.Limit)
+	}
+
 	return multi.Database.Set(header.PublicKey, raw)
+}
+
+// blocksCount sets the count of blocks stored and the height from the block ranges stored.
+func (header *MultiBlockchainHeader) blocksCount() {
+	header.Count, header.Height = 0, 0
+
+	for _, blocks := range header.Blocks {
+		header.Count += blocks.Limit
+	}
+
+	if len(header.Blocks) > 0 && header.Blocks[0].Offset == 0 {
+		header.Height = header.Blocks[0].Limit
+	}
+}
+
+// IsStored returns whether the block with the number is stored.
+func (header *MultiBlockchainHeader) IsStored(blockNumber uint64) bool {
+	for _, blocks := range header.Blocks {
+		if blockNumber >= blocks.Offset && blockNumber-blocks.Offset < blocks.Limit {
+			return true
+		}
+	}
+
+	return false
+}
+
+// Missing returns the first range of blocks below the given height that are not stored: the blocks from the height of the header on, up to the next block stored.
+// Its limit is 0 if every block below the given height is stored.
+func (header *MultiBlockchainHeader) Missing(height uint64) (missing protocol.BlockRange) {
+	end := height
+	for _, blocks := range header.Blocks {
+		if blocks.Offset > header.Height {
+			end = min(end, blocks.Offset)
+			break
+		}
+	}
+
+	if header.Height >= end {
+		return protocol.BlockRange{}
+	}
+
+	return protocol.BlockRange{Offset: header.Height, Limit: end - header.Height}
+}
+
+// blockRangesAdd adds a block to the block ranges. The block ranges are in ascending order, two of them are apart by at least one block, and none contains the block.
+// A block range that the block follows or precedes takes it; two block ranges that it joins become one.
+func blockRangesAdd(ranges []protocol.BlockRange, blockNumber uint64) []protocol.BlockRange {
+	// index is the first block range above the block.
+	index := 0
+	for index < len(ranges) && ranges[index].Offset < blockNumber {
+		index++
+	}
+
+	follows := index > 0 && ranges[index-1].Offset+ranges[index-1].Limit == blockNumber
+	precedes := index < len(ranges) && ranges[index].Offset-1 == blockNumber
+
+	switch {
+	case follows && precedes:
+		ranges[index-1].Limit += 1 + ranges[index].Limit
+		return slices.Delete(ranges, index, index+1)
+
+	case follows:
+		ranges[index-1].Limit++
+
+	case precedes:
+		ranges[index].Offset--
+		ranges[index].Limit++
+
+	default:
+		return slices.Insert(ranges, index, protocol.BlockRange{Offset: blockNumber, Limit: 1})
+	}
+
+	return ranges
 }
 
 func lookupKeyForBlock(publicKey ed25519.PublicKey, version, blockNumber uint64) (key []byte) {
@@ -228,8 +322,10 @@ func (multi *MultiStore) sizeChange(add, subtract uint64) (err error) {
 // The size of the blockchain is subtracted from the size of the store after it is deleted.
 func (multi *MultiStore) DeleteBlockchain(header *MultiBlockchainHeader) {
 	// first delete all blocks
-	for blockN := uint64(0); blockN < header.Height; blockN++ {
-		multi.Database.Delete(lookupKeyForBlock(header.PublicKey, header.Version, blockN))
+	for _, blocks := range header.Blocks {
+		for n := uint64(0); n < blocks.Limit; n++ {
+			multi.Database.Delete(lookupKeyForBlock(header.PublicKey, header.Version, blocks.Offset+n))
+		}
 	}
 
 	// delete the header
@@ -361,9 +457,11 @@ func (multi *MultiStore) IterateBlockchains(callback func(header *MultiBlockchai
 	})
 }
 
-// IngestBlock ingests the next block of the blockchain into the store and updates the blockchain header including the statistics.
-// The block must be signed by the owner of the blockchain, be of the version of the header, have the number that equals the height of the header,
-// and contain the hash of the block before it.
+// IngestBlock ingests a block of the blockchain into the store and updates the blockchain header including the statistics. It may be any block of the blockchain.
+// The block must be signed by the owner of the blockchain, be of the version of the header, and have a number that no block stored has.
+// The height of a blockchain is 64 bits, which makes 2^64-2 the highest block number.
+// It is checked against the blocks next to it that are stored: it must contain the hash of the block before it, and the block after it must contain its hash.
+// The first block contains 0 as hash.
 func (multi *MultiStore) IngestBlock(header *MultiBlockchainHeader, raw []byte) (decoded *BlockDecoded, err error) {
 	if len(raw) > MaxBlockSize {
 		return nil, errors.New("block exceeds the maximum size")
@@ -374,21 +472,39 @@ func (multi *MultiStore) IngestBlock(header *MultiBlockchainHeader, raw []byte) 
 		return nil, err
 	} else if decoded.BlockchainVersion != header.Version {
 		return nil, errors.New("block is of another blockchain version")
-	} else if decoded.Number != header.Height {
-		return nil, errors.New("block is not the next block")
+	} else if decoded.Number == math.MaxUint64 {
+		return nil, errors.New("block number exceeds the highest one")
+	} else if header.IsStored(decoded.Number) {
+		return nil, errors.New("block is already stored")
 	}
 
-	// The first block contains 0 as hash.
-	lastBlockHash := make([]byte, protocol.HashSize)
-	if header.Height > 0 {
-		lastBlock, found := multi.ReadBlock(header.PublicKey, header.Version, header.Height-1)
-		if !found {
-			return nil, errors.New("block before it is not stored")
+	// The block before it, if it is stored. The first block contains 0 as hash.
+	if decoded.Number == 0 {
+		if !bytes.Equal(decoded.LastBlockHash, make([]byte, protocol.HashSize)) {
+			return nil, errors.New("first block does not contain 0 as hash")
 		}
-		lastBlockHash = protocol.HashData(lastBlock)
+	} else if header.IsStored(decoded.Number - 1) {
+		lastBlock, found := multi.ReadBlock(header.PublicKey, header.Version, decoded.Number-1)
+		if !found {
+			return nil, errors.New("block before it is not found")
+		} else if !bytes.Equal(decoded.LastBlockHash, protocol.HashData(lastBlock)) {
+			return nil, errors.New("block does not contain the hash of the block before it")
+		}
 	}
-	if !bytes.Equal(decoded.LastBlockHash, lastBlockHash) {
-		return nil, errors.New("block does not contain the hash of the block before it")
+
+	// The block after it, if it is stored.
+	if header.IsStored(decoded.Number + 1) {
+		nextBlock, found := multi.ReadBlock(header.PublicKey, header.Version, decoded.Number+1)
+		if !found {
+			return nil, errors.New("block after it is not found")
+		}
+
+		next, err := decodeBlock(nextBlock, header.PublicKey)
+		if err != nil {
+			return nil, err
+		} else if !bytes.Equal(next.LastBlockHash, protocol.HashData(raw)) {
+			return nil, errors.New("block after it does not contain the hash of the block")
+		}
 	}
 
 	// The size of the block is added to the size of the store before the block is written.
@@ -396,17 +512,18 @@ func (multi *MultiStore) IngestBlock(header *MultiBlockchainHeader, raw []byte) 
 		return nil, err
 	}
 
-	if err = multi.WriteBlock(header.PublicKey, header.Version, header.Height, raw); err != nil {
+	if err = multi.WriteBlock(header.PublicKey, header.Version, decoded.Number, raw); err != nil {
 		multi.sizeChange(0, uint64(len(raw)))
 		return nil, err
 	}
 
 	now := time.Now().UTC()
-	if header.Height == 0 {
+	if header.Count == 0 {
 		header.DateFirstBlockAdded = now
 	}
 	header.DateLastBlockAdded = now
-	header.Height++
+	header.Blocks = blockRangesAdd(header.Blocks, decoded.Number)
+	header.blocksCount()
 	header.Size += uint64(len(raw))
 
 	multi.UpdateBlockchainStatistics(header, decoded.RecordsDecoded)

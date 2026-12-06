@@ -441,19 +441,19 @@ func TestAnnouncementResponseCached(t *testing.T) {
 	height := version + 1 + uint64(mathrand.Intn(100))
 	t.Logf("copy of version %d, height %d", version, height)
 
-	header := &blockchain.MultiBlockchainHeader{PublicKey: other, Version: version, Height: height}
+	header := &blockchain.MultiBlockchainHeader{PublicKey: other, Version: version, Blocks: testRanges(0, height)}
 	if err := cache.Store.WriteBlockchainHeader(header); err != nil {
 		t.Fatal(err)
 	}
 	expect("copy", true, version, height)
 
-	header.Version, header.Height = version+1, 0
+	header.Version, header.Blocks = version+1, nil
 	if err := cache.Store.WriteBlockchainHeader(header); err != nil {
 		t.Fatal(err)
 	}
 	expect("copy without a block", false, 0, 0)
 
-	header.Height = 2
+	header.Blocks = testRanges(0, 2)
 	if err := cache.Store.WriteBlockchainHeader(header); err != nil {
 		t.Fatal(err)
 	}

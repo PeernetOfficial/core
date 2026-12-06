@@ -89,7 +89,7 @@ func TestAnnouncementResponseAddresses(t *testing.T) {
 
 	// The blockchain cache holds a copy of the blockchain of peerOne.
 	backend.GlobalBlockchainCache = &BlockchainCache{backend: backend, Store: &blockchain.MultiStore{Database: store.NewMemoryStore()}}
-	if err := backend.GlobalBlockchainCache.Store.WriteBlockchainHeader(&blockchain.MultiBlockchainHeader{PublicKey: peerOne.PublicKey, Version: 1, Height: 5}); err != nil {
+	if err := backend.GlobalBlockchainCache.Store.WriteBlockchainHeader(&blockchain.MultiBlockchainHeader{PublicKey: peerOne.PublicKey, Version: 1, Blocks: testRanges(0, 5)}); err != nil {
 		t.Fatal(err)
 	}
 	if _, found, err := backend.GlobalBlockchainCache.Store.ReadBlockchainHeader(peerOne.PublicKey); err != nil || !found {
