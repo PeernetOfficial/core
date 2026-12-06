@@ -677,3 +677,61 @@ func TestSwarmRequestStoredVirtual(t *testing.T) {
 		t.Errorf("%d requests, or both with the sequence %d", len(server.requests), server.requests[0].Sequence)
 	}
 }
+
+// TestSwarmAnswerSequence checks that an answer is handed to a request once, and only while the sequence of the request is valid:
+// a second answer with the same sequence is dropped and does not hold up the handling of messages, and so is an answer that arrives after the sequence expired.
+func TestSwarmAnswerSequence(t *testing.T) {
+	backend, network := testBackendLoopback(t)
+	server := testSwarmServerNew(t, backend, network)
+	key, _, _ := ed25519.GenerateKey(rand.Reader)
+
+	previous := swarmRequestTimeout
+	swarmRequestTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { swarmRequestTimeout = previous })
+
+	first, _, _, err := protocol.EncodeSwarmStored(key, &protocol.SwarmStored{Version: 1, Blocks: testRanges(10, 2)}, protocol.SwarmPayloadMax)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, _, _, err := protocol.EncodeSwarmStored(key, &protocol.SwarmStored{Version: 2, Blocks: testRanges(12, 1)}, protocol.SwarmPayloadMax)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Two answers with the sequence of the request are handled before the request reads one. The result is the first one.
+	handled := make(chan struct{}, 1)
+	backend.Filters.MessageOutSwarm = func(peer *PeerInfo, packet *protocol.PacketRaw) {
+		server.send(first, packet.Sequence)
+		server.send(second, packet.Sequence)
+		handled <- struct{}{}
+	}
+
+	var version uint64
+	var blocks []protocol.BlockRange
+
+	testWait(t, "two answers", 5*time.Second, func() {
+		version, blocks, _, err = server.peer.SwarmRequestStored(key, testRanges(10, 10), nil)
+	})
+	if err != nil || version != 1 || !slices.Equal(blocks, testRanges(10, 2)) {
+		t.Fatalf("two answers: version %d with the blocks %v, expected those of the first answer: %v", version, blocks, err)
+	}
+
+	select {
+	case <-handled:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("two answers: the second answer was not handled within 5 seconds")
+	}
+
+	// The sequence of a request expires at once: its answer is dropped.
+	backend.networks.Sequences.ReplyTimeout = 0
+	backend.Filters.MessageOutSwarm = func(peer *PeerInfo, packet *protocol.PacketRaw) {
+		server.send(first, packet.Sequence)
+	}
+
+	testWait(t, "expired sequence", 5*time.Second, func() {
+		_, _, _, err = server.peer.SwarmRequestStored(key, testRanges(10, 10), nil)
+	})
+	if err != ErrSwarmNoAnswer {
+		t.Fatalf("expired sequence: the request returned the error %v, expected %v", err, ErrSwarmNoAnswer)
+	}
+}
