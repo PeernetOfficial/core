@@ -129,17 +129,9 @@ func (peer *PeerInfo) cmdAnouncement(msg *protocol.MessageAnnouncement, connecti
 		records = append(records, announcingRecords(find.Key, announcing)...)
 	}
 
-	// B_STORE_BLOCKCHAIN, C_STORE_KEYWORD: a blockchain record or keyword record that is not valid is ignored. Store requests do not trigger a response.
+	// C_STORE_KEYWORD: a keyword record that is not valid is ignored. Store requests do not trigger a response.
 	// A store request that arrives in a Traverse or Relay message is ignored: the sender of an embedded announcement is a virtual peer.
 	if !peer.isVirtual {
-		for n := range msg.StoreBlockchain {
-			if record := &msg.StoreBlockchain[n]; protocol.BlockchainRecordValid(peer.PublicKey, record, now) {
-				peer.Backend.Filters.IncomingRequest(peer, protocol.RequestBStoreBlockchain, record.PublicKey, record)
-
-				peer.listingAdd(record)
-			}
-		}
-
 		for n := range msg.StoreKeyword {
 			if record := &msg.StoreKeyword[n]; protocol.KeywordRecordValid(peer.PublicKey, record, now) {
 				peer.Backend.Filters.IncomingRequest(peer, protocol.RequestCStoreKeyword, record.Key[:], record)
@@ -150,7 +142,7 @@ func (peer *PeerInfo) cmdAnouncement(msg *protocol.MessageAnnouncement, connecti
 	}
 
 	// An announcement whose only requests are store requests is not answered.
-	if (len(msg.StoreBlockchain) > 0 || len(msg.StoreKeyword) > 0) && msg.FindSelf == 0 && len(msg.FindPeer) == 0 && len(msg.FindBlockchain) == 0 && len(msg.FindKeyword) == 0 {
+	if len(msg.StoreKeyword) > 0 && msg.FindSelf == 0 && len(msg.FindPeer) == 0 && len(msg.FindBlockchain) == 0 && len(msg.FindKeyword) == 0 {
 		return
 	}
 

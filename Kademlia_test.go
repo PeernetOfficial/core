@@ -108,7 +108,7 @@ func TestFindBlockchainRequest(t *testing.T) {
 
 	select {
 	case message := <-out:
-		if !message.receiver.Equal(peer.PublicKey) || message.requests == nil || len(message.requests.FindBlockchain) != 1 || !bytes.Equal(message.requests.FindBlockchain[0].Key, key) || message.requests.FindBlockchain[0].Limit != limitFindBlockchain || limitFindBlockchain != 5 || message.requests.FindSelf != 0 || len(message.requests.FindPeer) != 1 || !bytes.Equal(message.requests.FindPeer[0].Key, key) || message.requests.FindPeer[0].Limit != gamma || gamma != 20 || len(message.requests.StoreBlockchain) != 0 {
+		if !message.receiver.Equal(peer.PublicKey) || message.requests == nil || len(message.requests.FindBlockchain) != 1 || !bytes.Equal(message.requests.FindBlockchain[0].Key, key) || message.requests.FindBlockchain[0].Limit != limitFindBlockchain || limitFindBlockchain != 5 || message.requests.FindSelf != 0 || len(message.requests.FindPeer) != 1 || !bytes.Equal(message.requests.FindPeer[0].Key, key) || message.requests.FindPeer[0].Limit != gamma || gamma != 20 {
 			t.Fatalf("unexpected Announcement: %+v", message.requests)
 		}
 	case <-time.After(time.Second):
@@ -457,7 +457,7 @@ func TestFindKeywordRequest(t *testing.T) {
 
 		select {
 		case message := <-out:
-			if !message.receiver.Equal(peer.PublicKey) || message.requests == nil || message.requests.FindSelf != 0 || len(message.requests.FindBlockchain) != 0 || len(message.requests.StoreBlockchain) != 0 || len(message.requests.StoreKeyword) != 0 ||
+			if !message.receiver.Equal(peer.PublicKey) || message.requests == nil || message.requests.FindSelf != 0 || len(message.requests.FindBlockchain) != 0 || len(message.requests.StoreKeyword) != 0 ||
 				len(message.requests.FindPeer) != 1 || !bytes.Equal(message.requests.FindPeer[0].Key, key) || message.requests.FindPeer[0].Limit != delta || delta != 20 {
 				t.Fatalf("limit %d: unexpected Announcement: %+v", limit, message.requests)
 			}

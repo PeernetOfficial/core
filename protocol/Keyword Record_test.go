@@ -231,7 +231,7 @@ func TestKeywordRequests(t *testing.T) {
 	}
 
 	result := decodeAll(t, packets)[0]
-	if result.FindSelf != 0 || len(result.FindPeer) != 0 || len(result.FindBlockchain) != 0 || len(result.StoreBlockchain) != 0 || len(result.FindKeyword) != 2 || len(result.StoreKeyword) != 5 {
+	if result.FindSelf != 0 || len(result.FindPeer) != 0 || len(result.FindBlockchain) != 0 || len(result.FindKeyword) != 2 || len(result.StoreKeyword) != 5 {
 		t.Fatal("record counts mismatch")
 	}
 	for n := range requests.FindKeyword {

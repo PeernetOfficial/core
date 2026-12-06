@@ -115,21 +115,17 @@ func TestSelfReportedPorts(t *testing.T) {
 
 func TestAnnouncementRequests(t *testing.T) {
 	requests := &Requests{
-		FindSelf:        7,
-		FindPeer:        testKeys(t, 5, 2),
-		FindBlockchain:  testKeys(t, 20, 1),
-		StoreBlockchain: []BlockchainRecord{{PublicKey: testKey(t), Version: 2, Count: 12, Flags: BlockchainFlagCompleteBlocks, Time: 1795000000}},
-	}
-	for n := range requests.StoreBlockchain[0].Signature {
-		requests.StoreBlockchain[0].Signature[n] = byte(n + 1)
+		FindSelf:       7,
+		FindPeer:       testKeys(t, 5, 2),
+		FindBlockchain: testKeys(t, 20, 1),
 	}
 
 	packets := EncodeAnnouncement(false, requests, 0, 0, 0, "")
 	if len(packets) != 1 {
 		t.Fatalf("expected 1 packet, got %d", len(packets))
 	}
-	if packets[0][announcementPayloadHeaderSize] != 4 {
-		t.Fatalf("expected 4 records, got %d", packets[0][announcementPayloadHeaderSize])
+	if packets[0][announcementPayloadHeaderSize] != 3 {
+		t.Fatalf("expected 3 records, got %d", packets[0][announcementPayloadHeaderSize])
 	}
 
 	// The records in the payload: type (1), size of data (2), data. The types are the numbers of the whitepaper.
@@ -143,7 +139,6 @@ func TestAnnouncementRequests(t *testing.T) {
 		{0, 1, 7, nil},                           // A_FIND_SELF
 		{1, 1 + 2*32, 5, requests.FindPeer},      // A_FIND_PEER
 		{2, 1 + 32, 20, requests.FindBlockchain}, // B_FIND_BLOCKCHAIN
-		{3, 117, 0, nil},                         // B_STORE_BLOCKCHAIN
 	}
 	offset := announcementPayloadHeaderSize + 1
 	for n, record := range expected {
@@ -169,14 +164,8 @@ func TestAnnouncementRequests(t *testing.T) {
 		t.Fatalf("payload of %d bytes, expected %d", len(packets[0]), offset)
 	}
 
-	// The blockchain record is the last record: Peer ID of the blockchain (32), version (8), height (8), time (4), signature (64).
-	store := requests.StoreBlockchain[0]
-	if record := packets[0][offset-117:]; !bytes.Equal(record[0:32], store.PublicKey) || binary.LittleEndian.Uint64(record[32:40]) != 2 || binary.LittleEndian.Uint64(record[40:48]) != 12 || record[48] != 1 || binary.LittleEndian.Uint32(record[49:53]) != 1795000000 || !bytes.Equal(record[53:117], store.Signature[:]) {
-		t.Fatal("blockchain record fields at wrong offsets")
-	}
-
 	result := decodeAll(t, packets)[0]
-	if result.FindSelf != 7 || len(result.FindPeer) != 2 || len(result.FindBlockchain) != 1 || len(result.StoreBlockchain) != 1 {
+	if result.FindSelf != 7 || len(result.FindPeer) != 2 || len(result.FindBlockchain) != 1 {
 		t.Fatal("record counts mismatch")
 	}
 	for n := range requests.FindPeer {
@@ -186,9 +175,6 @@ func TestAnnouncementRequests(t *testing.T) {
 	}
 	if !bytes.Equal(result.FindBlockchain[0].Key, requests.FindBlockchain[0].Key) || result.FindBlockchain[0].Limit != 20 {
 		t.Fatal("B_FIND_BLOCKCHAIN key or limit mismatch")
-	}
-	if got := result.StoreBlockchain[0]; !got.PublicKey.Equal(store.PublicKey) || got.Version != 2 || got.Count != 12 || got.Flags != BlockchainFlagCompleteBlocks || got.Time != 1795000000 || got.Signature != store.Signature {
-		t.Fatal("B_STORE_BLOCKCHAIN mismatch")
 	}
 }
 
@@ -287,11 +273,11 @@ func TestAnnouncementLimit(t *testing.T) {
 }
 
 func TestAnnouncementUnknownRecord(t *testing.T) {
-	// Types 6 and 7 are not assigned.
+	// Types 3, 6 and 7 are not assigned. Type 3 was B_STORE_BLOCKCHAIN with blockchain records of 117 bytes.
 	for _, unknown := range []struct {
 		recordType uint8
 		size       int
-	}{{200, 5}, {6, 41}, {7, 32}} {
+	}{{200, 5}, {6, 41}, {7, 32}, {3, 117}, {3, 234}, {3, 116}} {
 		packets := EncodeAnnouncement(false, &Requests{FindSelf: 5}, 0, 0, 0, "")
 		raw := packets[0]
 
@@ -304,7 +290,7 @@ func TestAnnouncementUnknownRecord(t *testing.T) {
 		raw = append(raw, key...)
 
 		result := decodeAll(t, [][]byte{raw})[0]
-		if result.FindSelf != 5 || len(result.FindPeer) != 1 || !bytes.Equal(result.FindPeer[0].Key, key) || len(result.FindBlockchain) != 0 || len(result.StoreBlockchain) != 0 || len(result.FindKeyword) != 0 || len(result.StoreKeyword) != 0 {
+		if result.FindSelf != 5 || len(result.FindPeer) != 1 || !bytes.Equal(result.FindPeer[0].Key, key) || len(result.FindBlockchain) != 0 || len(result.FindKeyword) != 0 || len(result.StoreKeyword) != 0 {
 			t.Fatalf("record of unknown type %d was not skipped correctly", unknown.recordType)
 		}
 	}
@@ -324,11 +310,6 @@ func TestAnnouncementInvalid(t *testing.T) {
 		append(append(make([]byte, announcementPayloadHeaderSize), 1, RequestBFindBlockchain, 64, 0), make([]byte, 64)...),
 		// A_FIND_SELF with data after the limit
 		append(make([]byte, announcementPayloadHeaderSize), 1, RequestAFindSelf, 2, 0, 5, 0),
-		// list of blockchain records not a multiple of 117
-		append(append(make([]byte, announcementPayloadHeaderSize), 1, RequestBStoreBlockchain, 32, 0), make([]byte, 32)...),
-		append(append(make([]byte, announcementPayloadHeaderSize), 1, RequestBStoreBlockchain, 48, 0), make([]byte, 48)...),
-		append(append(make([]byte, announcementPayloadHeaderSize), 1, RequestBStoreBlockchain, 116, 0), make([]byte, 116)...),
-		append(append(make([]byte, announcementPayloadHeaderSize), 1, RequestBStoreBlockchain, 118, 0), make([]byte, 118)...),
 	}
 	invalid[0][22] = 0
 

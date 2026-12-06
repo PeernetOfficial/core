@@ -191,6 +191,15 @@ func (peer *PeerInfo) sendLiteData(data []byte, liteID protocol.LiteID, isFile b
 	return peer.sendLite(raw)
 }
 
+// sendSwarm sends a Swarm message with the encoded payload. The sequence number is the one of the request for a message that answers one.
+func (peer *PeerInfo) sendSwarm(payload []byte, sequenceNumber uint32) (err error) {
+	raw := &protocol.PacketRaw{Command: protocol.CommandSwarm, Payload: payload, Sequence: sequenceNumber}
+
+	peer.Backend.Filters.MessageOutSwarm(peer, raw)
+
+	return peer.send(raw)
+}
+
 // sendTransfer sends a transfer message
 func (peer *PeerInfo) sendTransfer(control, transferProtocol uint8, hash []byte, liteID protocol.LiteID, offset, limit uint64, sequenceNumber uint32) (err error) {
 	packetRaw, err := protocol.EncodeTransfer(control, transferProtocol, hash, liteID, offset, limit)

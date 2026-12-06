@@ -4,7 +4,7 @@ Copyright:  2026 Kleissner Ventures Ltd
 Author:     Peter Kleissner
 
 The blockchain record (whitepaper § Swarm): the statement of a peer that it stores data of a blockchain, signed by that peer.
-It is carried in B_STORE_BLOCKCHAIN and, after the peer record of the storing peer, in B_RESPONSE_BLOCKCHAIN.
+It is carried in the Join of the Swarm message and, after the peer record of the storing peer, in B_RESPONSE_BLOCKCHAIN.
 */
 
 package protocol
