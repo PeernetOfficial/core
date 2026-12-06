@@ -273,11 +273,11 @@ func TestAnnouncementLimit(t *testing.T) {
 }
 
 func TestAnnouncementUnknownRecord(t *testing.T) {
-	// Types 3, 6 and 7 are not assigned. Type 3 was B_STORE_BLOCKCHAIN with blockchain records of 117 bytes.
+	// Types 5, 6 and 7 are not assigned. Type 5 was C_STORE_KEYWORD with keyword records of 117 to 149 bytes.
 	for _, unknown := range []struct {
 		recordType uint8
 		size       int
-	}{{200, 5}, {6, 41}, {7, 32}, {3, 117}, {3, 234}, {3, 116}} {
+	}{{200, 5}, {6, 41}, {7, 32}, {5, 117}, {5, 149}, {5, 234}, {5, 116}} {
 		packets := EncodeAnnouncement(false, &Requests{FindSelf: 5}, 0, 0, 0, "")
 		raw := packets[0]
 

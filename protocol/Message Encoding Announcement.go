@@ -59,8 +59,8 @@ const (
 	RequestAFindSelf       = 0 // A_FIND_SELF: request closest peers to the sender (DHT A)
 	RequestAFindPeer       = 1 // A_FIND_PEER: request closest peers to each Peer ID (DHT A)
 	RequestBFindBlockchain = 2 // B_FIND_BLOCKCHAIN: request peers that store data of the blockchain of each Peer ID (DHT B)
-	RequestCFindKeyword    = 4 // C_FIND_KEYWORD: request peers that announced the keyword of each key (DHT C)
-	RequestCStoreKeyword   = 5 // C_STORE_KEYWORD: sender announces the listed keywords (DHT C)
+	RequestCFindKeyword    = 3 // C_FIND_KEYWORD: request peers that announced the keyword of each key (DHT C)
+	RequestCStoreKeyword   = 4 // C_STORE_KEYWORD: sender announces the listed keywords (DHT C)
 )
 
 // announcementPayloadHeaderSize is the size of the Announcement and Response payload header up to the User Agent.
