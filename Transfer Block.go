@@ -10,6 +10,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"io"
+	"math"
 	"sync/atomic"
 
 	"github.com/PeernetOfficial/core/blockchain"
@@ -37,39 +38,79 @@ func (backend *Backend) storedBlockchain(publicKey ed25519.PublicKey) (version, 
 	return header.Version, header.Height, header.Height > 0
 }
 
-// storedBlocks returns the height of the blockchain if the peer stores it in the given version, and a function that returns the block with the number.
-// The function finds a block while the peer stores the blockchain in that version. The peer stores its own blockchain, and the copies of blockchains in the blockchain cache.
-func (backend *Backend) storedBlocks(publicKey ed25519.PublicKey, version uint64) (height uint64, read func(blockNumber uint64) (raw []byte, found bool), found bool) {
+// storedBlocks returns the blocks that the peer stores of the blockchain in the given version, as block ranges in ascending order, and a function that returns the block with the number.
+// The function finds a block while the peer stores it in that version. The peer stores its own blockchain, and the copies of blockchains in the blockchain cache.
+func (backend *Backend) storedBlocks(publicKey ed25519.PublicKey, version uint64) (stored []protocol.BlockRange, read func(blockNumber uint64) (raw []byte, found bool)) {
 	if publicKey.Equal(backend.peerPublicKey) {
 		_, height, versionStored := backend.UserBlockchain.Header()
-		if version != versionStored {
-			return 0, nil, false
+		if version != versionStored || height == 0 {
+			return nil, nil
 		}
 
-		return height, func(blockNumber uint64) (raw []byte, found bool) {
+		return []protocol.BlockRange{{Offset: 0, Limit: height}}, func(blockNumber uint64) (raw []byte, found bool) {
 			raw, status, err := backend.UserBlockchain.GetBlockRawVersion(version, blockNumber)
 			return raw, err == nil && status == blockchain.StatusOK
-		}, true
+		}
 	}
 
 	cache := backend.GlobalBlockchainCache
 	if cache == nil {
-		return 0, nil, false
+		return nil, nil
 	}
 
 	header, found, err := cache.Store.ReadBlockchainHeader(publicKey)
-	if err != nil || !found || version != header.Version {
-		return 0, nil, false
+	if err != nil || !found || version != header.Version || header.Height == 0 {
+		return nil, nil
 	}
 
-	return header.Height, func(blockNumber uint64) (raw []byte, found bool) {
+	return []protocol.BlockRange{{Offset: 0, Limit: header.Height}}, func(blockNumber uint64) (raw []byte, found bool) {
 		return cache.Store.ReadBlock(publicKey, version, blockNumber)
-	}, true
+	}
 }
 
-// startBlockTransfer starts the transfer of blocks of a blockchain of the given height. read returns the block with the number.
+// blockRangeLast returns the number of the last block of a block range of at least one block. A range that reaches beyond the highest block number ends at it.
+func blockRangeLast(blocks protocol.BlockRange) (last uint64) {
+	if last = blocks.Offset + blocks.Limit - 1; last < blocks.Offset {
+		return math.MaxUint64
+	}
+
+	return last
+}
+
+// blockRangesStored returns the blocks of the requested block range that are stored, as block ranges in ascending order. stored are the block ranges stored, in ascending order.
+func blockRangesStored(requested protocol.BlockRange, stored []protocol.BlockRange) (result []protocol.BlockRange) {
+	if requested.Limit == 0 {
+		return nil
+	}
+
+	for _, blocks := range stored {
+		if blocks.Limit == 0 {
+			continue
+		}
+
+		first, last := max(requested.Offset, blocks.Offset), min(blockRangeLast(requested), blockRangeLast(blocks))
+		if first <= last {
+			result = append(result, protocol.BlockRange{Offset: first, Limit: last - first + 1})
+		}
+	}
+
+	return result
+}
+
+// blocksStored returns whether a block of the requested block ranges is stored. stored are the block ranges stored, in ascending order.
+func blocksStored(requested []protocol.BlockRange, stored []protocol.BlockRange) bool {
+	for _, target := range requested {
+		if len(blockRangesStored(target, stored)) > 0 {
+			return true
+		}
+	}
+
+	return false
+}
+
+// startBlockTransfer starts the transfer of the requested blocks that are stored. stored are the block ranges stored, in ascending order; read returns the block with the number.
 // It returns when all data is acknowledged, or when the transfer ended before.
-func (peer *PeerInfo) startBlockTransfer(BlockchainPublicKey ed25519.PublicKey, height uint64, read func(blockNumber uint64) (raw []byte, found bool), TargetBlocks []protocol.BlockRange, liteID protocol.LiteID) (err error) {
+func (peer *PeerInfo) startBlockTransfer(BlockchainPublicKey ed25519.PublicKey, stored []protocol.BlockRange, read func(blockNumber uint64) (raw []byte, found bool), TargetBlocks []protocol.BlockRange, liteID protocol.LiteID) (err error) {
 	virtualConn := newVirtualPacketConn(peer, false)
 	virtualConn.blockchainPublicKey = BlockchainPublicKey
 	virtualConn.Stats = &BlockTransferStats{BlockchainPublicKey: BlockchainPublicKey, Direction: DirectionOut, TargetBlocks: TargetBlocks}
@@ -86,25 +127,23 @@ func (peer *PeerInfo) startBlockTransfer(BlockchainPublicKey ed25519.PublicKey, 
 		return errors.New("lite ID in use")
 	}
 
-	return virtualConn.finish(sendBlocks(virtualConn.sender, read, height, TargetBlocks))
+	return virtualConn.finish(sendBlocks(virtualConn.sender, read, stored, TargetBlocks))
 }
 
-// sendBlocks writes the height of the blockchain to the writer, followed by the requested blocks below that height, in the order of the request. read returns the block with the number.
-// It ends at a block below the height that is not found, and at the first error of the writer.
-func sendBlocks(writer io.Writer, read func(blockNumber uint64) (raw []byte, found bool), height uint64, TargetBlocks []protocol.BlockRange) (err error) {
-	if err = protocol.BlockTransferWriteHeight(writer, height); err != nil {
-		return err
-	}
-
+// sendBlocks writes the requested blocks that are stored to the writer, in the order of the request. stored are the block ranges stored, in ascending order; read returns the block with the number.
+// It ends at a block stored that is not found, and at the first error of the writer.
+func sendBlocks(writer io.Writer, read func(blockNumber uint64) (raw []byte, found bool), stored []protocol.BlockRange, TargetBlocks []protocol.BlockRange) (err error) {
 	for _, target := range TargetBlocks {
-		for blockN := target.Offset; blockN < height && blockN-target.Offset < target.Limit; blockN++ {
-			blockData, found := read(blockN)
-			if !found {
-				return errors.New("block not found")
-			}
+		for _, blocks := range blockRangesStored(target, stored) {
+			for n := uint64(0); n < blocks.Limit; n++ {
+				blockData, found := read(blocks.Offset + n)
+				if !found {
+					return errors.New("block not found")
+				}
 
-			if _, err = writer.Write(blockData); err != nil {
-				return err
+				if _, err = writer.Write(blockData); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -113,7 +152,7 @@ func sendBlocks(writer io.Writer, read func(blockNumber uint64) (raw []byte, fou
 }
 
 // BlockTransferRequest requests blocks of the blockchain in the given version from the peer.
-// The peer sends the height of the blockchain that it stores, followed by the requested blocks below that height, in the order of the request. See BlockDownload for reading them.
+// The peer sends the requested blocks that it stores, in the order of the request. See BlockDownload for reading them.
 // The caller must close the reader. Closing it before all data was read ends the transfer.
 func (peer *PeerInfo) BlockTransferRequest(BlockchainPublicKey ed25519.PublicKey, BlockchainVersion uint64, TargetBlocks []protocol.BlockRange) (reader io.ReadCloser, virtualConn *VirtualPacketConn, err error) {
 	virtualConn = newVirtualPacketConn(peer, false)
@@ -139,46 +178,53 @@ func (peer *PeerInfo) BlockTransferRequest(BlockchainPublicKey ed25519.PublicKey
 	return transferReader{virtualConn}, virtualConn, nil
 }
 
-// BlockDownload downloads the requested blocks of the blockchain in the given version from the remote peer. It returns the height of the blockchain that the remote peer stores.
-// The callback is called for each block: the requested blocks below that height, in the order of the request. The blocks are not verified. The download ends if the callback returns an error.
-func (peer *PeerInfo) BlockDownload(BlockchainPublicKey ed25519.PublicKey, BlockchainVersion uint64, TargetBlocks []protocol.BlockRange, callback func(data []byte, blockNumber uint64) (err error)) (height uint64, err error) {
-	conn, virtualConn, err := peer.BlockTransferRequest(BlockchainPublicKey, BlockchainVersion, TargetBlocks)
+// BlockDownload downloads the requested blocks of the blockchain in the given version from the remote peer.
+// The callback is called for each block: the requested blocks that the remote peer stores, in the order of the request. The blocks are not verified. The download ends if the callback returns an error.
+func (peer *PeerInfo) BlockDownload(BlockchainPublicKey ed25519.PublicKey, BlockchainVersion uint64, TargetBlocks []protocol.BlockRange, callback func(data []byte, blockNumber uint64) (err error)) (err error) {
+	conn, _, err := peer.BlockTransferRequest(BlockchainPublicKey, BlockchainVersion, TargetBlocks)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer conn.Close()
 
-	if height, err = receiveBlocks(conn, TargetBlocks, callback); err != nil {
-		return height, err
-	}
-
-	// The data of the transfer ends with the last block.
-	return height, transferReader{virtualConn}.readEnd()
+	return receiveBlocks(conn, TargetBlocks, callback)
 }
 
-// receiveBlocks reads the height of the blockchain from the reader, followed by the requested blocks below that height, in the order of the request. The callback is called for each block.
-// It ends at a block that is not the next one of the request, and at the first error of the reader or of the callback.
-func receiveBlocks(reader io.Reader, TargetBlocks []protocol.BlockRange, callback func(data []byte, blockNumber uint64) (err error)) (height uint64, err error) {
-	if height, err = protocol.BlockTransferReadHeight(reader); err != nil {
-		return 0, err
-	}
+// errBlockNotRequested is the error of a block transfer that sends a block that is not one of the request in its order.
+var errBlockNotRequested = errors.New("block transfer: block is not one of the request in its order")
 
-	for _, target := range TargetBlocks {
-		for blockN := target.Offset; blockN < height && blockN-target.Offset < target.Limit; blockN++ {
-			data, blockNumber, err := protocol.BlockTransferReadBlock(reader, blockchain.MaxBlockSize)
-			if err != nil {
-				return height, err
-			} else if blockNumber != blockN {
-				return height, errors.New("invalid returned block number")
-			}
+// receiveBlocks reads blocks from the reader up to its end: requested blocks in the order of the request. The callback is called for each block.
+// It ends at a block that is not one of the request in its order, and at the first error of the reader or of the callback.
+func receiveBlocks(reader io.Reader, TargetBlocks []protocol.BlockRange, callback func(data []byte, blockNumber uint64) (err error)) (err error) {
+	// target is the first block range of the request that the next block may be of, first the lowest block number it may have in that range.
+	target, first := 0, uint64(0)
 
-			if err = callback(data, blockNumber); err != nil {
-				return height, err
+	for {
+		data, blockNumber, err := protocol.BlockTransferReadBlock(reader, blockchain.MaxBlockSize)
+		if err == io.EOF {
+			return nil
+		} else if err != nil {
+			return err
+		}
+
+		for ; target < len(TargetBlocks); target, first = target+1, 0 {
+			if blocks := TargetBlocks[target]; blockNumber >= max(blocks.Offset, first) && blockNumber-blocks.Offset < blocks.Limit {
+				break
 			}
 		}
-	}
+		if target == len(TargetBlocks) {
+			return errBlockNotRequested
+		}
 
-	return height, nil
+		// A further block of the same range has a higher number.
+		if first = blockNumber + 1; first == 0 {
+			target++
+		}
+
+		if err = callback(data, blockNumber); err != nil {
+			return err
+		}
+	}
 }
 
 type BlockTransferStats struct {

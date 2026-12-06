@@ -424,15 +424,15 @@ func (peer *PeerInfo) cmdGetBlock(msg *protocol.MessageGetBlock, connection *Con
 			return
 		}
 
-		// The blockchain is available if the peer stores it in the version requested with at least one block.
-		height, read, found := peer.Backend.storedBlocks(msg.BlockchainPublicKey, msg.BlockchainVersion)
-		if !found || height == 0 {
+		// Not available is the answer if the peer stores none of the requested blocks in the version requested.
+		stored, read := peer.Backend.storedBlocks(msg.BlockchainPublicKey, msg.BlockchainVersion)
+		if !blocksStored(msg.TargetBlocks, stored) {
 			peer.sendGetBlock(protocol.GetBlockControlNotAvailable, msg.BlockchainPublicKey, msg.LiteID, 0, nil, msg.Sequence)
 			return
 		}
 
 		// Serve the blocks!
-		go peer.startBlockTransfer(msg.BlockchainPublicKey, height, read, msg.TargetBlocks, msg.LiteID)
+		go peer.startBlockTransfer(msg.BlockchainPublicKey, stored, read, msg.TargetBlocks, msg.LiteID)
 
 	case protocol.GetBlockControlNotAvailable:
 		// The transfer with the Lite ID is terminated if the sender is the other peer of that transfer.

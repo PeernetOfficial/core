@@ -707,7 +707,7 @@ func TestTransferLiteIDInUse(t *testing.T) {
 			return network.peerA.startFileTransfer(network.hash, 1000, 0, 1000, inUse.liteID)
 		}},
 		{"block transfer", func() error {
-			return network.peerA.startBlockTransfer(key, 1, read, []protocol.BlockRange{{Offset: 0, Limit: 1}}, inUse.liteID)
+			return network.peerA.startBlockTransfer(key, testRanges(0, 1), read, testRanges(0, 1), inUse.liteID)
 		}},
 	} {
 		var err error

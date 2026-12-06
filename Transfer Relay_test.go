@@ -106,11 +106,11 @@ func (net *testRelayNetwork) reset() {
 func TestRelayBlockDownload(t *testing.T) {
 	net := testRelayPeers(t, 5)
 
-	blocks, height, err := testBlockDownload(t, "blocks 1 to 3", net.peerB, net.backendB.peerPublicKey, 0, []protocol.BlockRange{{Offset: 1, Limit: 3}}, 10*time.Second)
+	blocks, err := testBlockDownload(t, "blocks 1 to 3", net.peerB, net.backendB.peerPublicKey, 0, []protocol.BlockRange{{Offset: 1, Limit: 3}}, 10*time.Second)
 	if err != nil {
 		t.Fatalf("blocks 1 to 3: %v", err)
-	} else if height != 5 || len(blocks) != 3 {
-		t.Fatalf("blocks 1 to 3: received height %d and %d blocks, expected 5 and 3", height, len(blocks))
+	} else if len(blocks) != 3 {
+		t.Fatalf("blocks 1 to 3: received %d blocks, expected 3", len(blocks))
 	}
 
 	for n, block := range blocks {
@@ -139,7 +139,7 @@ func TestRelayBlockDownload(t *testing.T) {
 	// A blockchain that B does not store.
 	unknown, _, _ := ed25519.GenerateKey(rand.Reader)
 	start := time.Now()
-	if _, _, err := testBlockDownload(t, "unknown blockchain", net.peerB, unknown, 0, []protocol.BlockRange{{Offset: 0, Limit: 1}}, 10*time.Second); err == nil {
+	if _, err := testBlockDownload(t, "unknown blockchain", net.peerB, unknown, 0, []protocol.BlockRange{{Offset: 0, Limit: 1}}, 10*time.Second); err == nil {
 		t.Error("unknown blockchain: no error returned")
 	} else if elapsed := time.Since(start); elapsed > transferTimeoutFirst/2 {
 		t.Errorf("unknown blockchain: returned after %s, expected Not available to end the request", elapsed)
@@ -263,7 +263,7 @@ func TestRelayFileTransfer(t *testing.T) {
 	}
 
 	// A block transfer through the same relay is not affected.
-	if _, _, err := testBlockDownload(t, "blockchain without a block", net.peerB, net.backendB.peerPublicKey, 0, []protocol.BlockRange{{Offset: 0, Limit: 1}}, 10*time.Second); err == nil {
+	if _, err := testBlockDownload(t, "blockchain without a block", net.peerB, net.backendB.peerPublicKey, 0, []protocol.BlockRange{{Offset: 0, Limit: 1}}, 10*time.Second); err == nil {
 		t.Error("blockchain without a block: no error returned")
 	}
 	if atR, _, fileFlag, atB, _ := net.counts(); atR < 2 || fileFlag != 0 || atB < 1 {
@@ -413,9 +413,9 @@ func TestRelayFindNode(t *testing.T) {
 	}
 
 	// The blockchain of the peer, in the version and up to the height that the peer returned reports.
-	blocks, height, err := testBlockDownload(t, "blocks of the peer", peer, peer.PublicKey, peer.BlockchainVersion, []protocol.BlockRange{{Offset: 0, Limit: peer.BlockchainHeight}}, 10*time.Second)
-	if err != nil || height != 3 || len(blocks) != 3 {
-		t.Fatalf("blocks of the peer: received height %d and %d blocks, expected 3 and 3: %v", height, len(blocks), err)
+	blocks, err := testBlockDownload(t, "blocks of the peer", peer, peer.PublicKey, peer.BlockchainVersion, []protocol.BlockRange{{Offset: 0, Limit: peer.BlockchainHeight}}, 10*time.Second)
+	if err != nil || len(blocks) != 3 {
+		t.Fatalf("blocks of the peer: received %d blocks, expected 3: %v", len(blocks), err)
 	}
 	for n, block := range blocks {
 		if expected, _, _ := net.backendB.UserBlockchain.GetBlockRaw(uint64(n)); !bytes.Equal(block, expected) {
