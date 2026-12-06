@@ -760,8 +760,8 @@ func TestSwarmJoinOther(t *testing.T) {
 }
 
 // TestSwarmJoinCache checks the swarm of a blockchain that the blockchain cache keeps a copy of. It is joined if the setting CacheJoinSwarm is on, and if the client requests it.
-// The blockchain record states the version and the height of the copy, with COMPLETE_BLOCKS. With the setting on, the swarm stays joined for the copy when the client leaves it,
-// and it is left once the copy is deleted or the setting is off.
+// The blockchain record states the version and the count of the blocks stored, with COMPLETE_BLOCKS if they are the blocks 0 to count-1.
+// With the setting on, the swarm stays joined for the copy when the client leaves it, and it is left once the copy is deleted or the setting is off.
 func TestSwarmJoinCache(t *testing.T) {
 	backend, _, _ := testKeywordAnnounceBackend(t, 5)
 	backend.swarms.wake = make(chan struct{}, 1)
@@ -869,6 +869,36 @@ func TestSwarmJoinCache(t *testing.T) {
 		t.Fatalf("copy without a block: %d Leaves sent, expected 5", sent)
 	}
 	testSwarmSent(t, "copy without a block, left", out, protocol.SwarmControlLeave, emptyKey, peers...)
+
+	// The client requests the swarm of a blockchain of which the blocks 0 and 2 are stored: the record states the count 2, without COMPLETE_BLOCKS.
+	backend.Config.CacheJoinSwarm = false
+
+	gapKey, gapPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
+	chainGap := testBlockchain(t, gapPrivateKey, 3)
+	headerGap := blockchain.NewBlockchainHeader(gapKey, 0)
+	for _, number := range []uint64{2, 0} {
+		raw, status, err := chainGap.GetBlockRaw(number)
+		if status != blockchain.StatusOK {
+			t.Fatalf("reading block %d: status %d: %v", number, status, err)
+		}
+		if _, err = cache.Store.IngestBlock(headerGap, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := backend.SwarmJoin(gapKey); err != nil {
+		t.Fatal(err)
+	}
+	backend.swarmsDue(start.Add(8 * time.Minute))
+	for _, message := range testSwarmSent(t, "blocks with a gap", out, protocol.SwarmControlJoin, gapKey, peers...) {
+		if record := message.msg.Record; record.Version != 0 || record.Count != 2 || record.Flags != 0 {
+			t.Fatalf("blocks with a gap: record with the version %d, the count %d and the flags %#x", record.Version, record.Count, record.Flags)
+		}
+	}
+	if sent := backend.SwarmLeave(gapKey); sent != 5 {
+		t.Fatalf("blocks with a gap: %d Leaves sent, expected 5", sent)
+	}
+	testSwarmSent(t, "blocks with a gap, left", out, protocol.SwarmControlLeave, gapKey, peers...)
 }
 
 // TestSwarmsDueOwn checks that the swarm of the own blockchain stays joined when the Joins and Leaves that are due are sent: it is joined without a request of the client.

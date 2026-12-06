@@ -103,8 +103,8 @@ func (peer *PeerInfo) cmdAnouncement(msg *protocol.MessageAnnouncement, connecti
 		peer.Backend.Filters.IncomingRequest(peer, protocol.RequestBFindBlockchain, find.Key, nil)
 
 		var storing []protocol.StoringPeer
-		if version, height, found := peer.Backend.storedBlockchain(find.Key); found {
-			storing = []protocol.StoringPeer{peer.Backend.selfStoringPeer(find.Key, version, height, protocol.BlockchainFlagCompleteBlocks)}
+		if version, count, flags, found := peer.Backend.storedBlockchain(find.Key); found {
+			storing = []protocol.StoringPeer{peer.Backend.selfStoringPeer(find.Key, version, count, flags)}
 		}
 		storing = append(storing, peer.Backend.listingsStoring(find.Key, peer.PublicKey, connection.IsLocal(), allowIPv4, allowIPv6, min(int(find.Limit), respondPeersMax)-len(storing), now)...)
 

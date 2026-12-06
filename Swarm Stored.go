@@ -68,7 +68,7 @@ func (backend *Backend) storedFileData(hash []byte, offset uint64) (fileSize, si
 func (backend *Backend) swarmStored(blockchainPublicKey ed25519.PublicKey, blocks []protocol.BlockRange, files [][]byte) (stored *protocol.SwarmStored, available bool) {
 	stored = &protocol.SwarmStored{}
 
-	version, _, found := backend.storedBlockchain(blockchainPublicKey)
+	version, _, _, found := backend.storedBlockchain(blockchainPublicKey)
 	if found {
 		stored.Version = version
 		available = true

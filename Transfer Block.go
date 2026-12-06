@@ -18,28 +18,33 @@ import (
 	"github.com/PeernetOfficial/core/protocol"
 )
 
-// storedBlockchain returns the version and height of the blockchain if the peer stores it with a block: its own blockchain, or a copy in the blockchain cache.
-func (backend *Backend) storedBlockchain(publicKey ed25519.PublicKey) (version, height uint64, found bool) {
+// storedBlockchain returns what the peer stores of the blockchain if it stores a block of it: the version, the count of blocks, and the flags of its blockchain record.
+// COMPLETE_BLOCKS is set if the blocks stored are the blocks 0 to count-1. The peer stores its own blockchain, and blocks of other blockchains in the blockchain cache.
+func (backend *Backend) storedBlockchain(publicKey ed25519.PublicKey) (version, count uint64, flags uint8, found bool) {
 	if publicKey.Equal(backend.peerPublicKey) {
-		_, height, version = backend.UserBlockchain.Header()
-		return version, height, height > 0
+		_, height, version := backend.UserBlockchain.Header()
+		return version, height, protocol.BlockchainFlagCompleteBlocks, height > 0
 	}
 
 	cache := backend.GlobalBlockchainCache
 	if cache == nil {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 
 	header, found, err := cache.Store.ReadBlockchainHeader(publicKey)
 	if err != nil || !found {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 
-	return header.Version, header.Height, header.Height > 0
+	if header.Height == header.Count {
+		flags = protocol.BlockchainFlagCompleteBlocks
+	}
+
+	return header.Version, header.Count, flags, header.Count > 0
 }
 
 // storedBlocks returns the blocks that the peer stores of the blockchain in the given version, as block ranges in ascending order, and a function that returns the block with the number.
-// The function finds a block while the peer stores it in that version. The peer stores its own blockchain, and the copies of blockchains in the blockchain cache.
+// The function finds a block while the peer stores it in that version. The peer stores its own blockchain, and blocks of other blockchains in the blockchain cache.
 func (backend *Backend) storedBlocks(publicKey ed25519.PublicKey, version uint64) (stored []protocol.BlockRange, read func(blockNumber uint64) (raw []byte, found bool)) {
 	if publicKey.Equal(backend.peerPublicKey) {
 		_, height, versionStored := backend.UserBlockchain.Header()
@@ -59,11 +64,11 @@ func (backend *Backend) storedBlocks(publicKey ed25519.PublicKey, version uint64
 	}
 
 	header, found, err := cache.Store.ReadBlockchainHeader(publicKey)
-	if err != nil || !found || version != header.Version || header.Height == 0 {
+	if err != nil || !found || version != header.Version || header.Count == 0 {
 		return nil, nil
 	}
 
-	return []protocol.BlockRange{{Offset: 0, Limit: header.Height}}, func(blockNumber uint64) (raw []byte, found bool) {
+	return header.Blocks, func(blockNumber uint64) (raw []byte, found bool) {
 		return cache.Store.ReadBlock(publicKey, version, blockNumber)
 	}
 }

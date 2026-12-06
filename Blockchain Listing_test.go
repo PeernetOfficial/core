@@ -387,7 +387,7 @@ func TestAnnouncementResponseCached(t *testing.T) {
 	requester := testPeerConnections(t, backend)
 
 	// expect checks the storing peers in the response to a find request for the blockchain: the two listings, or the peer itself and one of the listings.
-	expect := func(name string, cached bool, version, height uint64) {
+	expect := func(name string, cached bool, version, count uint64, flags uint8) {
 		t.Helper()
 
 		announcement := &protocol.MessageAnnouncement{MessageRaw: &protocol.MessageRaw{}, Features: 1 << protocol.FeatureIPv4Listen}
@@ -420,21 +420,21 @@ func TestAnnouncementResponseCached(t *testing.T) {
 		if len(storing[0].IPv4) != 0 || len(storing[0].IPv6) != 0 {
 			t.Errorf("%s: the peer lists itself with %d IPv4 and %d IPv6 addresses", name, len(storing[0].IPv4), len(storing[0].IPv6))
 		}
-		if storing[0].Record.Version != version || storing[0].Record.Count != height {
-			t.Errorf("%s: the peer lists itself with version %d, height %d, expected version %d, height %d", name, storing[0].Record.Version, storing[0].Record.Count, version, height)
+		if storing[0].Record.Version != version || storing[0].Record.Count != count || storing[0].Record.Flags != flags {
+			t.Errorf("%s: the peer lists itself with version %d, count %d, flags %#x, expected version %d, count %d, flags %#x", name, storing[0].Record.Version, storing[0].Record.Count, storing[0].Record.Flags, version, count, flags)
 		}
 		if !testRecordValid(self, other, &storing[0].Record, time.Now()) {
 			t.Errorf("%s: the blockchain record of the peer is not valid", name)
 		}
 	}
 
-	expect("without blockchain cache", false, 0, 0)
+	expect("without blockchain cache", false, 0, 0, 0)
 
 	cache := testBlockchainCache(t, backend)
-	expect("no copy", false, 0, 0)
+	expect("no copy", false, 0, 0, 0)
 
 	testCacheKeep(t, cache, other)
-	expect("reason set, no block stored", false, 0, 0)
+	expect("reason set, no block stored", false, 0, 0, 0)
 
 	// The version and the height of the copy differ.
 	version := uint64(1 + mathrand.Intn(100))
@@ -445,22 +445,35 @@ func TestAnnouncementResponseCached(t *testing.T) {
 	if err := cache.Store.WriteBlockchainHeader(header); err != nil {
 		t.Fatal(err)
 	}
-	expect("copy", true, version, height)
+	expect("copy", true, version, height, protocol.BlockchainFlagCompleteBlocks)
+
+	// Blocks that are not the blocks 0 to count-1 are reported with their count and without COMPLETE_BLOCKS.
+	header.Blocks = testRanges(0, 2, height, 3)
+	if err := cache.Store.WriteBlockchainHeader(header); err != nil {
+		t.Fatal(err)
+	}
+	expect("blocks with a gap", true, version, 5, 0)
+
+	header.Blocks = testRanges(height, 1)
+	if err := cache.Store.WriteBlockchainHeader(header); err != nil {
+		t.Fatal(err)
+	}
+	expect("single block", true, version, 1, 0)
 
 	header.Version, header.Blocks = version+1, nil
 	if err := cache.Store.WriteBlockchainHeader(header); err != nil {
 		t.Fatal(err)
 	}
-	expect("copy without a block", false, 0, 0)
+	expect("copy without a block", false, 0, 0, 0)
 
 	header.Blocks = testRanges(0, 2)
 	if err := cache.Store.WriteBlockchainHeader(header); err != nil {
 		t.Fatal(err)
 	}
-	expect("copy of a new version", true, version+1, 2)
+	expect("copy of a new version", true, version+1, 2, protocol.BlockchainFlagCompleteBlocks)
 
 	cache.Store.DeleteBlockchain(header)
-	expect("copy deleted", false, 0, 0)
+	expect("copy deleted", false, 0, 0, 0)
 }
 
 // TestAnnouncementResponseListing checks the storing peers in the response to B_FIND_BLOCKCHAIN with the limit 2.

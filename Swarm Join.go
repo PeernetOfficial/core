@@ -196,7 +196,7 @@ func (backend *Backend) swarmOwnDue(now time.Time) {
 // blocks of it in the blockchain cache, or files of its file records in the warehouse. participants are peers that data of the blockchain was received from.
 // The Join is sent to the gamma peers closest to the Peer ID of the blockchain that answer a lookup for it, and to the participants that are in the peer list.
 // It is repeated every 12 hours, and after a change of the blocks stored once the last Join is 10 minutes ago, until SwarmLeave is called. Non-blocking: the first Join is sent at once by autoSwarmJoin.
-// The blockchain record states the version and height of the copy in the blockchain cache as the count of blocks, with COMPLETE_BLOCKS;
+// The blockchain record states the version and the count of the blocks that the blockchain cache stores of the blockchain, with COMPLETE_BLOCKS if they are the blocks 0 to count-1;
 // without a block of the blockchain it states the version 0 and the count 0. A further call adds participants; the Join is sent to them at once.
 // The swarms that are joined are not stored: the client calls it again after a start.
 func (backend *Backend) SwarmJoin(blockchainPublicKey ed25519.PublicKey, participants ...*PeerInfo) (err error) {
@@ -243,7 +243,7 @@ func (backend *Backend) SwarmLeave(blockchainPublicKey ed25519.PublicKey) (sent 
 	backend.swarms.Unlock()
 
 	if backend.Config.CacheJoinSwarm {
-		if _, _, found := backend.storedBlockchain(blockchainPublicKey); found {
+		if _, _, _, found := backend.storedBlockchain(blockchainPublicKey); found {
 			return 0
 		}
 	}
@@ -279,12 +279,13 @@ func (backend *Backend) swarmClosest(blockchainPublicKey ed25519.PublicKey) (pee
 
 // swarmOtherDue joins the swarm of a blockchain other than the own one if a Join is due at the time now, see swarmJoinDue. The Join goes to the gamma closest peers to the Peer ID of the blockchain
 // that answer a lookup for it, and to the participants. If no Join is due, it is sent to the participants that are not among the peers a Join was sent to.
-// The blockchain record states the version and height of the copy in the blockchain cache as the count of blocks, with COMPLETE_BLOCKS; without a block of the blockchain the version 0 and the count 0.
+// The blockchain record states the version and the count of the blocks that the blockchain cache stores of the blockchain, with COMPLETE_BLOCKS if they are the blocks 0 to count-1;
+// without a block of the blockchain the version 0 and the count 0.
 func (backend *Backend) swarmOtherDue(blockchainPublicKey ed25519.PublicKey, participants []*PeerInfo, now time.Time) {
 	var version, count uint64
 	var flags uint8
-	if versionStored, height, found := backend.storedBlockchain(blockchainPublicKey); found {
-		version, count, flags = versionStored, height, protocol.BlockchainFlagCompleteBlocks
+	if versionStored, countStored, flagsStored, found := backend.storedBlockchain(blockchainPublicKey); found {
+		version, count, flags = versionStored, countStored, flagsStored
 	}
 
 	if backend.swarmJoinDue(blockchainPublicKey, version, count, flags, now) {
@@ -338,7 +339,7 @@ func (backend *Backend) swarmsDue(now time.Time) {
 	// The copies that the blockchain cache keeps.
 	if cache := backend.GlobalBlockchainCache; cache != nil && backend.Config.CacheJoinSwarm {
 		cache.Store.IterateBlockchains(func(header *blockchain.MultiBlockchainHeader) {
-			if blockchainKey := publicKey2Array(header.PublicKey); header.Height > 0 {
+			if blockchainKey := publicKey2Array(header.PublicKey); header.Count > 0 {
 				if _, ok := stays[blockchainKey]; !ok {
 					due = append(due, swarmDue{blockchain: header.PublicKey})
 					stays[blockchainKey] = struct{}{}
