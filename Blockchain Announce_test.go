@@ -89,10 +89,10 @@ func TestAnnounceBlockchain(t *testing.T) {
 			}
 
 			record := requests.StoreBlockchain[0]
-			if !record.PublicKey.Equal(self) || record.Version != 0 || record.Height != uint64(test.height) {
-				t.Fatalf("height %d, %d peers: blockchain record of version %d, height %d", test.height, test.peers, record.Version, record.Height)
+			if !record.PublicKey.Equal(self) || record.Version != 0 || record.Count != uint64(test.height) || record.Flags != protocol.BlockchainFlagCompleteBlocks {
+				t.Fatalf("height %d, %d peers: blockchain record of version %d, height %d", test.height, test.peers, record.Version, record.Count)
 			}
-			if !protocol.BlockchainRecordValid(self, self, record.Version, record.Height, record.Time, record.Signature, now) {
+			if !protocol.BlockchainRecordValid(self, &record, now) {
 				t.Fatalf("height %d, %d peers: blockchain record is not valid", test.height, test.peers)
 			}
 			if age := now.Unix() - int64(record.Time); age < 0 || age > 60 {
@@ -126,8 +126,8 @@ func TestAnnounceBlockchainDue(t *testing.T) {
 			t.Fatalf("%s: last announce of version %d, height %d, expected version %d, height %d", name, last.version, last.height, expectedVersion, expectedHeight)
 		}
 		if expectedAnnouncements > 0 {
-			if record := (*out)[len(*out)-1].requests.StoreBlockchain[0]; record.Version != expectedVersion || record.Height != expectedHeight {
-				t.Fatalf("%s: blockchain record of version %d, height %d, expected version %d, height %d", name, record.Version, record.Height, expectedVersion, expectedHeight)
+			if record := (*out)[len(*out)-1].requests.StoreBlockchain[0]; record.Version != expectedVersion || record.Count != expectedHeight {
+				t.Fatalf("%s: blockchain record of version %d, height %d, expected version %d, height %d", name, record.Version, record.Count, expectedVersion, expectedHeight)
 			}
 		}
 	}
@@ -226,10 +226,10 @@ func TestAnnounceBlockchainListed(t *testing.T) {
 	}
 
 	storing := records[0].Storing[0]
-	if !storing.PublicKey.Equal(sender.peerPublicKey) || storing.BlockchainVersion != 0 || storing.BlockchainHeight != 2 || len(storing.IPv4) != 1 || storing.IPv4[0].IP.String() != "203.0.113.1" {
-		t.Fatalf("unexpected storing peer: version %d, height %d, %d IPv4 addresses", storing.BlockchainVersion, storing.BlockchainHeight, len(storing.IPv4))
+	if !storing.PublicKey.Equal(sender.peerPublicKey) || storing.Record.Version != 0 || storing.Record.Count != 2 || storing.Record.Flags != protocol.BlockchainFlagCompleteBlocks || len(storing.IPv4) != 1 || storing.IPv4[0].IP.String() != "203.0.113.1" {
+		t.Fatalf("unexpected storing peer: version %d, height %d, %d IPv4 addresses", storing.Record.Version, storing.Record.Count, len(storing.IPv4))
 	}
-	if !protocol.BlockchainRecordValid(storing.PublicKey, sender.peerPublicKey, storing.BlockchainVersion, storing.BlockchainHeight, storing.Time, storing.Signature, time.Now()) {
+	if !testRecordValid(storing.PublicKey, sender.peerPublicKey, &storing.Record, time.Now()) {
 		t.Fatal("blockchain record of the storing peer is not valid")
 	}
 }

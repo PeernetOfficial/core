@@ -105,7 +105,7 @@ func (peer *PeerInfo) cmdAnouncement(msg *protocol.MessageAnnouncement, connecti
 
 		var storing []protocol.StoringPeer
 		if version, height, found := peer.Backend.storedBlockchain(find.Key); found {
-			storing = []protocol.StoringPeer{peer.Backend.selfStoringPeer(find.Key, version, height)}
+			storing = []protocol.StoringPeer{peer.Backend.selfStoringPeer(find.Key, version, height, protocol.BlockchainFlagCompleteBlocks)}
 		}
 		storing = append(storing, peer.Backend.listingsStoring(find.Key, peer.PublicKey, connection.IsLocal(), allowIPv4, allowIPv6, min(int(find.Limit), respondPeersMax)-len(storing), now)...)
 
@@ -133,7 +133,7 @@ func (peer *PeerInfo) cmdAnouncement(msg *protocol.MessageAnnouncement, connecti
 	// A store request that arrives in a Traverse or Relay message is ignored: the sender of an embedded announcement is a virtual peer.
 	if !peer.isVirtual {
 		for n := range msg.StoreBlockchain {
-			if record := &msg.StoreBlockchain[n]; protocol.BlockchainRecordValid(peer.PublicKey, record.PublicKey, record.Version, record.Height, record.Time, record.Signature, now) {
+			if record := &msg.StoreBlockchain[n]; protocol.BlockchainRecordValid(peer.PublicKey, record, now) {
 				peer.Backend.Filters.IncomingRequest(peer, protocol.RequestBStoreBlockchain, record.PublicKey, record)
 
 				peer.listingAdd(record)

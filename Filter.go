@@ -37,7 +37,7 @@ type Filters struct {
 	DHTSearchStatus func(client *dht.SearchClient, function, format string, v ...interface{})
 
 	// IncomingRequest receives all incoming request records of announcements. RequestType is the protocol.RequestX record type.
-	// Info is *protocol.BlockchainStore for B_STORE_BLOCKCHAIN, *protocol.KeywordRecord for C_STORE_KEYWORD, nil otherwise.
+	// Info is *protocol.BlockchainRecord for B_STORE_BLOCKCHAIN, *protocol.KeywordRecord for C_STORE_KEYWORD, nil otherwise.
 	IncomingRequest func(peer *PeerInfo, RequestType int, Key []byte, Info interface{})
 
 	// PacketIn is a low-level filter for incoming packets after they are decrypted.

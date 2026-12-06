@@ -165,9 +165,10 @@ func TestResponseBlockchain(t *testing.T) {
 	now := uint32(time.Now().Unix())
 
 	// storing returns a storing peer record for the blockchain with a time relative to now, signed by the key. The peer has the addresses given.
+	// The flags of the record are the low 2 bits of the height, and bit 6, which has no meaning.
 	storing := func(publicKey ed25519.PublicKey, privateKey ed25519.PrivateKey, signedBlockchain ed25519.PublicKey, height uint64, timeOffset int64, ips ...string) (record protocol.StoringPeer) {
-		record = protocol.StoringPeer{PeerRecord: protocol.PeerRecord{PublicKey: publicKey, IPv4: testRecordAddresses(112, ips...)}, BlockchainVersion: 1, BlockchainHeight: height, Time: uint32(int64(now) + timeOffset)}
-		record.Signature = protocol.BlockchainRecordSign(privateKey, signedBlockchain, record.BlockchainVersion, record.BlockchainHeight, record.Time)
+		record = protocol.StoringPeer{PeerRecord: protocol.PeerRecord{PublicKey: publicKey, IPv4: testRecordAddresses(112, ips...)}}
+		record.Record = protocol.BlockchainRecordSign(privateKey, signedBlockchain, 1, height, uint8(height&3|1<<6), uint32(int64(now)+timeOffset))
 		return record
 	}
 
@@ -184,7 +185,7 @@ func TestResponseBlockchain(t *testing.T) {
 	noAddressKey, noAddressPrivateKey := newKey()
 
 	changedHeight := storing(reportedKey, reportedPrivateKey, blockchainKey, 20, 0, "203.0.113.20")
-	changedHeight.BlockchainHeight++
+	changedHeight.Record.Count++
 
 	closest := []protocol.PeerRecord{{PublicKey: otherKey, IPv4: testRecordAddresses(112, "203.0.113.9")}}
 	closeKey, _ := newKey()
@@ -253,8 +254,11 @@ func TestResponseBlockchain(t *testing.T) {
 		if !ok || !bytes.Equal(node.ID, expected[n].publicKey) || !info.Peer.PublicKey.Equal(expected[n].publicKey) {
 			t.Fatalf("lookup in DHT B: storing peer %d is %x", n, node.ID)
 		}
-		if info.Version != 1 || info.Height != expected[n].height || info.Time.Unix() != int64(now)-expected[n].timeAgo {
-			t.Errorf("lookup in DHT B: storing peer %d with version %d, height %d, time %s", n, info.Version, info.Height, info.Time)
+		if info.Version != 1 || info.Count != expected[n].height || info.Time.Unix() != int64(now)-expected[n].timeAgo {
+			t.Errorf("lookup in DHT B: storing peer %d with version %d, count %d, time %s", n, info.Version, info.Count, info.Time)
+		}
+		if info.CompleteBlocks != (expected[n].height&protocol.BlockchainFlagCompleteBlocks > 0) || info.CompleteFiles != (expected[n].height&protocol.BlockchainFlagCompleteFiles > 0) {
+			t.Errorf("lookup in DHT B: storing peer %d with COMPLETE_BLOCKS %t and COMPLETE_FILES %t, flags %#x", n, info.CompleteBlocks, info.CompleteFiles, expected[n].height&3)
 		}
 		if expected[n].peer != nil && info.Peer != expected[n].peer {
 			t.Errorf("lookup in DHT B: storing peer %d is not the peer of the peer list", n)

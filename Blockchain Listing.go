@@ -3,7 +3,7 @@ File Name:  Blockchain Listing.go
 Copyright:  2026 Kleissner Ventures Ltd
 Author:     Peter Kleissner
 
-Listings of DHT B (whitepaper § Protocol, § Announcement). A listing is the statement of a peer that it stores a blockchain, received in a B_STORE_BLOCKCHAIN request.
+Listings of DHT B (whitepaper § Protocol, § Announcement). A listing is the statement of a peer that it stores data of a blockchain, received in a B_STORE_BLOCKCHAIN request.
 The peer that keeps it reports the storing peer when it answers B_FIND_BLOCKCHAIN for that blockchain. Listings are held in memory.
 */
 
@@ -27,9 +27,9 @@ const listingsRecentTime = 13 * time.Hour
 
 // blockchainListing is one listing: a peer that stores a blockchain.
 type blockchainListing struct {
-	record     protocol.BlockchainStore // Blockchain record, signed by the storing peer
-	peerPublic *protocol.PeerRecord     // Peer record of the storing peer to share over a connection that is not local. Nil if it has no address to share over it.
-	peerLocal  *protocol.PeerRecord     // Peer record of the storing peer to share over a local connection.
+	record     protocol.BlockchainRecord // Blockchain record, signed by the storing peer
+	peerPublic *protocol.PeerRecord      // Peer record of the storing peer to share over a connection that is not local. Nil if it has no address to share over it.
+	peerLocal  *protocol.PeerRecord      // Peer record of the storing peer to share over a local connection.
 }
 
 // blockchainListings are the listings by the Peer ID of the blockchain and the Peer ID of the storing peer.
@@ -41,7 +41,7 @@ type blockchainListings struct {
 // listingAdd keeps the blockchain record of a B_STORE_BLOCKCHAIN request from the peer as listing. The record must be valid.
 // The addresses of the peer are those to share at this time, one per family. A peer without an address to share is not listed.
 // A listing of the peer for the same blockchain is replaced, unless its record is newer.
-func (peer *PeerInfo) listingAdd(record *protocol.BlockchainStore) {
+func (peer *PeerInfo) listingAdd(record *protocol.BlockchainRecord) {
 	listing := &blockchainListing{
 		record:     *record,
 		peerPublic: peer.peer2Record(false, true, true, respondAddressesMaxDHTB),
@@ -141,13 +141,7 @@ func (backend *Backend) listingsStoring(blockchainPublicKey, requesterPublicKey 
 		}
 
 		if peerRecord := listing.peerRecord(allowLocal, allowIPv4, allowIPv6); peerRecord != nil {
-			storing = append(storing, protocol.StoringPeer{
-				PeerRecord:        *peerRecord,
-				BlockchainVersion: listing.record.Version,
-				BlockchainHeight:  listing.record.Height,
-				Time:              listing.record.Time,
-				Signature:         listing.record.Signature,
-			})
+			storing = append(storing, protocol.StoringPeer{PeerRecord: *peerRecord, Record: listing.record})
 		}
 	}
 

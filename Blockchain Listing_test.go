@@ -50,11 +50,10 @@ func testStoringPeerNew(t *testing.T, backend *Backend, ips ...string) (storing 
 
 // store lets the backend handle a B_STORE_BLOCKCHAIN request of the peer with one blockchain record, signed by the peer.
 func (storing *testStoringPeer) store(blockchainPublicKey ed25519.PublicKey, version, height uint64, recordTime time.Time) {
-	record := protocol.BlockchainStore{PublicKey: blockchainPublicKey, Version: version, Height: height, Time: uint32(recordTime.Unix())}
-	record.Signature = protocol.BlockchainRecordSign(storing.privateKey, record.PublicKey, record.Version, record.Height, record.Time)
+	record := protocol.BlockchainRecordSign(storing.privateKey, blockchainPublicKey, version, height, 0, uint32(recordTime.Unix()))
 
 	announcement := &protocol.MessageAnnouncement{MessageRaw: &protocol.MessageRaw{}}
-	announcement.StoreBlockchain = []protocol.BlockchainStore{record}
+	announcement.StoreBlockchain = []protocol.BlockchainRecord{record}
 
 	storing.peer.cmdAnouncement(announcement, nil)
 }
@@ -97,10 +96,10 @@ func TestListingAdd(t *testing.T) {
 			case storing.PublicKey.Equal(peerB.peer.PublicKey):
 				name = "B"
 			}
-			if !protocol.BlockchainRecordValid(storing.PublicKey, key, storing.BlockchainVersion, storing.BlockchainHeight, storing.Time, storing.Signature, now) {
+			if !testRecordValid(storing.PublicKey, key, &storing.Record, now) {
 				name += "(invalid)"
 			}
-			result = append(result, name+":"+string(rune('0'+storing.BlockchainHeight)))
+			result = append(result, name+":"+string(rune('0'+storing.Record.Count)))
 		}
 		sort.Strings(result)
 		return strings.Join(result, " ")
@@ -139,7 +138,7 @@ func TestListingAdd(t *testing.T) {
 	peerLoopback.store(key2, 1, 8, now)
 
 	announcement := &protocol.MessageAnnouncement{MessageRaw: &protocol.MessageRaw{}}
-	announcement.StoreBlockchain = []protocol.BlockchainStore{{PublicKey: key2, Version: 1, Height: 9, Time: uint32(now.Unix())}}
+	announcement.StoreBlockchain = []protocol.BlockchainRecord{{PublicKey: key2, Version: 1, Count: 9, Time: uint32(now.Unix())}}
 	peerA.peer.cmdAnouncement(announcement, nil)
 
 	check("records not kept", key2, "B:5")
@@ -199,16 +198,16 @@ func TestListingsStoring(t *testing.T) {
 				ipv6 = record.IPv6[0].IP.String()
 			}
 
-			listing, ok := expected[record.BlockchainHeight]
+			listing, ok := expected[record.Record.Count]
 			if !ok {
-				t.Fatalf("%s: storing peer %d of height %d is not expected, or returned twice", name, n, record.BlockchainHeight)
+				t.Fatalf("%s: storing peer %d of height %d is not expected, or returned twice", name, n, record.Record.Count)
 			}
-			delete(expected, record.BlockchainHeight)
+			delete(expected, record.Record.Count)
 
 			if ipv4 != listing.ipv4 || ipv6 != listing.ipv6 {
-				t.Fatalf("%s: storing peer %d of height %d with addresses '%s' '%s', expected '%s' '%s'", name, n, record.BlockchainHeight, ipv4, ipv6, listing.ipv4, listing.ipv6)
+				t.Fatalf("%s: storing peer %d of height %d with addresses '%s' '%s', expected '%s' '%s'", name, n, record.Record.Count, ipv4, ipv6, listing.ipv4, listing.ipv6)
 			}
-			if !protocol.BlockchainRecordValid(record.PublicKey, key, record.BlockchainVersion, record.BlockchainHeight, record.Time, record.Signature, at) {
+			if !testRecordValid(record.PublicKey, key, &record.Record, at) {
 				t.Fatalf("%s: blockchain record of storing peer %d is not valid", name, n)
 			}
 		}
@@ -242,7 +241,7 @@ func TestListingsStoring(t *testing.T) {
 		if len(storing) != 1 {
 			t.Fatalf("random pick: %d storing peers, expected 1", len(storing))
 		}
-		picked[storing[0].BlockchainHeight]++
+		picked[storing[0].Record.Count]++
 	}
 	for _, listing := range public {
 		if picked[listing.height] < 130 || picked[listing.height] > 270 {
@@ -310,7 +309,7 @@ func TestListingsStoringRecent(t *testing.T) {
 				t.Fatalf("%s: %d storing peers, expected %d", name, len(storing), count)
 			}
 			for place, record := range storing {
-				picked[place][record.BlockchainHeight]++
+				picked[place][record.Record.Count]++
 			}
 		}
 
@@ -410,10 +409,10 @@ func TestAnnouncementResponseCached(t *testing.T) {
 		if len(storing[0].IPv4) != 0 || len(storing[0].IPv6) != 0 {
 			t.Errorf("%s: the peer lists itself with %d IPv4 and %d IPv6 addresses", name, len(storing[0].IPv4), len(storing[0].IPv6))
 		}
-		if storing[0].BlockchainVersion != version || storing[0].BlockchainHeight != height {
-			t.Errorf("%s: the peer lists itself with version %d, height %d, expected version %d, height %d", name, storing[0].BlockchainVersion, storing[0].BlockchainHeight, version, height)
+		if storing[0].Record.Version != version || storing[0].Record.Count != height {
+			t.Errorf("%s: the peer lists itself with version %d, height %d, expected version %d, height %d", name, storing[0].Record.Version, storing[0].Record.Count, version, height)
 		}
-		if !protocol.BlockchainRecordValid(self, other, storing[0].BlockchainVersion, storing[0].BlockchainHeight, storing[0].Time, storing[0].Signature, time.Now()) {
+		if !testRecordValid(self, other, &storing[0].Record, time.Now()) {
 			t.Errorf("%s: the blockchain record of the peer is not valid", name)
 		}
 	}
@@ -542,7 +541,7 @@ func TestAnnouncementResponseListing(t *testing.T) {
 			if !bytes.Equal(record.PublicKey, records[0].Storing[n].PublicKey) {
 				t.Fatalf("%s: storing peer %d is not the expected one", test.name, n)
 			}
-			if !protocol.BlockchainRecordValid(record.PublicKey, test.key, record.BlockchainVersion, record.BlockchainHeight, record.Time, record.Signature, now) {
+			if !testRecordValid(record.PublicKey, test.key, &record.Record, now) {
 				t.Fatalf("%s: blockchain record of storing peer %d is not valid", test.name, n)
 			}
 
@@ -696,4 +695,9 @@ func TestAnnouncementResponseStoringLimit(t *testing.T) {
 			t.Fatalf("limit %d: %d storing peers decoded, expected %d", test.limit, decoded, count)
 		}
 	}
+}
+
+// testRecordValid returns whether the blockchain record is one of the blockchain and valid for the storing peer at the time now.
+func testRecordValid(storingPeerPublicKey, blockchainPublicKey ed25519.PublicKey, record *protocol.BlockchainRecord, now time.Time) bool {
+	return record.PublicKey.Equal(blockchainPublicKey) && protocol.BlockchainRecordValid(storingPeerPublicKey, record, now)
 }

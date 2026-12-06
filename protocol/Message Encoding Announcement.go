@@ -30,12 +30,12 @@ type MessageAnnouncement struct {
 
 // Requests are the request records carried in an announcement. Records of the same type are merged.
 type Requests struct {
-	FindSelf        uint8             // A_FIND_SELF: limit of the request for closest peers to the sender. 0 for no request.
-	FindPeer        []FindKey         // A_FIND_PEER: Peer IDs to request closest peers for
-	FindBlockchain  []FindKey         // B_FIND_BLOCKCHAIN: Peer IDs to request storing peers for
-	StoreBlockchain []BlockchainStore // B_STORE_BLOCKCHAIN: blockchains the sender stores
-	FindKeyword     []FindKey         // C_FIND_KEYWORD: keys of keywords to request announcing peers for
-	StoreKeyword    []KeywordRecord   // C_STORE_KEYWORD: keywords the sender announces
+	FindSelf        uint8              // A_FIND_SELF: limit of the request for closest peers to the sender. 0 for no request.
+	FindPeer        []FindKey          // A_FIND_PEER: Peer IDs to request closest peers for
+	FindBlockchain  []FindKey          // B_FIND_BLOCKCHAIN: Peer IDs to request storing peers for
+	StoreBlockchain []BlockchainRecord // B_STORE_BLOCKCHAIN: blockchain records of the blockchains the sender stores data of
+	FindKeyword     []FindKey          // C_FIND_KEYWORD: keys of keywords to request announcing peers for
+	StoreKeyword    []KeywordRecord    // C_STORE_KEYWORD: keywords the sender announces
 }
 
 // FindKey is one key of A_FIND_PEER, B_FIND_BLOCKCHAIN or C_FIND_KEYWORD with the limit of its request record.
@@ -47,15 +47,6 @@ type FindKey struct {
 // IsEmpty is true if there are no requests.
 func (r *Requests) IsEmpty() bool {
 	return r == nil || r.FindSelf == 0 && len(r.FindPeer) == 0 && len(r.FindBlockchain) == 0 && len(r.StoreBlockchain) == 0 && len(r.FindKeyword) == 0 && len(r.StoreKeyword) == 0
-}
-
-// BlockchainStore is one item of B_STORE_BLOCKCHAIN: the blockchain record of a blockchain the sender stores.
-type BlockchainStore struct {
-	PublicKey ed25519.PublicKey           // Peer ID of the blockchain
-	Version   uint64                      // Blockchain version stored
-	Height    uint64                      // Blockchain height stored: the count of blocks stored from block 0 on, without a gap
-	Time      uint32                      // Time of the record, Unix time in seconds, UTC
-	Signature [ed25519.SignatureSize]byte // Signature by the sender, see BlockchainRecordSign
 }
 
 // Features are sent as bit array in the Announcement message.
@@ -74,9 +65,6 @@ const (
 	RequestCFindKeyword     = 4 // C_FIND_KEYWORD: request peers that announced the keyword of each key (DHT C)
 	RequestCStoreKeyword    = 5 // C_STORE_KEYWORD: sender announces the listed keywords (DHT C)
 )
-
-// blockchainStoreSize is the size of one item of B_STORE_BLOCKCHAIN: Peer ID (32) + version (8) + height (8) + time (4) + signature (64).
-const blockchainStoreSize = 116
 
 // announcementPayloadHeaderSize is the size of the Announcement and Response payload header up to the User Agent.
 const announcementPayloadHeaderSize = 23
@@ -213,17 +201,14 @@ func DecodeAnnouncement(msg *MessageRaw) (result *MessageAnnouncement, err error
 			}
 
 		case RequestBStoreBlockchain:
-			if len(record.Data)%blockchainStoreSize != 0 {
+			if len(record.Data)%blockchainRecordSize != 0 {
 				return nil, errors.New("announcement: invalid B_STORE_BLOCKCHAIN list")
 			}
 
-			for data := record.Data; len(data) > 0; data = data[blockchainStoreSize:] {
-				item := BlockchainStore{PublicKey: make(ed25519.PublicKey, ed25519.PublicKeySize)}
+			for data := record.Data; len(data) > 0; data = data[blockchainRecordSize:] {
+				item := BlockchainRecord{PublicKey: make(ed25519.PublicKey, ed25519.PublicKeySize)}
 				copy(item.PublicKey, data[0:32])
-				item.Version = binary.LittleEndian.Uint64(data[32 : 32+8])
-				item.Height = binary.LittleEndian.Uint64(data[40 : 40+8])
-				item.Time = binary.LittleEndian.Uint32(data[48 : 48+4])
-				copy(item.Signature[:], data[52:52+64])
+				decodeBlockchainRecordInfo(data[32:], &item)
 
 				result.StoreBlockchain = append(result.StoreBlockchain, item)
 			}
@@ -397,14 +382,10 @@ func EncodeAnnouncement(sendUA bool, requests *Requests, features byte, blockcha
 		b.addKeys(RequestBFindBlockchain, requests.FindBlockchain)
 
 		var items [][]byte
-		for _, item := range requests.StoreBlockchain {
-			data := make([]byte, blockchainStoreSize)
-			copy(data[0:32], item.PublicKey)
-			binary.LittleEndian.PutUint64(data[32:32+8], item.Version)
-			binary.LittleEndian.PutUint64(data[40:40+8], item.Height)
-			binary.LittleEndian.PutUint32(data[48:48+4], item.Time)
-			copy(data[52:52+64], item.Signature[:])
-			items = append(items, data)
+		for n := range requests.StoreBlockchain {
+			data := make([]byte, ed25519.PublicKeySize, blockchainRecordSize)
+			copy(data, requests.StoreBlockchain[n].PublicKey)
+			items = append(items, appendBlockchainRecordInfo(data, &requests.StoreBlockchain[n]))
 		}
 		b.addList(RequestBStoreBlockchain, items)
 

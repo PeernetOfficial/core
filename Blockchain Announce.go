@@ -33,17 +33,16 @@ type blockchainAnnounced struct {
 
 // announceBlockchain announces the own blockchain in the given version and height: it sends a B_STORE_BLOCKCHAIN request with one blockchain record,
 // signed at the current time, to the gamma closest peers to the own Peer ID in the routing table. It returns the count of peers the request was sent to.
-// A blockchain of height 0 is not announced.
+// The count of blocks of the record is the height, with COMPLETE_BLOCKS. A blockchain of height 0 is not announced.
 func (backend *Backend) announceBlockchain(version, height uint64) (sent int) {
 	if height == 0 {
 		return 0
 	}
 
-	record := protocol.BlockchainStore{PublicKey: backend.peerPublicKey, Version: version, Height: height, Time: uint32(time.Now().Unix())}
-	record.Signature = protocol.BlockchainRecordSign(backend.peerPrivateKey, record.PublicKey, record.Version, record.Height, record.Time)
+	record := protocol.BlockchainRecordSign(backend.peerPrivateKey, backend.peerPublicKey, version, height, protocol.BlockchainFlagCompleteBlocks, uint32(time.Now().Unix()))
 
 	for _, node := range backend.nodesDHT.GetClosestContacts(gamma, backend.peerPublicKey, nil) {
-		node.Info.(*PeerInfo).sendAnnouncement(false, &protocol.Requests{StoreBlockchain: []protocol.BlockchainStore{record}}, nil)
+		node.Info.(*PeerInfo).sendAnnouncement(false, &protocol.Requests{StoreBlockchain: []protocol.BlockchainRecord{record}}, nil)
 		sent++
 	}
 

@@ -275,12 +275,15 @@ func (peerSource *PeerInfo) storing2Nodes(blockchainPublicKey ed25519.PublicKey,
 
 	for n := range records {
 		record := &records[n]
-		if !protocol.BlockchainRecordValid(record.PublicKey, blockchainPublicKey, record.BlockchainVersion, record.BlockchainHeight, record.Time, record.Signature, now) {
+		blockchainRecord := record.Record
+		blockchainRecord.PublicKey = blockchainPublicKey
+
+		if !protocol.BlockchainRecordValid(record.PublicKey, &blockchainRecord, now) {
 			continue
 		}
 
 		for _, node := range peerSource.records2Nodes([]protocol.PeerRecord{record.PeerRecord}, allowLocal) {
-			storing := &BlockchainStoring{Peer: node.Info.(*PeerInfo), Version: record.BlockchainVersion, Height: record.BlockchainHeight, Time: time.Unix(int64(record.Time), 0)}
+			storing := &BlockchainStoring{Peer: node.Info.(*PeerInfo), Version: record.Record.Version, Count: record.Record.Count, CompleteBlocks: record.Record.CompleteBlocks(), CompleteFiles: record.Record.CompleteFiles(), Time: time.Unix(int64(record.Record.Time), 0)}
 			nodes = append(nodes, &dht.Node{ID: node.ID, LastSeen: node.LastSeen, Info: storing})
 		}
 	}
@@ -327,15 +330,10 @@ func (backend *Backend) selfPeerRecord() (result protocol.PeerRecord) {
 }
 
 // selfStoringPeer returns self as storing peer of the blockchain: the peer record of self and the blockchain record, signed at the current time.
-func (backend *Backend) selfStoringPeer(blockchainPublicKey ed25519.PublicKey, version, height uint64) (result protocol.StoringPeer) {
-	recordTime := uint32(time.Now().Unix())
-
+func (backend *Backend) selfStoringPeer(blockchainPublicKey ed25519.PublicKey, version, count uint64, flags uint8) (result protocol.StoringPeer) {
 	return protocol.StoringPeer{
-		PeerRecord:        backend.selfPeerRecord(),
-		BlockchainVersion: version,
-		BlockchainHeight:  height,
-		Time:              recordTime,
-		Signature:         protocol.BlockchainRecordSign(backend.peerPrivateKey, blockchainPublicKey, version, height, recordTime),
+		PeerRecord: backend.selfPeerRecord(),
+		Record:     protocol.BlockchainRecordSign(backend.peerPrivateKey, blockchainPublicKey, version, count, flags, uint32(time.Now().Unix())),
 	}
 }
 

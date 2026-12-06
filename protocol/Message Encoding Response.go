@@ -41,13 +41,10 @@ type ResponseRecord struct {
 	IsLast     bool             // Bit 7 of the peer record count: no more results follow for the key. A key with no peer records and IsLast was not found.
 }
 
-// StoringPeer is a peer that stores the requested blockchain: its peer record and the fields of its blockchain record.
+// StoringPeer is a peer that stores data of the requested blockchain: its peer record and its blockchain record.
 type StoringPeer struct {
 	PeerRecord
-	BlockchainVersion uint64                      // Blockchain version stored
-	BlockchainHeight  uint64                      // Blockchain height stored: the count of blocks stored from block 0 on, without a gap
-	Time              uint32                      // Time of the blockchain record, Unix time in seconds, UTC
-	Signature         [ed25519.SignatureSize]byte // Signature by the storing peer, see BlockchainRecordSign
+	Record BlockchainRecord // Blockchain record of the storing peer. Its Peer ID of the blockchain is the requested key.
 }
 
 // AnnouncingPeer is a peer that announced the requested keyword: its peer record and its keyword record.
@@ -91,9 +88,6 @@ const (
 
 // PeerRecordAddressesMax is the maximum count of addresses per family in a peer record. Each count takes 2 bits of the address counts.
 const PeerRecordAddressesMax = 3
-
-// storingBlockchainInfoSize is the size of the data that follows the peer record of a storing peer in B_RESPONSE_BLOCKCHAIN: version (8) + height (8) + time (4) + signature (64).
-const storingBlockchainInfoSize = 84
 
 // responsePayloadTarget is the payload size that a response message with more than one record stays within: a record that would exceed it starts a new message.
 // A packet of that payload size is 1232 bytes, the size a packet should not exceed.
@@ -181,14 +175,12 @@ func DecodeResponse(msg *MessageRaw) (result *MessageResponse, err error) {
 					}
 					data = data[size:]
 
-					if len(data) < storingBlockchainInfoSize {
+					if len(data) < blockchainRecordInfoSize {
 						return nil, errors.New("response: peer record overflow")
 					}
-					storing.BlockchainVersion = binary.LittleEndian.Uint64(data[0:8])
-					storing.BlockchainHeight = binary.LittleEndian.Uint64(data[8:16])
-					storing.Time = binary.LittleEndian.Uint32(data[16:20])
-					copy(storing.Signature[:], data[20:84])
-					data = data[storingBlockchainInfoSize:]
+					storing.Record.PublicKey = record.Key
+					decodeBlockchainRecordInfo(data, &storing.Record)
+					data = data[blockchainRecordInfoSize:]
 
 					record.Storing = append(record.Storing, storing)
 				}
@@ -348,10 +340,7 @@ func encodeResponseRecord(record *ResponseRecord) (data []byte, err error) {
 					return nil, err
 				}
 
-				data = binary.LittleEndian.AppendUint64(data, record.Storing[n].BlockchainVersion)
-				data = binary.LittleEndian.AppendUint64(data, record.Storing[n].BlockchainHeight)
-				data = binary.LittleEndian.AppendUint32(data, record.Storing[n].Time)
-				data = append(data, record.Storing[n].Signature[:]...)
+				data = appendBlockchainRecordInfo(data, &record.Storing[n].Record)
 			}
 		}
 
