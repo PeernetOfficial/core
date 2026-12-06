@@ -141,15 +141,15 @@ func TestAnnouncementResponseAddresses(t *testing.T) {
 			if !storing.PublicKey.Equal(self) || len(storing.IPv4) != 0 || len(storing.IPv6) != 0 {
 				t.Errorf("record %d: storing peer with %d IPv4 and %d IPv6 addresses", n, len(storing.IPv4), len(storing.IPv6))
 			}
-			if storing.BlockchainVersion != expected[n].version || storing.BlockchainHeight != expected[n].height {
-				t.Errorf("record %d: storing peer of version %d, height %d, expected version %d, height %d", n, storing.BlockchainVersion, storing.BlockchainHeight, expected[n].version, expected[n].height)
+			if storing.Record.Version != expected[n].version || storing.Record.Count != expected[n].height || storing.Record.Flags != protocol.BlockchainFlagCompleteBlocks {
+				t.Errorf("record %d: storing peer of version %d, height %d, expected version %d, height %d", n, storing.Record.Version, storing.Record.Count, expected[n].version, expected[n].height)
 			}
 
 			// Its blockchain record is signed by it at the current time.
-			if !protocol.BlockchainRecordValid(self, record.Key, storing.BlockchainVersion, storing.BlockchainHeight, storing.Time, storing.Signature, time.Now()) {
+			if !testRecordValid(self, record.Key, &storing.Record, time.Now()) {
 				t.Errorf("record %d: blockchain record of the storing peer is not valid", n)
 			}
-			if age := time.Now().Unix() - int64(storing.Time); age < 0 || age > 60 {
+			if age := time.Now().Unix() - int64(storing.Record.Time); age < 0 || age > 60 {
 				t.Errorf("record %d: blockchain record of the storing peer is %d seconds old", n, age)
 			}
 		}
@@ -339,8 +339,8 @@ func TestAnnouncementResponseBlockchainHeight(t *testing.T) {
 			t.Fatalf("height %d: %d storing peers, expected %d", height, len(records[0].Storing), expected)
 		}
 		for _, storing := range records[0].Storing {
-			if !storing.PublicKey.Equal(self) || storing.BlockchainHeight != uint64(height) || storing.BlockchainVersion != 0 {
-				t.Fatalf("height %d: storing peer of version %d, height %d", height, storing.BlockchainVersion, storing.BlockchainHeight)
+			if !storing.PublicKey.Equal(self) || storing.Record.Count != uint64(height) || storing.Record.Version != 0 {
+				t.Fatalf("height %d: storing peer of version %d, height %d", height, storing.Record.Version, storing.Record.Count)
 			}
 		}
 	}
@@ -363,9 +363,9 @@ func TestAnnouncementStoreNoResponse(t *testing.T) {
 	sender := &PeerInfo{Backend: backend, PublicKey: senderPublicKey}
 	key, _, _ := ed25519.GenerateKey(rand.Reader)
 
-	valid := protocol.BlockchainStore{PublicKey: key, Version: 1, Height: 1, Time: uint32(time.Now().Unix())}
-	valid.Signature = protocol.BlockchainRecordSign(senderPrivateKey, valid.PublicKey, valid.Version, valid.Height, valid.Time)
-	invalid := protocol.BlockchainStore{PublicKey: key, Version: 1, Height: 1}
+	valid := testKeywordRecord(t, senderPrivateKey, key, 1, time.Now(), 1)
+	invalid := valid
+	invalid.Blocks[0]++
 
 	for _, test := range []struct {
 		name     string
@@ -373,11 +373,11 @@ func TestAnnouncementStoreNoResponse(t *testing.T) {
 		expected int
 	}{
 		{"no requests", protocol.Requests{}, 1},
-		{"store request", protocol.Requests{StoreBlockchain: []protocol.BlockchainStore{valid}}, 0},
-		{"store request with a record that is not valid", protocol.Requests{StoreBlockchain: []protocol.BlockchainStore{invalid}}, 0},
-		{"store request and A_FIND_SELF", protocol.Requests{StoreBlockchain: []protocol.BlockchainStore{valid}, FindSelf: 5}, 1},
-		{"store request and A_FIND_PEER", protocol.Requests{StoreBlockchain: []protocol.BlockchainStore{valid}, FindPeer: testFindKeys(5, key)}, 1},
-		{"store request and B_FIND_BLOCKCHAIN", protocol.Requests{StoreBlockchain: []protocol.BlockchainStore{valid}, FindBlockchain: testFindKeys(5, key)}, 1},
+		{"store request", protocol.Requests{StoreKeyword: []protocol.KeywordRecord{valid}}, 0},
+		{"store request with a record that is not valid", protocol.Requests{StoreKeyword: []protocol.KeywordRecord{invalid}}, 0},
+		{"store request and A_FIND_SELF", protocol.Requests{StoreKeyword: []protocol.KeywordRecord{valid}, FindSelf: 5}, 1},
+		{"store request and A_FIND_PEER", protocol.Requests{StoreKeyword: []protocol.KeywordRecord{valid}, FindPeer: testFindKeys(5, key)}, 1},
+		{"store request and B_FIND_BLOCKCHAIN", protocol.Requests{StoreKeyword: []protocol.KeywordRecord{valid}, FindBlockchain: testFindKeys(5, key)}, 1},
 		{"B_FIND_BLOCKCHAIN", protocol.Requests{FindBlockchain: testFindKeys(5, key)}, 1},
 	} {
 		responses = 0
@@ -387,126 +387,6 @@ func TestAnnouncementStoreNoResponse(t *testing.T) {
 			t.Errorf("%s: %d Responses, expected %d", test.name, responses, test.expected)
 		}
 	}
-}
-
-// TestStoreBlockchainValid checks which blockchain records of a B_STORE_BLOCKCHAIN request are handled: those signed by the sender with a time that is valid.
-func TestStoreBlockchainValid(t *testing.T) {
-	self, _, _ := ed25519.GenerateKey(rand.Reader)
-
-	backend := &Backend{peerPublicKey: self, UserBlockchain: &blockchain.Blockchain{}, networks: &Networks{}, Config: &Config{}}
-	backend.initFilters()
-	backend.nodesDHT = dht.NewDHT(&dht.Node{ID: self}, 256, bucketSize, alpha, beta, gamma, delta)
-
-	var handled []*protocol.BlockchainStore
-	backend.Filters.IncomingRequest = func(peer *PeerInfo, RequestType int, Key []byte, Info interface{}) {
-		if RequestType == protocol.RequestBStoreBlockchain {
-			handled = append(handled, Info.(*protocol.BlockchainStore))
-		}
-	}
-
-	senderPublicKey, senderPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
-	_, otherPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
-	sender := &PeerInfo{Backend: backend, PublicKey: senderPublicKey}
-
-	now := time.Now().Unix()
-
-	// record returns a blockchain record with a time relative to now, signed by the key.
-	record := func(privateKey ed25519.PrivateKey, version, height uint64, timeOffset int64) (record protocol.BlockchainStore) {
-		blockchainPublicKey, _, _ := ed25519.GenerateKey(rand.Reader)
-		record = protocol.BlockchainStore{PublicKey: blockchainPublicKey, Version: version, Height: height, Time: uint32(now + timeOffset)}
-		record.Signature = protocol.BlockchainRecordSign(privateKey, record.PublicKey, record.Version, record.Height, record.Time)
-		return record
-	}
-
-	changedHeight := record(senderPrivateKey, 1, 4, 0)
-	changedHeight.Height++
-
-	announcement := &protocol.MessageAnnouncement{MessageRaw: &protocol.MessageRaw{}}
-	announcement.StoreBlockchain = []protocol.BlockchainStore{
-		record(senderPrivateKey, 1, 1, 0),        // valid
-		record(otherPrivateKey, 1, 2, 0),         // signed by another peer
-		{PublicKey: self, Version: 1, Height: 3}, // without signature and time
-		changedHeight,                            // height changed after signing
-		record(senderPrivateKey, 1, 5, -25*3600), // 25 hours in the past
-		record(senderPrivateKey, 1, 6, 2*3600),   // 2 hours in the future
-		record(senderPrivateKey, 1, 7, -23*3600), // valid, 23 hours in the past
-		record(senderPrivateKey, 1, 8, 1800),     // valid, 30 minutes in the future
-	}
-
-	sender.cmdAnouncement(announcement, nil)
-
-	if len(handled) != 3 || handled[0].Height != 1 || handled[1].Height != 7 || handled[2].Height != 8 {
-		heights := []uint64{}
-		for _, record := range handled {
-			heights = append(heights, record.Height)
-		}
-		t.Fatalf("blockchain records handled: heights %v, expected 1, 7 and 8", heights)
-	}
-}
-
-// TestStoreBlockchainEmbedded checks that a B_STORE_BLOCKCHAIN request in an Announcement that arrives in a Traverse or Relay message is ignored:
-// it is not handled and not kept as listing. Another request of the same Announcement is answered.
-// The same store request received from a peer with a connection is handled and kept.
-func TestStoreBlockchainEmbedded(t *testing.T) {
-	backend, network := testBackendLoopback(t)
-	testRootPeers(t)
-
-	handled, responses := 0, 0
-	backend.Filters.IncomingRequest = func(peer *PeerInfo, RequestType int, Key []byte, Info interface{}) {
-		if RequestType == protocol.RequestBStoreBlockchain {
-			handled++
-		}
-	}
-	backend.Filters.MessageOutResponse = func(peer *PeerInfo, packet *protocol.PacketRaw, records []protocol.ResponseRecord) {
-		responses++
-	}
-
-	// The relay is in the peer list, connected via a local connection.
-	relay, _, _ := testPeerSocket(t, backend, network)
-
-	senderPublicKey, senderPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
-	senderKeyPair := testKeyPair(t, senderPrivateKey)
-
-	record := protocol.BlockchainStore{PublicKey: senderPublicKey, Version: 1, Height: 1, Time: uint32(time.Now().Unix())}
-	record.Signature = protocol.BlockchainRecordSign(senderPrivateKey, record.PublicKey, record.Version, record.Height, record.Time)
-
-	check := func(name string, expectedHandled, expectedListings, expectedResponses int) {
-		t.Helper()
-
-		if _, listings := testListingsCount(backend); handled != expectedHandled || listings != expectedListings || responses != expectedResponses {
-			t.Errorf("%s: %d store requests handled, %d listings, %d Responses, expected %d, %d and %d", name, handled, listings, responses, expectedHandled, expectedListings, expectedResponses)
-		}
-		handled, responses = 0, 0
-	}
-
-	for _, test := range []struct {
-		name              string
-		findSelf          uint8
-		expectedResponses int
-	}{
-		{"store request", 0, 0},
-		{"store request and A_FIND_SELF", 5, 1},
-	} {
-		requests := &protocol.Requests{FindSelf: test.findSelf, StoreBlockchain: []protocol.BlockchainStore{record}}
-		announcement := protocol.EncodeAnnouncement(false, requests, 1<<protocol.FeatureIPv4Listen, 1, 1, "")[0]
-
-		// The Relay message as the relay forwards it.
-		msgRelay := testRelay(t, senderKeyPair, backend.peerPublicKey, relay.PublicKey, senderPublicKey, relay.PublicKey, protocol.CommandAnnouncement, 777, announcement)
-		relay.cmdRelay(testForwarded(msgRelay))
-		check(test.name+" in a Relay message", 0, 0, test.expectedResponses)
-
-		// The Traverse message as the relay forwards it. The address of the original sender is a local one, which is used since the message is received via a local connection.
-		msgTraverse := testTraverse(t, senderKeyPair, backend.peerPublicKey, relay.PublicKey, relay.PublicKey, protocol.CommandAnnouncement, announcement)
-		msgTraverse.IPv4, msgTraverse.PortIPv4 = net.ParseIP("10.0.0.7").To4(), 1001
-		relay.cmdTraverseReceive(msgTraverse, relay.connectionLatest)
-		check(test.name+" in a Traverse message", 0, 0, test.expectedResponses)
-	}
-
-	// The same store request from a peer with a connection.
-	sender := testPeerConnections(t, backend, "1.2.3.4")
-	sender.PublicKey = senderPublicKey
-	sender.cmdAnouncement(&protocol.MessageAnnouncement{MessageRaw: &protocol.MessageRaw{}, Requests: protocol.Requests{StoreBlockchain: []protocol.BlockchainStore{record}}}, nil)
-	check("store request from a peer with a connection", 1, 1, 0)
 }
 
 // TestPeer2Record checks the peer record of a peer by what may be shared.
@@ -724,7 +604,7 @@ func TestAnnouncementLimitZero(t *testing.T) {
 
 	requests := 0
 	backend.Filters.IncomingRequest = func(peer *PeerInfo, RequestType int, Key []byte, Info interface{}) {
-		if RequestType != protocol.RequestBStoreBlockchain {
+		if RequestType != protocol.RequestCStoreKeyword {
 			requests++
 		}
 	}
@@ -737,8 +617,7 @@ func TestAnnouncementLimitZero(t *testing.T) {
 	sender := testStoringPeerNew(t, backend)
 	key, _, _ := ed25519.GenerateKey(rand.Reader)
 
-	store := protocol.BlockchainStore{PublicKey: key, Version: 1, Height: 1, Time: uint32(time.Now().Unix())}
-	store.Signature = protocol.BlockchainRecordSign(sender.privateKey, store.PublicKey, store.Version, store.Height, store.Time)
+	store := testKeywordRecord(t, sender.privateKey, key, 1, time.Now(), 1)
 
 	// A_FIND_SELF with the limit 0 as request record: type, size of data 1, limit 0.
 	findSelfZero := []byte{protocol.RequestAFindSelf, 1, 0, 0}
@@ -757,8 +636,8 @@ func TestAnnouncementLimitZero(t *testing.T) {
 		{"all find requests, limit 0", protocol.Requests{FindPeer: testFindKeys(0, key), FindBlockchain: testFindKeys(0, backend.peerPublicKey)}, true, 1, 0, 0},
 		{"limit 0 and limit 1", protocol.Requests{FindPeer: append(testFindKeys(0, key), testFindKeys(1, key)...)}, true, 1, 1, 1},
 		{"limit 1", protocol.Requests{FindSelf: 1, FindPeer: testFindKeys(1, key), FindBlockchain: testFindKeys(1, backend.peerPublicKey)}, false, 1, 3, 3},
-		{"store request and find requests, limit 0", protocol.Requests{StoreBlockchain: []protocol.BlockchainStore{store}, FindPeer: testFindKeys(0, key), FindBlockchain: testFindKeys(0, key)}, true, 0, 0, 0},
-		{"store request and A_FIND_PEER, limit 1", protocol.Requests{StoreBlockchain: []protocol.BlockchainStore{store}, FindPeer: testFindKeys(1, key)}, true, 1, 1, 1},
+		{"store request and find requests, limit 0", protocol.Requests{StoreKeyword: []protocol.KeywordRecord{store}, FindPeer: testFindKeys(0, key), FindBlockchain: testFindKeys(0, key)}, true, 0, 0, 0},
+		{"store request and A_FIND_PEER, limit 1", protocol.Requests{StoreKeyword: []protocol.KeywordRecord{store}, FindPeer: testFindKeys(1, key)}, true, 1, 1, 1},
 	} {
 		// The announcement is handled as it is decoded from the packet. The record count follows the header of 23 bytes.
 		payload := protocol.EncodeAnnouncement(false, &test.requests, 1<<protocol.FeatureIPv4Listen, 0, 0, "")[0]

@@ -319,6 +319,12 @@ func (nets *Networks) packetWorker(queue chan networkWire) {
 				peer.cmdGetBlock(msg, connection)
 			}
 
+		case protocol.CommandSwarm:
+			if msg, _ := protocol.DecodeSwarm(raw); msg != nil {
+				nets.backend.Filters.MessageIn(peer, raw, msg)
+				peer.cmdSwarm(msg, connection)
+			}
+
 		default: // Unknown command
 			nets.backend.Filters.MessageIn(peer, raw, nil)
 

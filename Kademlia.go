@@ -192,15 +192,17 @@ func (backend *Backend) FindNode(publicKey ed25519.PublicKey, Timeout time.Durat
 
 // ---- Asynchronous Search ----
 
-// BlockchainStoring is a peer that stores a blockchain, as a lookup in DHT B reports it. Its blockchain record is valid.
+// BlockchainStoring is a peer that stores data of a blockchain, as a lookup in DHT B reports it. Its blockchain record is valid.
 type BlockchainStoring struct {
-	Peer    *PeerInfo // The peer that stores the blockchain. A peer that is not in the peer list is a virtual one.
-	Version uint64    // Blockchain version stored
-	Height  uint64    // Blockchain height stored: the count of blocks stored from block 0 on, without a gap
-	Time    time.Time // Time of its blockchain record
+	Peer           *PeerInfo // The peer that stores the data. A peer that is not in the peer list is a virtual one.
+	Version        uint64    // Blockchain version stored
+	Count          uint64    // Count of blocks stored of that version. They may be any blocks of the blockchain.
+	CompleteBlocks bool      // COMPLETE_BLOCKS: the blocks the peer stores are the blocks 0 to Count - 1.
+	CompleteFiles  bool      // COMPLETE_FILES: the peer stores every file of the file records of the blocks it stores.
+	Time           time.Time // Time of its blockchain record
 }
 
-// FindBlockchain starts a lookup for the peers that store the blockchain of the Peer ID: a lookup of the Peer ID in DHT A with the limit gamma,
+// FindBlockchain starts a lookup for the peers that store data of the blockchain of the Peer ID: a lookup of the Peer ID in DHT A with the limit gamma,
 // and B_FIND_BLOCKCHAIN requests for it to the peers of that lookup. Both requests are sent in the same Announcement. Non-blocking.
 // Each storing peer that a peer reports is handed over on the Storing channel of the search, the Info of its StoringNode is a *BlockchainStoring. A peer may be reported by several peers.
 // The caller reads the channel until TerminateSignal of the search is closed. The lookup ends when the gamma closest peers known have all answered, or when no peer is left to ask;

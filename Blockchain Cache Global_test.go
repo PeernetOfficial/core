@@ -11,6 +11,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	mathrand "math/rand"
+	"slices"
 	"testing"
 	"time"
 	"uuid"
@@ -158,8 +159,8 @@ func TestBlockchainCacheServe(t *testing.T) {
 		t.Helper()
 
 		blocks, err := testBlockRequest(t, name, peer, owner.peerPublicKey, version, target, 10*time.Second)
-		if expectRefused && err == nil {
-			t.Fatalf("%s: no error returned, %d blocks received", name, len(blocks))
+		if expectRefused && err != errTransferNotAvailable {
+			t.Fatalf("%s: %v returned with %d blocks, expected %v", name, err, len(blocks), errTransferNotAvailable)
 		} else if !expectRefused && err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -196,10 +197,10 @@ func TestBlockchainCacheServe(t *testing.T) {
 	request("other version", 1, protocol.BlockRange{Offset: 0, Limit: 1}, true)
 
 	// The owner has a new version of its blockchain, and the cache replaces the copy. The blocks of version 0 are no longer read.
-	_, read, found := backend.storedBlocks(owner.peerPublicKey, 0)
-	if !found {
-		t.Fatalf("version 0 of the copy not found")
-	} else if _, found = read(0); !found {
+	stored, read := backend.storedBlocks(owner.peerPublicKey, 0)
+	if !slices.Equal(stored, testRanges(0, height)) {
+		t.Fatalf("version 0 of the copy: blocks %v stored, expected the %d blocks from block 0 on", stored, height)
+	} else if _, found := read(0); !found {
 		t.Fatalf("block 0 of version 0 of the copy not found")
 	}
 

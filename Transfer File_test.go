@@ -10,10 +10,13 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"io"
 	"math"
 	"net"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -247,8 +250,9 @@ func testWait(t *testing.T, name string, timeout time.Duration, function func())
 }
 
 // TestFileTransfer requests ranges of a file through the packet workers of two backends on the loopback address. The peer that stores the file answers each request with the size of the file, the offset
-// and the size of the file data that follows: the data from the offset up to the limit or the end of the file, whichever comes first. A limit of 0 is answered with a size of 0, and so is an offset at or beyond the end.
+// and the size of the file data that follows: the data from the offset up to the limit or the end of the file, whichever comes first. A limit of 0 is answered with a size of 0.
 // The transfer ends at both peers when the data is complete. The one message of each transfer is the request.
+// A request with an offset at or beyond the end of the file is answered with Not available: the peer stores no file data at that offset.
 func TestFileTransfer(t *testing.T) {
 	network := testFilePeers(t, 300*1024+123, 0)
 	size := uint64(len(network.file))
@@ -269,9 +273,7 @@ func TestFileTransfer(t *testing.T) {
 		{"range that fills a data packet with the header", 777, 1179 - 24, 1179 - 24},
 		{"range that reaches beyond the end", size - 10, 100, 10},
 		{"last byte", size - 1, math.MaxUint64, 1},
-		{"offset at the end", size, 10, 0},
-		{"offset beyond the end", size + 1000, 10, 0},
-		{"largest offset and limit", math.MaxUint64, math.MaxUint64, 0},
+		{"limit 0 at the last byte", size - 1, 0, 0},
 	} {
 		var reader io.ReadCloser
 		var fileSize, transferSize uint64
@@ -344,6 +346,146 @@ func TestFileTransfer(t *testing.T) {
 	}
 }
 
+// testNotAvailable requests file data from peer B and fails the test unless B answers Not available: the request returns that error, and B sent one Transfer message with that control and the Lite ID of the request.
+func (network *testFileNetwork) testNotAvailable(t *testing.T, name string, hash []byte, offset, limit uint64) {
+	t.Helper()
+
+	var err error
+	testWait(t, name, 10*time.Second, func() {
+		_, _, _, _, err = network.peerB.FileTransferRequest(hash, offset, limit)
+	})
+	if err != errTransferNotAvailable {
+		t.Fatalf("%s: the request returned the error %v, expected %v", name, err, errTransferNotAvailable)
+	}
+
+	liteID := network.watchA.request(t, name)
+	if transfers, getBlocks := network.watchB.take(); len(transfers) != 1 || len(getBlocks) != 0 || transfers[0].Control != protocol.TransferControlNotAvailable || transfers[0].LiteID != liteID || !bytes.Equal(transfers[0].Hash, hash) {
+		t.Fatalf("%s: %d Transfer and %d Get Block messages sent by the peer that serves, expected one Transfer message with Not available", name, len(transfers), len(getBlocks))
+	}
+}
+
+// TestFileTransferNotAvailable checks the requests that a peer answers with Not available: it stores no file data at the offset of the request.
+func TestFileTransferNotAvailable(t *testing.T) {
+	network := testFilePeers(t, 5000, 0)
+	size := uint64(len(network.file))
+
+	unknown := make([]byte, protocol.HashSize)
+	rand.Read(unknown)
+	empty := testFile(t, network.backendB, 0)
+
+	for _, test := range []struct {
+		name          string
+		hash          []byte
+		offset, limit uint64
+	}{
+		{"offset at the end", network.hash, size, 10},
+		{"offset at the end, limit 0", network.hash, size, 0},
+		{"offset beyond the end", network.hash, size + 1000, 10},
+		{"largest offset and limit", network.hash, math.MaxUint64, math.MaxUint64},
+		{"file that is not stored", unknown, 0, 10},
+		{"file without data", empty, 0, 10},
+		{"file without data, limit 0", empty, 0, 0},
+	} {
+		network.testNotAvailable(t, test.name, test.hash, test.offset, test.limit)
+	}
+}
+
+// TestFileTransferPart requests data of a file that a peer stores parts of. The peer answers with the file data that it stores from the offset on without a gap, at most the limit,
+// and with Not available if it stores no file data at the offset. The header states the size of the file. Once the parts cover the file, the peer serves the whole file.
+func TestFileTransferPart(t *testing.T) {
+	network := testFilePeers(t, 1000, 0)
+	wh := network.backendB.UserWarehouse
+
+	// A second file of 300000 bytes, of which B stores the bytes 1000 to 4999 and 200000 to 200999.
+	file := make([]byte, 300000)
+	rand.Read(file)
+	hash := protocol.HashData(file)
+	size := uint64(len(file))
+
+	write := func(offset, count uint64, expectComplete bool) {
+		t.Helper()
+
+		if complete, status, err := wh.WritePart(hash, size, offset, file[offset:offset+count]); status != warehouse.StatusOK || complete != expectComplete {
+			t.Fatalf("writing the part at %d: status %d, complete %t: %v", offset, status, complete, err)
+		}
+	}
+	write(1000, 4000, false)
+	write(200000, 1000, false)
+
+	// request returns the data that B sends for the request.
+	request := func(name string, offset, limit, expected uint64) {
+		t.Helper()
+
+		var reader io.ReadCloser
+		var fileSize, transferSize uint64
+		var data []byte
+		var err, errRead error
+
+		testWait(t, name, 10*time.Second, func() {
+			if reader, fileSize, transferSize, _, err = network.peerB.FileTransferRequest(hash, offset, limit); err == nil {
+				data, errRead = io.ReadAll(reader)
+				reader.Close()
+			}
+		})
+
+		if err != nil || errRead != nil {
+			t.Fatalf("%s: the request returned the error %v, reading the error %v", name, err, errRead)
+		} else if fileSize != size || transferSize != expected {
+			t.Fatalf("%s: file size %d and size of the file data %d, expected %d and %d", name, fileSize, transferSize, size, expected)
+		} else if !bytes.Equal(data, file[offset:offset+expected]) {
+			t.Fatalf("%s: the %d bytes read are not the %d bytes of the file from the offset %d", name, len(data), expected, offset)
+		}
+
+		network.watchA.take()
+	}
+
+	request("start of the first part", 1000, math.MaxUint64, 4000)
+	request("start of the first part, limit of its size", 1000, 4000, 4000)
+	request("start of the first part, limit above its size", 1000, 4001, 4000)
+	request("start of the first part, limit below its size", 1000, 3999, 3999)
+	request("within the first part", 2500, 100, 100)
+	request("within the first part to its end", 2500, 100000, 2500)
+	request("last byte of the first part", 4999, 10, 1)
+	request("limit 0", 3000, 0, 0)
+	request("second part", 200000, math.MaxUint64, 1000)
+	request("last byte of the second part", 200999, math.MaxUint64, 1)
+
+	for _, test := range []struct {
+		name          string
+		offset, limit uint64
+	}{
+		{"start of the file", 0, math.MaxUint64},
+		{"byte before the first part", 999, 10},
+		{"byte after the first part", 5000, 10},
+		{"between the parts", 100000, 10},
+		{"byte after the second part", 201000, 10},
+		{"end of the file", size, 10},
+	} {
+		network.testNotAvailable(t, test.name, hash, test.offset, test.limit)
+	}
+
+	// What B answers to a request for stored data: the two byte ranges.
+	if _, _, files, err := network.peerB.SwarmRequestStored(network.backendB.peerPublicKey, nil, [][]byte{hash, network.hash}); err != nil || !testFilesEqual(files, [][]protocol.ByteRange{{{Offset: 1000, Size: 4000}, {Offset: 200000, Size: 1000}}, {{Offset: 0, Size: 1000}}}) {
+		t.Fatalf("request for stored data: files %v: %v", files, err)
+	}
+
+	// A part that touches the first one: the data is served across both.
+	write(5000, 1000, false)
+	request("across two parts that touch", 4000, math.MaxUint64, 2000)
+
+	// The other parts: the file is stored whole and served from its start.
+	write(0, 1000, false)
+	write(201000, size-201000, false)
+	write(6000, 194000, true)
+
+	if _, fileSize, status, _ := wh.FileExists(hash); status != warehouse.StatusOK || fileSize != size {
+		t.Fatalf("the file is not stored whole after its last part: status %d", status)
+	}
+
+	request("whole file", 0, math.MaxUint64, size)
+	request("range of the whole file", 150000, 60000, 60000)
+}
+
 // TestFileTransferClose checks that a peer that closes the reader of a file transfer before the data is complete ends the transfer: it sends Terminate with the Lite ID, which ends the transfer at the other peer.
 // The file is larger than what the peer that requested holds for the reader, so the data is not complete when 100 KB of it are read.
 func TestFileTransferClose(t *testing.T) {
@@ -406,8 +548,9 @@ func TestFileTransferClose(t *testing.T) {
 	}
 }
 
-// TestFileTransferReadError checks a peer that cannot read a file to the end of the file data it stated: it ends the transfer with Terminate. The other peer reads an error, and no end of the data.
-// The file is larger than what the peer that requested holds for the reader, so the header is read before the other peer reaches the end of the file.
+// TestFileTransferReadError checks a peer that cannot read file data to the end of the size it stated: it ends the transfer with Terminate. The other peer reads an error, and no end of the data.
+// The peer stores a part of a file, and the file with the data of its parts is shorter than that part. The part is larger than what the peer that requested holds for the reader,
+// so the header is read before the other peer reaches the end of the data.
 func TestFileTransferReadError(t *testing.T) {
 	network := testFilePeers(t, 3*1024*1024, 0)
 	network.contact(t)
@@ -416,21 +559,36 @@ func TestFileTransferReadError(t *testing.T) {
 	unknown := make([]byte, protocol.HashSize)
 	rand.Read(unknown)
 
+	// short stores the data of the file as a part of a file with another hash and one byte more, and cuts the data stored by the count of bytes.
+	short := func(cut int64) (hash []byte) {
+		hash = make([]byte, protocol.HashSize)
+		rand.Read(hash)
+
+		if _, status, err := network.backendB.UserWarehouse.WritePart(hash, size+1, 0, network.file); status != warehouse.StatusOK {
+			t.Fatalf("writing the part: status %d: %v", status, err)
+		}
+		if err := os.Truncate(filepath.Join(network.backendB.UserWarehouse.Directory, "_Parts", hex.EncodeToString(hash)), int64(size)-cut); err != nil {
+			t.Fatal(err)
+		}
+
+		return hash
+	}
+
 	for _, test := range []struct {
 		name     string
 		hash     []byte
-		fileSize uint64 // The size of the file that the peer that serves assumes
+		fileSize uint64 // The size of the file
 		header   bool   // Whether the header arrives
 	}{
-		{"file that is 5000 bytes shorter", network.hash, size + 5000, true},
-		{"file that is 1 byte shorter", network.hash, size + 1, true},
-		{"file that is not there", unknown, 1000, false},
+		{"data that is 5000 bytes shorter", short(5000), size + 1, true},
+		{"data that is 1 byte shorter", short(1), size + 1, true},
+		{"file that is not there", unknown, size + 1, false},
 	} {
 		transferA := testRequestedTransfer(t, network.peerB, true)
 
 		done := make(chan error, 1)
 		go func() {
-			done <- network.peerA.startFileTransfer(test.hash, test.fileSize, 0, test.fileSize, transferA.liteID)
+			done <- network.peerA.startFileTransfer(test.hash, test.fileSize, 0, size, transferA.liteID)
 		}()
 
 		var reader *fileTransferReader
@@ -439,13 +597,13 @@ func TestFileTransferReadError(t *testing.T) {
 		var err, errRead error
 
 		testWait(t, test.name, 10*time.Second, func() {
-			if reader, fileSize, err = transferA.readFileHeader(0, test.fileSize); err == nil {
+			if reader, fileSize, err = transferA.readFileHeader(0, size); err == nil {
 				data, errRead = io.ReadAll(reader)
 			}
 		})
 
 		if test.header {
-			if err != nil || fileSize != test.fileSize || reader.remaining+uint64(len(data)) != test.fileSize {
+			if err != nil || fileSize != test.fileSize || reader.remaining+uint64(len(data)) != size {
 				t.Fatalf("%s: header with the file size %d read with the error %v", test.name, fileSize, err)
 			} else if errRead != errTransferTerminate || !bytes.Equal(data, network.file[:len(data)]) {
 				t.Fatalf("%s: %d bytes read with the error %v, expected the error %v", test.name, len(data), errRead, errTransferTerminate)
@@ -707,7 +865,7 @@ func TestTransferLiteIDInUse(t *testing.T) {
 			return network.peerA.startFileTransfer(network.hash, 1000, 0, 1000, inUse.liteID)
 		}},
 		{"block transfer", func() error {
-			return network.peerA.startBlockTransfer(key, 1, read, []protocol.BlockRange{{Offset: 0, Limit: 1}}, inUse.liteID)
+			return network.peerA.startBlockTransfer(key, testRanges(0, 1), read, testRanges(0, 1), inUse.liteID)
 		}},
 	} {
 		var err error

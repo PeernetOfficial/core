@@ -19,7 +19,7 @@ Block range:
 0       8       Block number
 8       8       Count of blocks
 
-The blocks are sent in lite packets: the height that the peer stores (8 bytes), followed by the requested blocks below that height, in the order of the request.
+The blocks are sent in lite packets: the requested blocks that the peer stores, in the order of the request.
 The size of a block is the one in its header.
 */
 
@@ -34,7 +34,7 @@ import (
 
 const (
 	GetBlockControlRequestStart = 0 // Request blocks. Data at byte 42 is the version of the blockchain and the block ranges.
-	GetBlockControlNotAvailable = 1 // Requested blockchain not available in the version requested
+	GetBlockControlNotAvailable = 1 // The peer stores none of the requested blocks in the version requested
 	GetBlockControlTerminate    = 2 // Terminate
 )
 
@@ -151,28 +151,8 @@ const (
 	blockOffsetSize   = 112
 )
 
-// BlockTransferWriteHeight starts a block transfer: it writes the height of the blockchain that the peer stores.
-func BlockTransferWriteHeight(writer io.Writer, height uint64) (err error) {
-	header := make([]byte, 8)
-	binary.LittleEndian.PutUint64(header, height)
-
-	_, err = writer.Write(header)
-	return err
-}
-
-// BlockTransferReadHeight reads the start of a block transfer: the height of the blockchain that the remote peer stores.
-func BlockTransferReadHeight(reader io.Reader) (height uint64, err error) {
-	header := make([]byte, 8)
-
-	if _, err := io.ReadFull(reader, header); err != nil {
-		return 0, err
-	}
-
-	return binary.LittleEndian.Uint64(header), nil
-}
-
 // BlockTransferReadBlock reads the next block from the reader. The size of the block is the one in its header.
-// It returns the block number of the header. The block is not verified.
+// It returns the block number of the header. The block is not verified. The error is io.EOF if the reader ends in front of the block, and io.ErrUnexpectedEOF if it ends within the block.
 func BlockTransferReadBlock(reader io.Reader, maxBlockSize uint64) (data []byte, blockNumber uint64, err error) {
 	header := make([]byte, blockHeaderSize)
 
@@ -193,7 +173,9 @@ func BlockTransferReadBlock(reader io.Reader, maxBlockSize uint64) (data []byte,
 	data = make([]byte, blockSize)
 	copy(data, header)
 
-	if _, err := io.ReadFull(reader, data[blockHeaderSize:]); err != nil {
+	if _, err := io.ReadFull(reader, data[blockHeaderSize:]); err == io.EOF {
+		return nil, blockNumber, io.ErrUnexpectedEOF
+	} else if err != nil {
 		return nil, blockNumber, err
 	}
 

@@ -23,6 +23,9 @@ const (
 	// File Discovery
 	CommandTransfer = 8 // File transfer.
 
+	// Swarm
+	CommandSwarm = 9 // Join or leave the swarm of a blockchain, and request which blocks and files a peer stores.
+
 	// Debug
 	CommandChat = 10 // Chat message [debug]
 )

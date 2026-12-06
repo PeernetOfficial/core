@@ -3,8 +3,8 @@ File Name:  Blockchain Listing.go
 Copyright:  2026 Kleissner Ventures Ltd
 Author:     Peter Kleissner
 
-Listings of DHT B (whitepaper § Protocol, § Announcement). A listing is the statement of a peer that it stores a blockchain, received in a B_STORE_BLOCKCHAIN request.
-The peer that keeps it reports the storing peer when it answers B_FIND_BLOCKCHAIN for that blockchain. Listings are held in memory.
+Listings of DHT B (whitepaper § Protocol, § Swarm). A listing is the statement of a peer that it stores data of a blockchain, received in a Join.
+The peer that keeps it reports the storing peer when it answers B_FIND_BLOCKCHAIN for that blockchain. A Leave of the storing peer removes it. Listings are held in memory.
 */
 
 package core
@@ -21,15 +21,15 @@ import (
 // listingsExpireInterval is the interval at which listings whose blockchain record is no longer valid are removed, and keyword listings whose keyword record is no longer valid.
 const listingsExpireInterval = time.Hour
 
-// listingsRecentTime is the age of a blockchain record up to which its listing is reported first. A peer repeats its announce every 12 hours;
+// listingsRecentTime is the age of a blockchain record up to which its listing is reported first. A peer repeats its Join every 12 hours;
 // the hour on top is the tolerance for the clock of the peer.
 const listingsRecentTime = 13 * time.Hour
 
-// blockchainListing is one listing: a peer that stores a blockchain.
+// blockchainListing is one listing: a peer that stores data of a blockchain.
 type blockchainListing struct {
-	record     protocol.BlockchainStore // Blockchain record, signed by the storing peer
-	peerPublic *protocol.PeerRecord     // Peer record of the storing peer to share over a connection that is not local. Nil if it has no address to share over it.
-	peerLocal  *protocol.PeerRecord     // Peer record of the storing peer to share over a local connection.
+	record     protocol.BlockchainRecord // Blockchain record, signed by the storing peer
+	peerPublic *protocol.PeerRecord      // Peer record of the storing peer to share over a connection that is not local. Nil if it has no address to share over it.
+	peerLocal  *protocol.PeerRecord      // Peer record of the storing peer to share over a local connection.
 }
 
 // blockchainListings are the listings by the Peer ID of the blockchain and the Peer ID of the storing peer.
@@ -38,10 +38,10 @@ type blockchainListings struct {
 	blockchains map[[ed25519.PublicKeySize]byte]map[[ed25519.PublicKeySize]byte]*blockchainListing
 }
 
-// listingAdd keeps the blockchain record of a B_STORE_BLOCKCHAIN request from the peer as listing. The record must be valid.
+// listingAdd keeps the blockchain record of a Join from the peer as listing. The record must be valid.
 // The addresses of the peer are those to share at this time, one per family. A peer without an address to share is not listed.
 // A listing of the peer for the same blockchain is replaced, unless its record is newer.
-func (peer *PeerInfo) listingAdd(record *protocol.BlockchainStore) {
+func (peer *PeerInfo) listingAdd(record *protocol.BlockchainRecord) {
 	listing := &blockchainListing{
 		record:     *record,
 		peerPublic: peer.peer2Record(false, true, true, respondAddressesMaxDHTB),
@@ -72,6 +72,25 @@ func (peer *PeerInfo) listingAdd(record *protocol.BlockchainStore) {
 	}
 
 	storing[peerKey] = listing
+}
+
+// listingRemove removes the listing of the peer for the blockchain, as a Leave of the peer with the given time requests it.
+// The listing stays if the time of the Leave is earlier than the time of its blockchain record.
+func (peer *PeerInfo) listingRemove(blockchainPublicKey ed25519.PublicKey, leaveTime uint32) {
+	listings := &peer.Backend.listings
+	listings.Lock()
+	defer listings.Unlock()
+
+	blockchainKey, peerKey := publicKey2Array(blockchainPublicKey), publicKey2Array(peer.PublicKey)
+
+	storing := listings.blockchains[blockchainKey]
+	if existing := storing[peerKey]; existing == nil || leaveTime < existing.record.Time {
+		return
+	}
+
+	if delete(storing, peerKey); len(storing) == 0 {
+		delete(listings.blockchains, blockchainKey)
+	}
 }
 
 // peerRecord returns the peer record of the storing peer to share with a peer that listens on the given IP versions. Nil if there is no address to share.
@@ -141,13 +160,7 @@ func (backend *Backend) listingsStoring(blockchainPublicKey, requesterPublicKey 
 		}
 
 		if peerRecord := listing.peerRecord(allowLocal, allowIPv4, allowIPv6); peerRecord != nil {
-			storing = append(storing, protocol.StoringPeer{
-				PeerRecord:        *peerRecord,
-				BlockchainVersion: listing.record.Version,
-				BlockchainHeight:  listing.record.Height,
-				Time:              listing.record.Time,
-				Signature:         listing.record.Signature,
-			})
+			storing = append(storing, protocol.StoringPeer{PeerRecord: *peerRecord, Record: listing.record})
 		}
 	}
 

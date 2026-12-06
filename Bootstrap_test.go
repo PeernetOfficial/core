@@ -231,7 +231,7 @@ func TestLocalDiscoveryFindSelf(t *testing.T) {
 	peer, _, _ := testPeerSocket(t, backend, network)
 	peer.cmdLocalDiscovery(nil, nil)
 
-	if len(out) != 1 || out[0] == nil || out[0].FindSelf != bootstrapAcceptContacts || bootstrapAcceptContacts != 5 || len(out[0].FindPeer) != 0 || len(out[0].FindBlockchain) != 0 || len(out[0].StoreBlockchain) != 0 {
+	if len(out) != 1 || out[0] == nil || out[0].FindSelf != bootstrapAcceptContacts || bootstrapAcceptContacts != 5 || len(out[0].FindPeer) != 0 || len(out[0].FindBlockchain) != 0 {
 		t.Fatalf("%d Announcements, requests %+v", len(out), out)
 	}
 }

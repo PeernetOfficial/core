@@ -34,6 +34,9 @@ const (
 	StatusErrorCreateTarget   = 14 // Error creating target file.
 	StatusErrorCreateMerkle   = 15 // Error creating merkle tree.
 	StatusErrorMerkleTreeFile = 16 // Invalid merkle tree companion file.
+	StatusErrorWriteFile      = 17 // Error writing file.
+	StatusErrorPartRange      = 18 // The part is not within the file, the size of the file differs from the one of the parts stored, or the data to read is not stored.
+	StatusErrorHashMismatch   = 19 // The data of the file does not match its hash.
 )
 
 // CreateFile creates a new file in the warehouse
@@ -227,8 +230,16 @@ func (wh *Warehouse) FileExists(hash []byte) (path string, fileSize uint64, stat
 	return "", 0, StatusFileNotFound, os.ErrNotExist
 }
 
-// DeleteWarehouse deletes all files in the warehouse
+// DeleteWarehouse deletes all files in the warehouse, and all parts of files.
 func (wh *Warehouse) DeleteWarehouse() (err error) {
+	wh.partsMutex.Lock()
+	err = os.RemoveAll(filepath.Join(wh.Directory, partsDirectory))
+	wh.partsMutex.Unlock()
+
+	if err != nil {
+		return err
+	}
+
 	return wh.IterateFiles(func(Hash []byte, Size int64) (Continue bool) {
 		wh.DeleteFile(Hash)
 

@@ -8,6 +8,7 @@ Features:
 * Read/Write/Delete
 * Provide the entire file or parts of it at anytime
 * Store files as large as supported by the target disk
+* Store parts of a file as byte ranges, written in any order. Once the parts cover the file and its data matches the file hash, the file is stored whole.
 
 ## Limitations
 

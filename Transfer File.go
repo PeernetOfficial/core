@@ -32,15 +32,10 @@ func (peer *PeerInfo) transferMaxPacketSize() uint {
 	return protocol.TransferMaxEmbedSizeLite
 }
 
-// startFileTransfer starts a file transfer from the local warehouse to the remote peer. fileSize is the size of the file in the warehouse.
-// It sends the header, followed by the file data from the offset up to the limit or the end of the file, whichever comes first.
+// startFileTransfer starts a file transfer from the local warehouse to the remote peer. fileSize is the size of the file.
+// It sends the header, followed by the file data of the transfer size from the offset on. The warehouse stores that data, as the whole file or as a part of it.
 // It returns when all data is acknowledged, or when the transfer ended before.
-func (peer *PeerInfo) startFileTransfer(hash []byte, fileSize uint64, offset, limit uint64, liteID protocol.LiteID) (err error) {
-	var transferSize uint64
-	if offset < fileSize {
-		transferSize = min(limit, fileSize-offset)
-	}
-
+func (peer *PeerInfo) startFileTransfer(hash []byte, fileSize uint64, offset, transferSize uint64, liteID protocol.LiteID) (err error) {
 	virtualConn := newVirtualPacketConn(peer, true)
 	virtualConn.fileHash = hash
 	virtualConn.Stats = &FileTransferStats{Hash: hash, Direction: DirectionOut, FileSize: fileSize, Offset: offset, Limit: transferSize}
@@ -58,10 +53,10 @@ func (peer *PeerInfo) startFileTransfer(hash []byte, fileSize uint64, offset, li
 		return errors.New("lite ID in use")
 	}
 
-	// First send the header (Total File Size, Offset, Transfer Size) and then the file data. The warehouse reads the entire file for a limit of 0.
+	// First send the header (Total File Size, Offset, Transfer Size) and then the file data.
 	if err = protocol.FileTransferWriteHeader(virtualConn.sender, fileSize, offset, transferSize); err == nil && transferSize > 0 {
 		var bytesRead int64
-		if _, bytesRead, err = peer.Backend.UserWarehouse.ReadFile(hash, int64(offset), int64(transferSize), virtualConn.sender); err == nil && uint64(bytesRead) != transferSize {
+		if _, bytesRead, err = peer.Backend.UserWarehouse.ReadStored(hash, offset, transferSize, virtualConn.sender); err == nil && uint64(bytesRead) != transferSize {
 			err = errors.New("file ended before the size of the file data")
 		}
 	}
@@ -69,8 +64,9 @@ func (peer *PeerInfo) startFileTransfer(hash []byte, fileSize uint64, offset, li
 	return virtualConn.finish(err)
 }
 
-// FileTransferRequest requests file data from a remote peer: the data of the file from the offset up to the limit or the end of the file, whichever comes first. The limit is a count of bytes.
-// It returns when the remote peer answers. fileSize is the size of the file that the remote peer stores, transferSize the size of the file data that the reader returns.
+// FileTransferRequest requests file data from a remote peer: the data of the file from the offset on that the remote peer stores without a gap, at most the limit. The limit is a count of bytes.
+// It returns when the remote peer answers. fileSize is the size of the file, transferSize the size of the file data that the reader returns:
+// it is below the limit if the file ends before it, and if the remote peer stores a part of the file that ends before it. A peer that stores no file data at the offset answers Not available.
 // The caller must close the reader. Closing it before all file data was read ends the transfer.
 // A peer that is reached via a relay is requested via that relay. It fails if the relay does not set RELAY_FILE in its feature bit array.
 func (peer *PeerInfo) FileTransferRequest(hash []byte, offset, limit uint64) (reader io.ReadCloser, fileSize, transferSize uint64, virtualConn *VirtualPacketConn, err error) {

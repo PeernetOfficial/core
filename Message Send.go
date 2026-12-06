@@ -116,18 +116,18 @@ func (peer *PeerInfo) sendTraverse(packet *protocol.PacketRaw, receiverEnd ed255
 	return peer.send(raw)
 }
 
-// sendRelay sends a packet to the end receiver in a relay message via the peer, which is the relay. The packet must be an Announcement, a Response, a Get Block or a Transfer message.
+// sendRelay sends a packet to the end receiver in a relay message via the peer, which is the relay. The packet must be an Announcement, a Response, a Get Block, a Transfer or a Swarm message.
 // The embedded packet is encrypted for the end receiver, with the Peer ID of the relay followed by the command number of the Relay message as additional authenticated data.
 // The relay message has the FILE flag if the packet is a Transfer message.
 func (peer *PeerInfo) sendRelay(packet *protocol.PacketRaw, receiverEnd ed25519.PublicKey) (err error) {
 	var flags uint8
 
 	switch packet.Command {
-	case protocol.CommandAnnouncement, protocol.CommandResponse, protocol.CommandGetBlock:
+	case protocol.CommandAnnouncement, protocol.CommandResponse, protocol.CommandGetBlock, protocol.CommandSwarm:
 	case protocol.CommandTransfer:
 		flags = protocol.RelayFlagFile
 	default:
-		return errors.New("relay: packet is not an Announcement, a Response, a Get Block or a Transfer message")
+		return errors.New("relay: packet is not an Announcement, a Response, a Get Block, a Transfer or a Swarm message")
 	}
 
 	packet.Protocol = protocol.ProtocolVersion
@@ -189,6 +189,15 @@ func (peer *PeerInfo) sendLiteData(data []byte, liteID protocol.LiteID, isFile b
 	}
 
 	return peer.sendLite(raw)
+}
+
+// sendSwarm sends a Swarm message with the encoded payload. The sequence number is the one of the request for a message that answers one.
+func (peer *PeerInfo) sendSwarm(payload []byte, sequenceNumber uint32) (err error) {
+	raw := &protocol.PacketRaw{Command: protocol.CommandSwarm, Payload: payload, Sequence: sequenceNumber}
+
+	peer.Backend.Filters.MessageOutSwarm(peer, raw)
+
+	return peer.send(raw)
 }
 
 // sendTransfer sends a transfer message

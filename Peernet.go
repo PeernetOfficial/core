@@ -32,6 +32,7 @@ func Init(UserAgent string, ConfigFilename string, Filters *Filters, ConfigOut i
 		userAgent:      UserAgent,
 		Stdout:         newMultiWriter(),
 	}
+	backend.swarms.wake = make(chan struct{}, 1)
 
 	if Filters != nil {
 		backend.Filters = *Filters
@@ -86,10 +87,10 @@ func Init(UserAgent string, ConfigFilename string, Filters *Filters, ConfigOut i
 // Connect starts bootstrapping and local peer discovery.
 func (backend *Backend) Connect() {
 	go func() {
-		// The own blockchain and its keywords are announced after the routing table refresh at startup.
+		// The swarm of the own blockchain is joined and its keywords are announced after the routing table refresh at startup.
 		backend.bootstrapKademlia()
 		go backend.autoAnnounceKeywords()
-		backend.autoAnnounceBlockchain()
+		backend.autoSwarmJoin()
 	}()
 	go backend.bootstrap()
 	go backend.networks.autoMulticastBroadcast()
@@ -115,7 +116,8 @@ type Backend struct {
 	UserBlockchain        *blockchain.Blockchain   // UserBlockchain is the user's blockchain and exports functions to directly read and write it
 	UserWarehouse         *warehouse.Warehouse     // UserWarehouse is the user's warehouse for storing files that are shared
 	nodesDHT              *dht.DHT                 // Nodes connected in the DHT.
-	listings              blockchainListings       // Listings of DHT B: peers that announced a blockchain they store.
+	listings              blockchainListings       // Listings of DHT B: peers that joined the swarm of a blockchain.
+	swarms                swarms                   // Swarms that this peer joined.
 	keywords              keywordListings          // Keyword listings of DHT C: peers that announced a keyword of their blockchain.
 	keywordsOwn           keywordsOwn              // Keywords of the own blockchain that are announced in DHT C.
 

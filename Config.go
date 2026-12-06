@@ -61,6 +61,9 @@ type Config struct {
 	CacheMaxBlockchainSize uint64 `yaml:"CacheMaxBlockchainSize"` // Max size of one cached blockchain in bytes.
 	CacheMaxSize           uint64 `yaml:"CacheMaxSize"`           // Max size of all cached blockchains in bytes. 0 = unlimited.
 	CacheMaxDownloads      uint16 `yaml:"CacheMaxDownloads"`      // Max count of blockchains downloaded at the same time.
+
+	// CacheJoinSwarm enables joining the swarm of each blockchain that the blockchain cache keeps a copy of. The swarms that the client joins with SwarmJoin are joined without it.
+	CacheJoinSwarm bool `yaml:"CacheJoinSwarm"`
 }
 
 // peerSeed is a singl peer entry from the config's seed list

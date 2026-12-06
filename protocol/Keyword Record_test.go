@@ -201,16 +201,16 @@ func TestKeywordRequests(t *testing.T) {
 		t.Fatalf("expected 2 records, got %d", packets[0][announcementPayloadHeaderSize])
 	}
 
-	// C_FIND_KEYWORD is type 4: limit (1), keys (32 each)
+	// C_FIND_KEYWORD is type 3: limit (1), keys (32 each)
 	raw := packets[0][announcementPayloadHeaderSize+1:]
-	if raw[0] != 4 || binary.LittleEndian.Uint16(raw[1:3]) != 65 || raw[3] != 30 || !bytes.Equal(raw[4:36], requests.FindKeyword[0].Key) || !bytes.Equal(raw[36:68], requests.FindKeyword[1].Key) {
+	if raw[0] != 3 || binary.LittleEndian.Uint16(raw[1:3]) != 65 || raw[3] != 30 || !bytes.Equal(raw[4:36], requests.FindKeyword[0].Key) || !bytes.Equal(raw[36:68], requests.FindKeyword[1].Key) {
 		t.Fatal("C_FIND_KEYWORD record mismatch")
 	}
 
-	// C_STORE_KEYWORD is type 5. The keyword records follow one another, 117 to 149 bytes each:
+	// C_STORE_KEYWORD is type 4. The keyword records follow one another, 117 to 149 bytes each:
 	// key (32), version (8), time (4), count byte (1), block numbers (8 each), signature (64).
 	raw = raw[68:]
-	if raw[0] != 5 || binary.LittleEndian.Uint16(raw[1:3]) != 117+125+133+141+149 || len(raw) != 3+117+125+133+141+149 {
+	if raw[0] != 4 || binary.LittleEndian.Uint16(raw[1:3]) != 117+125+133+141+149 || len(raw) != 3+117+125+133+141+149 {
 		t.Fatalf("C_STORE_KEYWORD record: type %d with %d bytes data in %d bytes", raw[0], binary.LittleEndian.Uint16(raw[1:3]), len(raw)-3)
 	}
 	raw = raw[3:]
@@ -231,7 +231,7 @@ func TestKeywordRequests(t *testing.T) {
 	}
 
 	result := decodeAll(t, packets)[0]
-	if result.FindSelf != 0 || len(result.FindPeer) != 0 || len(result.FindBlockchain) != 0 || len(result.StoreBlockchain) != 0 || len(result.FindKeyword) != 2 || len(result.StoreKeyword) != 5 {
+	if result.FindSelf != 0 || len(result.FindPeer) != 0 || len(result.FindBlockchain) != 0 || len(result.FindKeyword) != 2 || len(result.StoreKeyword) != 5 {
 		t.Fatal("record counts mismatch")
 	}
 	for n := range requests.FindKeyword {

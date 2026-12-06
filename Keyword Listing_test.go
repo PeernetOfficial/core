@@ -638,8 +638,6 @@ func TestStoreKeywordValid(t *testing.T) {
 	// The sender has no connection: its Responses are not sent.
 	sender = testStoringPeerNew(t, backend)
 	valid := testKeywordRecord(t, sender.privateKey, key, 1, now, 1)
-	blockchainRecord := protocol.BlockchainStore{PublicKey: sender.peer.PublicKey, Version: 1, Height: 1, Time: uint32(now.Unix())}
-	blockchainRecord.Signature = protocol.BlockchainRecordSign(sender.privateKey, blockchainRecord.PublicKey, blockchainRecord.Version, blockchainRecord.Height, blockchainRecord.Time)
 
 	for _, test := range []struct {
 		name      string
@@ -648,10 +646,8 @@ func TestStoreKeywordValid(t *testing.T) {
 		finds     int
 	}{
 		{"C_STORE_KEYWORD with a record that is not valid", protocol.Requests{StoreKeyword: []protocol.KeywordRecord{changedBlock}}, 0, 0},
-		{"C_STORE_KEYWORD and B_STORE_BLOCKCHAIN", protocol.Requests{StoreKeyword: []protocol.KeywordRecord{valid}, StoreBlockchain: []protocol.BlockchainStore{blockchainRecord}}, 0, 0},
 		{"C_STORE_KEYWORD and A_FIND_SELF", protocol.Requests{StoreKeyword: []protocol.KeywordRecord{valid}, FindSelf: 5}, 1, 0},
 		{"C_STORE_KEYWORD and C_FIND_KEYWORD", protocol.Requests{StoreKeyword: []protocol.KeywordRecord{valid}, FindKeyword: testFindKeys(5, key)}, 1, 1},
-		{"B_STORE_BLOCKCHAIN and C_FIND_KEYWORD", protocol.Requests{StoreBlockchain: []protocol.BlockchainStore{blockchainRecord}, FindKeyword: testFindKeys(5, key)}, 1, 1},
 		{"C_FIND_KEYWORD", protocol.Requests{FindKeyword: testFindKeys(5, key)}, 1, 1},
 		{"C_FIND_KEYWORD, limit 0", protocol.Requests{FindKeyword: testFindKeys(0, key)}, 1, 0},
 		{"C_STORE_KEYWORD and C_FIND_KEYWORD, limit 0", protocol.Requests{StoreKeyword: []protocol.KeywordRecord{valid}, FindKeyword: testFindKeys(0, key)}, 0, 0},

@@ -307,7 +307,7 @@ func TestAnnounceKeyword(t *testing.T) {
 			}
 
 			requests := message.requests
-			if requests == nil || len(requests.StoreKeyword) != 1 || requests.FindSelf != 0 || len(requests.FindPeer) != 0 || len(requests.FindBlockchain) != 0 || len(requests.StoreBlockchain) != 0 || len(requests.FindKeyword) != 0 {
+			if requests == nil || len(requests.StoreKeyword) != 1 || requests.FindSelf != 0 || len(requests.FindPeer) != 0 || len(requests.FindBlockchain) != 0 || len(requests.FindKeyword) != 0 {
 				t.Fatalf("%s: unexpected requests in Announcement %d: %+v", name, n, requests)
 			}
 

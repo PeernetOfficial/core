@@ -376,7 +376,7 @@ func (cache *BlockchainCache) download(peer *PeerInfo, header *blockchain.MultiB
 func (cache *BlockchainCache) downloadBlocks(peer *PeerInfo, header *blockchain.MultiBlockchainHeader, count uint64) (isComplete bool) {
 	target := protocol.BlockRange{Offset: header.Height, Limit: count}
 
-	_, err := peer.BlockDownload(peer.PublicKey, header.Version, []protocol.BlockRange{target}, func(data []byte, blockNumber uint64) (err error) {
+	err := peer.BlockDownload(peer.PublicKey, header.Version, []protocol.BlockRange{target}, func(data []byte, blockNumber uint64) (err error) {
 		decoded, err := cache.Store.IngestBlock(header, data)
 		if err != nil {
 			return err

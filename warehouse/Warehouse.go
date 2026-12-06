@@ -11,6 +11,7 @@ import (
 	"io/ioutil"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 // Blake3 hash size = 32 bytes.
@@ -22,6 +23,8 @@ const (
 type Warehouse struct {
 	Directory string // The main directory for the files
 	Temp      string // Temporary folder
+
+	partsMutex sync.Mutex // Synchronizes the access to the parts of files.
 }
 
 // Init initializes the warehouse

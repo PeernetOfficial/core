@@ -37,7 +37,7 @@ type Filters struct {
 	DHTSearchStatus func(client *dht.SearchClient, function, format string, v ...interface{})
 
 	// IncomingRequest receives all incoming request records of announcements. RequestType is the protocol.RequestX record type.
-	// Info is *protocol.BlockchainStore for B_STORE_BLOCKCHAIN, *protocol.KeywordRecord for C_STORE_KEYWORD, nil otherwise.
+	// Info is *protocol.KeywordRecord for C_STORE_KEYWORD, nil otherwise.
 	IncomingRequest func(peer *PeerInfo, RequestType int, Key []byte, Info interface{})
 
 	// PacketIn is a low-level filter for incoming packets after they are decrypted.
@@ -48,7 +48,8 @@ type Filters struct {
 	// IPv4 broadcast, IPv6 multicast, and Traverse messages are not covered.
 	PacketOut func(packet *protocol.PacketRaw, receiverPublicKey ed25519.PublicKey, connection *Connection)
 
-	// MessageIn is a high-level filter for decoded incoming messages. message is of type nil, MessageAnnouncement, MessageResponse, MessageTraverse, or MessageRelay
+	// MessageIn is a high-level filter for decoded incoming messages. message is of type nil, MessageAnnouncement, MessageResponse, MessageTraverse, MessageRelay, or MessageSwarm.
+	// A Swarm message is passed before the blockchain record of a Join is verified.
 	MessageIn func(peer *PeerInfo, raw *protocol.MessageRaw, message interface{})
 
 	// MessageOutAnnouncement is a high-level filter for outgoing announcements. Peer is nil on first contact.
@@ -60,6 +61,9 @@ type Filters struct {
 
 	// MessageOutTraverse is a high-level filter for outgoing traverse messages.
 	MessageOutTraverse func(peer *PeerInfo, packet *protocol.PacketRaw, embeddedPacket *protocol.PacketRaw, receiverEnd ed25519.PublicKey)
+
+	// MessageOutSwarm is a high-level filter for outgoing Swarm messages. The payload of the packet is the encoded Swarm message.
+	MessageOutSwarm func(peer *PeerInfo, packet *protocol.PacketRaw)
 
 	// MessageOutPing is a high-level filter for outgoing pings.
 	MessageOutPing func(peer *PeerInfo, packet *protocol.PacketRaw, connection *Connection)
@@ -119,6 +123,9 @@ func (backend *Backend) initFilters() {
 	if backend.Filters.MessageOutTraverse == nil {
 		backend.Filters.MessageOutTraverse = func(peer *PeerInfo, packet *protocol.PacketRaw, embeddedPacket *protocol.PacketRaw, receiverEnd ed25519.PublicKey) {
 		}
+	}
+	if backend.Filters.MessageOutSwarm == nil {
+		backend.Filters.MessageOutSwarm = func(peer *PeerInfo, packet *protocol.PacketRaw) {}
 	}
 	if backend.Filters.MessageOutPing == nil {
 		backend.Filters.MessageOutPing = func(peer *PeerInfo, packet *protocol.PacketRaw, connection *Connection) {}

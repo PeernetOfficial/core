@@ -12,6 +12,7 @@ import (
 	"crypto/rand"
 	"io"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -106,11 +107,11 @@ func (net *testRelayNetwork) reset() {
 func TestRelayBlockDownload(t *testing.T) {
 	net := testRelayPeers(t, 5)
 
-	blocks, height, err := testBlockDownload(t, "blocks 1 to 3", net.peerB, net.backendB.peerPublicKey, 0, []protocol.BlockRange{{Offset: 1, Limit: 3}}, 10*time.Second)
+	blocks, err := testBlockDownload(t, "blocks 1 to 3", net.peerB, net.backendB.peerPublicKey, 0, []protocol.BlockRange{{Offset: 1, Limit: 3}}, 10*time.Second)
 	if err != nil {
 		t.Fatalf("blocks 1 to 3: %v", err)
-	} else if height != 5 || len(blocks) != 3 {
-		t.Fatalf("blocks 1 to 3: received height %d and %d blocks, expected 5 and 3", height, len(blocks))
+	} else if len(blocks) != 3 {
+		t.Fatalf("blocks 1 to 3: received %d blocks, expected 3", len(blocks))
 	}
 
 	for n, block := range blocks {
@@ -139,7 +140,7 @@ func TestRelayBlockDownload(t *testing.T) {
 	// A blockchain that B does not store.
 	unknown, _, _ := ed25519.GenerateKey(rand.Reader)
 	start := time.Now()
-	if _, _, err := testBlockDownload(t, "unknown blockchain", net.peerB, unknown, 0, []protocol.BlockRange{{Offset: 0, Limit: 1}}, 10*time.Second); err == nil {
+	if _, err := testBlockDownload(t, "unknown blockchain", net.peerB, unknown, 0, []protocol.BlockRange{{Offset: 0, Limit: 1}}, 10*time.Second); err == nil {
 		t.Error("unknown blockchain: no error returned")
 	} else if elapsed := time.Since(start); elapsed > transferTimeoutFirst/2 {
 		t.Errorf("unknown blockchain: returned after %s, expected Not available to end the request", elapsed)
@@ -263,7 +264,7 @@ func TestRelayFileTransfer(t *testing.T) {
 	}
 
 	// A block transfer through the same relay is not affected.
-	if _, _, err := testBlockDownload(t, "blockchain without a block", net.peerB, net.backendB.peerPublicKey, 0, []protocol.BlockRange{{Offset: 0, Limit: 1}}, 10*time.Second); err == nil {
+	if _, err := testBlockDownload(t, "blockchain without a block", net.peerB, net.backendB.peerPublicKey, 0, []protocol.BlockRange{{Offset: 0, Limit: 1}}, 10*time.Second); err == nil {
 		t.Error("blockchain without a block: no error returned")
 	}
 	if atR, _, fileFlag, atB, _ := net.counts(); atR < 2 || fileFlag != 0 || atB < 1 {
@@ -413,13 +414,69 @@ func TestRelayFindNode(t *testing.T) {
 	}
 
 	// The blockchain of the peer, in the version and up to the height that the peer returned reports.
-	blocks, height, err := testBlockDownload(t, "blocks of the peer", peer, peer.PublicKey, peer.BlockchainVersion, []protocol.BlockRange{{Offset: 0, Limit: peer.BlockchainHeight}}, 10*time.Second)
-	if err != nil || height != 3 || len(blocks) != 3 {
-		t.Fatalf("blocks of the peer: received height %d and %d blocks, expected 3 and 3: %v", height, len(blocks), err)
+	blocks, err := testBlockDownload(t, "blocks of the peer", peer, peer.PublicKey, peer.BlockchainVersion, []protocol.BlockRange{{Offset: 0, Limit: peer.BlockchainHeight}}, 10*time.Second)
+	if err != nil || len(blocks) != 3 {
+		t.Fatalf("blocks of the peer: received %d blocks, expected 3: %v", len(blocks), err)
 	}
 	for n, block := range blocks {
 		if expected, _, _ := net.backendB.UserBlockchain.GetBlockRaw(uint64(n)); !bytes.Equal(block, expected) {
 			t.Errorf("block %d differs from the block of the peer", n)
 		}
+	}
+}
+
+// TestRelaySwarmStored requests stored data from a peer that is reached via a relay, through the packet workers of three backends on the loopback address.
+// The requests and the answers are sent in Relay messages through the relay, without the FILE flag, and none exceeds a packet of 1232 bytes.
+func TestRelaySwarmStored(t *testing.T) {
+	net := testRelayPeers(t, 200)
+	file := testFile(t, net.backendB, 2000)
+
+	// 100 single blocks. A request through a relay names 66 block ranges, and its answer lists 65: two requests.
+	var blocks []protocol.BlockRange
+	for n := uint64(0); n < 200; n += 2 {
+		blocks = append(blocks, protocol.BlockRange{Offset: n, Limit: 1})
+	}
+
+	var version uint64
+	var blocksStored []protocol.BlockRange
+	var filesStored [][]protocol.ByteRange
+	var err error
+
+	testWait(t, "blocks and file", 30*time.Second, func() {
+		version, blocksStored, filesStored, err = net.peerB.SwarmRequestStored(net.backendB.peerPublicKey, blocks, [][]byte{file})
+	})
+	if err != nil {
+		t.Fatalf("blocks and file: %v", err)
+	}
+	if version != 0 || !slices.Equal(blocksStored, blocks) || !testFilesEqual(filesStored, [][]protocol.ByteRange{{{Offset: 0, Size: 2000}}}) {
+		t.Fatalf("blocks and file: version %d, %d block ranges, files %v", version, len(blocksStored), filesStored)
+	}
+
+	if atR, lite, fileFlag, atB, sentA := net.counts(); atR != 4 || lite != 0 || fileFlag != 0 || atB != 2 || sentA != 2 {
+		t.Fatalf("blocks and file: %d Relay messages at the relay, %d with LITE, %d with FILE, %d at the peer, %d sent, expected 4, 0, 0, 2 and 2", atR, lite, fileFlag, atB, sentA)
+	}
+
+	// The largest Relay message is the first request: packet (68), Peer ID and flags (33), embedded packet (36) with the request of 66 block ranges (35 + 66 * 16).
+	net.Lock()
+	largest := 0
+	for _, relay := range net.relaysAtR {
+		largest = max(largest, protocol.PacketLengthMin+33+len(relay.EmbeddedPacketRaw))
+	}
+	net.Unlock()
+	if largest != 1228 {
+		t.Fatalf("blocks and file: the largest Relay message is %d bytes, expected 1228", largest)
+	}
+
+	// A blockchain that the peer stores no data of.
+	net.reset()
+	other, _, _ := ed25519.GenerateKey(rand.Reader)
+	testWait(t, "other blockchain", 30*time.Second, func() {
+		_, _, _, err = net.peerB.SwarmRequestStored(other, blocks[:1], nil)
+	})
+	if err != ErrSwarmNotAvailable {
+		t.Fatalf("other blockchain: %v, expected %v", err, ErrSwarmNotAvailable)
+	}
+	if atR, _, fileFlag, atB, sentA := net.counts(); atR != 2 || fileFlag != 0 || atB != 1 || sentA != 1 {
+		t.Fatalf("other blockchain: %d Relay messages at the relay, %d at the peer, %d sent, expected 2, 1 and 1", atR, atB, sentA)
 	}
 }

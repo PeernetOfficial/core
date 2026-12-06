@@ -14,7 +14,6 @@ import (
 
 	"github.com/PeernetOfficial/core/dht"
 	"github.com/PeernetOfficial/core/protocol"
-	"github.com/PeernetOfficial/core/warehouse"
 )
 
 // respondPeersMax is the maximum number of peer records to return per request or key: closest peers in DHT A, storing peers in B_RESPONSE_BLOCKCHAIN.
@@ -105,7 +104,7 @@ func (peer *PeerInfo) cmdAnouncement(msg *protocol.MessageAnnouncement, connecti
 
 		var storing []protocol.StoringPeer
 		if version, height, found := peer.Backend.storedBlockchain(find.Key); found {
-			storing = []protocol.StoringPeer{peer.Backend.selfStoringPeer(find.Key, version, height)}
+			storing = []protocol.StoringPeer{peer.Backend.selfStoringPeer(find.Key, version, height, protocol.BlockchainFlagCompleteBlocks)}
 		}
 		storing = append(storing, peer.Backend.listingsStoring(find.Key, peer.PublicKey, connection.IsLocal(), allowIPv4, allowIPv6, min(int(find.Limit), respondPeersMax)-len(storing), now)...)
 
@@ -129,17 +128,9 @@ func (peer *PeerInfo) cmdAnouncement(msg *protocol.MessageAnnouncement, connecti
 		records = append(records, announcingRecords(find.Key, announcing)...)
 	}
 
-	// B_STORE_BLOCKCHAIN, C_STORE_KEYWORD: a blockchain record or keyword record that is not valid is ignored. Store requests do not trigger a response.
+	// C_STORE_KEYWORD: a keyword record that is not valid is ignored. Store requests do not trigger a response.
 	// A store request that arrives in a Traverse or Relay message is ignored: the sender of an embedded announcement is a virtual peer.
 	if !peer.isVirtual {
-		for n := range msg.StoreBlockchain {
-			if record := &msg.StoreBlockchain[n]; protocol.BlockchainRecordValid(peer.PublicKey, record.PublicKey, record.Version, record.Height, record.Time, record.Signature, now) {
-				peer.Backend.Filters.IncomingRequest(peer, protocol.RequestBStoreBlockchain, record.PublicKey, record)
-
-				peer.listingAdd(record)
-			}
-		}
-
 		for n := range msg.StoreKeyword {
 			if record := &msg.StoreKeyword[n]; protocol.KeywordRecordValid(peer.PublicKey, record, now) {
 				peer.Backend.Filters.IncomingRequest(peer, protocol.RequestCStoreKeyword, record.Key[:], record)
@@ -150,7 +141,7 @@ func (peer *PeerInfo) cmdAnouncement(msg *protocol.MessageAnnouncement, connecti
 	}
 
 	// An announcement whose only requests are store requests is not answered.
-	if (len(msg.StoreBlockchain) > 0 || len(msg.StoreKeyword) > 0) && msg.FindSelf == 0 && len(msg.FindPeer) == 0 && len(msg.FindBlockchain) == 0 && len(msg.FindKeyword) == 0 {
+	if len(msg.StoreKeyword) > 0 && msg.FindSelf == 0 && len(msg.FindPeer) == 0 && len(msg.FindBlockchain) == 0 && len(msg.FindKeyword) == 0 {
 		return
 	}
 
@@ -382,16 +373,15 @@ func (peer *PeerInfo) cmdTransfer(msg *protocol.MessageTransfer, connection *Con
 			return
 		}
 
-		// First check if the file available in the warehouse.
-		_, fileSize, status, _ := peer.Backend.UserWarehouse.FileExists(msg.Hash)
-		if status != warehouse.StatusOK {
-			// File not available.
+		// Not available is the answer if the peer stores no file data at the offset of the request.
+		fileSize, size := peer.Backend.storedFileData(msg.Hash, msg.Offset)
+		if size == 0 {
 			peer.sendTransfer(protocol.TransferControlNotAvailable, msg.TransferProtocol, msg.Hash, msg.LiteID, 0, 0, msg.Sequence)
 			return
 		}
 
-		// Serve the file!
-		go peer.startFileTransfer(msg.Hash, fileSize, msg.Offset, msg.Limit, msg.LiteID)
+		// Serve the file data that is stored from the offset on without a gap, at most the limit!
+		go peer.startFileTransfer(msg.Hash, fileSize, msg.Offset, min(msg.Limit, size), msg.LiteID)
 
 	case protocol.TransferControlNotAvailable:
 		// The transfer with the Lite ID is terminated if the sender is the other peer of that transfer.
@@ -424,15 +414,15 @@ func (peer *PeerInfo) cmdGetBlock(msg *protocol.MessageGetBlock, connection *Con
 			return
 		}
 
-		// The blockchain is available if the peer stores it in the version requested with at least one block.
-		height, read, found := peer.Backend.storedBlocks(msg.BlockchainPublicKey, msg.BlockchainVersion)
-		if !found || height == 0 {
+		// Not available is the answer if the peer stores none of the requested blocks in the version requested.
+		stored, read := peer.Backend.storedBlocks(msg.BlockchainPublicKey, msg.BlockchainVersion)
+		if !blocksStored(msg.TargetBlocks, stored) {
 			peer.sendGetBlock(protocol.GetBlockControlNotAvailable, msg.BlockchainPublicKey, msg.LiteID, 0, nil, msg.Sequence)
 			return
 		}
 
 		// Serve the blocks!
-		go peer.startBlockTransfer(msg.BlockchainPublicKey, height, read, msg.TargetBlocks, msg.LiteID)
+		go peer.startBlockTransfer(msg.BlockchainPublicKey, stored, read, msg.TargetBlocks, msg.LiteID)
 
 	case protocol.GetBlockControlNotAvailable:
 		// The transfer with the Lite ID is terminated if the sender is the other peer of that transfer.

@@ -114,12 +114,10 @@ func testBlock(number uint64, size int, sizeField uint32) (block []byte) {
 	return block
 }
 
-// TestBlockTransferRead checks that the height and the blocks of a block transfer are read as they were written: each block ends at the size in its header.
+// TestBlockTransferRead checks that the blocks of a block transfer are read as they were written: each block ends at the size in its header.
 // A block whose size is below the size of a block header or above the max block size is not read, and neither is one that ends early.
 func TestBlockTransferRead(t *testing.T) {
 	const maxBlockSize = 32768
-
-	height := mathrand.Uint64()
 
 	// Blocks of the smallest and of the largest size, and of random sizes between.
 	sizes := []int{118, maxBlockSize}
@@ -130,21 +128,11 @@ func TestBlockTransferRead(t *testing.T) {
 	var buffer bytes.Buffer
 	var blocks [][]byte
 
-	if err := BlockTransferWriteHeight(&buffer, height); err != nil {
-		t.Fatal(err)
-	}
 	for n, size := range sizes {
 		blocks = append(blocks, testBlock(uint64(1000+n), size, uint32(size)))
 		buffer.Write(blocks[n])
 	}
 
-	if buffer.Len() < 8 || binary.LittleEndian.Uint64(buffer.Bytes()[:8]) != height {
-		t.Fatalf("the transfer does not start with the height in 8 bytes")
-	}
-
-	if heightRead, err := BlockTransferReadHeight(&buffer); err != nil || heightRead != height {
-		t.Fatalf("height read as %d, expected %d: %v", heightRead, height, err)
-	}
 	for n, block := range blocks {
 		data, number, err := BlockTransferReadBlock(&buffer, maxBlockSize)
 		if err != nil {
@@ -169,17 +157,16 @@ func TestBlockTransferRead(t *testing.T) {
 		}
 	}
 
-	// A height and a block that end early: every size below the full one.
-	for size := 0; size < 8; size++ {
-		if _, err := BlockTransferReadHeight(bytes.NewReader(make([]byte, size))); err == nil {
-			t.Errorf("height of %d bytes: read", size)
-		}
-	}
-
+	// A block that ends early: every size below the full one. The error is io.EOF if no byte of the block is read, and io.ErrUnexpectedEOF otherwise.
 	block := testBlock(1, 300, 300)
 	for size := 0; size < len(block); size++ {
-		if _, _, err := BlockTransferReadBlock(bytes.NewReader(block[:size]), maxBlockSize); err == nil {
-			t.Errorf("block of 300 bytes cut to %d bytes: read", size)
+		expected := io.ErrUnexpectedEOF
+		if size == 0 {
+			expected = io.EOF
+		}
+
+		if _, _, err := BlockTransferReadBlock(bytes.NewReader(block[:size]), maxBlockSize); err != expected {
+			t.Errorf("block of 300 bytes cut to %d bytes: %v, expected %v", size, err, expected)
 		}
 	}
 }
