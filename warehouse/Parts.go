@@ -106,6 +106,7 @@ func rangesAdd(ranges []Range, part Range) (merged []Range) {
 }
 
 // WritePart stores a part of a file: the data at the offset of the file with the hash and the size. Parts may be written in any order and may overlap.
+// A part is reported and served to other peers once it is written, and it cannot be checked on its own: the caller writes only data that it has checked.
 // complete is true once the warehouse stores the file whole: when the parts cover the file and its data matches the hash, the file is moved to the files stored whole.
 // If the data does not match the hash, all parts of the file are deleted and StatusErrorHashMismatch is returned.
 // Return status codes: StatusInvalidHash, StatusErrorPartRange, StatusErrorCreatePath, StatusErrorOpenFile, StatusErrorWriteFile, StatusErrorReadFile, StatusErrorHashMismatch,
