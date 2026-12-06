@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/PeernetOfficial/core/protocol"
-	"github.com/PeernetOfficial/core/warehouse"
 )
 
 // swarmRequestTimeout is the time to wait for the answer to a request for stored data.
@@ -35,17 +34,32 @@ var (
 	ErrSwarmRequests     = errors.New("swarm: the answers are not complete after the max count of requests")
 )
 
-// storedFile returns the byte ranges of the file that the peer stores. No byte range is a file it stores no data of.
-func (backend *Backend) storedFile(hash []byte) (ranges []protocol.ByteRange) {
+// storedFile returns the size of the file and the byte ranges of it that the peer stores in the warehouse, in ascending order: the whole file, or parts of it.
+// No byte range is a file it stores no data of.
+func (backend *Backend) storedFile(hash []byte) (fileSize uint64, ranges []protocol.ByteRange) {
 	if backend.UserWarehouse == nil {
-		return nil
+		return 0, nil
 	}
 
-	if _, fileSize, status, _ := backend.UserWarehouse.FileExists(hash); status == warehouse.StatusOK && fileSize > 0 {
-		return []protocol.ByteRange{{Offset: 0, Size: fileSize}}
+	fileSize, stored, _ := backend.UserWarehouse.StoredRanges(hash)
+	for _, part := range stored {
+		ranges = append(ranges, protocol.ByteRange{Offset: part.Offset, Size: part.Size})
 	}
 
-	return nil
+	return fileSize, ranges
+}
+
+// storedFileData returns the size of the file, and the size of the file data that the peer stores from the offset on without a gap. It is 0 if the peer stores no file data at the offset.
+func (backend *Backend) storedFileData(hash []byte, offset uint64) (fileSize, size uint64) {
+	fileSize, ranges := backend.storedFile(hash)
+
+	for _, part := range ranges {
+		if offset >= part.Offset && offset-part.Offset < part.Size {
+			return fileSize, part.Size - (offset - part.Offset)
+		}
+	}
+
+	return fileSize, 0
 }
 
 // swarmStored returns what the peer stores of a request for stored data: the version of the blockchain that it stores, the blocks of the requested block ranges
@@ -66,7 +80,7 @@ func (backend *Backend) swarmStored(blockchainPublicKey ed25519.PublicKey, block
 	}
 
 	for _, hash := range files {
-		ranges := backend.storedFile(hash)
+		_, ranges := backend.storedFile(hash)
 		stored.Files = append(stored.Files, ranges)
 		available = available || len(ranges) > 0
 	}

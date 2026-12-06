@@ -270,11 +270,16 @@ func FileStartReader(peer *core.PeerInfo, hash []byte, offset, limit uint64, can
 // It allocates whatever size is reported by the remote peer. This could lead to an out of memory crash.
 // This function is blocking and may take a long time depending on the remote peer and the network connection.
 func FileReadAll(peer *core.PeerInfo, hash []byte) (data []byte, err error) {
-	reader, _, transferSize, err := FileStartReader(peer, hash, 0, math.MaxUint64, nil)
+	reader, fileSize, transferSize, err := FileStartReader(peer, hash, 0, math.MaxUint64, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer reader.Close()
+
+	// A peer that stores a part of the file sends the data it stores from the start of the file on.
+	if transferSize != fileSize {
+		return nil, errors.New("peer does not store the entire file")
+	}
 
 	// read all data
 	data = make([]byte, transferSize) // Warning: This could lead to an out of memory crash.

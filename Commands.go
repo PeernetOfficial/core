@@ -14,7 +14,6 @@ import (
 
 	"github.com/PeernetOfficial/core/dht"
 	"github.com/PeernetOfficial/core/protocol"
-	"github.com/PeernetOfficial/core/warehouse"
 )
 
 // respondPeersMax is the maximum number of peer records to return per request or key: closest peers in DHT A, storing peers in B_RESPONSE_BLOCKCHAIN.
@@ -374,16 +373,15 @@ func (peer *PeerInfo) cmdTransfer(msg *protocol.MessageTransfer, connection *Con
 			return
 		}
 
-		// First check if the file available in the warehouse.
-		_, fileSize, status, _ := peer.Backend.UserWarehouse.FileExists(msg.Hash)
-		if status != warehouse.StatusOK {
-			// File not available.
+		// Not available is the answer if the peer stores no file data at the offset of the request.
+		fileSize, size := peer.Backend.storedFileData(msg.Hash, msg.Offset)
+		if size == 0 {
 			peer.sendTransfer(protocol.TransferControlNotAvailable, msg.TransferProtocol, msg.Hash, msg.LiteID, 0, 0, msg.Sequence)
 			return
 		}
 
-		// Serve the file!
-		go peer.startFileTransfer(msg.Hash, fileSize, msg.Offset, msg.Limit, msg.LiteID)
+		// Serve the file data that is stored from the offset on without a gap, at most the limit!
+		go peer.startFileTransfer(msg.Hash, fileSize, msg.Offset, min(msg.Limit, size), msg.LiteID)
 
 	case protocol.TransferControlNotAvailable:
 		// The transfer with the Lite ID is terminated if the sender is the other peer of that transfer.
