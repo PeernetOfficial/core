@@ -8,6 +8,7 @@ package core
 
 import (
 	"crypto/ed25519"
+	"errors"
 	"sync"
 	"time"
 
@@ -25,7 +26,7 @@ const blockchainCacheExpire = time.Hour
 
 // The blockchain cache stores blocks of the blockchains of other peers. They may be any blocks of a blockchain.
 // The blocks of a blockchain are kept while a reason is set for it. The client sets the reasons: Keep asks for the copy of the blockchain, which the cache downloads from block 0 on,
-// and KeepBlocks keeps the blocks that are stored. The blocks of a blockchain that no reason is left for are deleted.
+// and KeepBlocks keeps the blocks that are stored, see StoreBlock. The blocks of a blockchain that no reason is left for are deleted.
 type BlockchainCache struct {
 	BlockchainDirectory string // The directory for storing blockchains in a key-value store.
 	MaxBlockchainSize   uint64 // Max size of one cached blockchain in bytes.
@@ -87,7 +88,7 @@ func (cache *BlockchainCache) Keep(publicKey ed25519.PublicKey, reason uint8, un
 	return cache.keep(publicKey, reason, until, true)
 }
 
-// KeepBlocks sets a reason for which the blocks of the blockchain that are stored are kept in the cache, until the given time.
+// KeepBlocks sets a reason for which the blocks of the blockchain that are stored are kept in the cache, until the given time. See StoreBlock for storing a block.
 // The reason starts no download. As with Keep, a reason is a number, and setting one that has not ended changes the time it ends and leaves the time it was set.
 func (cache *BlockchainCache) KeepBlocks(publicKey ed25519.PublicKey, reason uint8, until time.Time) (err error) {
 	return cache.keep(publicKey, reason, until, false)
@@ -324,6 +325,51 @@ func blocksEnd(blocks []protocol.BlockRange) uint64 {
 func (cache *BlockchainCache) deleteBlockchain(header *blockchain.MultiBlockchainHeader) {
 	cache.Store.DeleteBlockchain(header)
 	cache.backend.SearchIndex.UnindexBlockchain(header.PublicKey)
+}
+
+// StoreBlock stores a block of the blockchain in the cache and indexes it for search. It may be any block of the blockchain; see blockchain.MultiStore.IngestBlock for the checks.
+// A block is stored while a reason is set for the blockchain, see Keep and KeepBlocks, and while the blocks stored of the blockchain and the cache have room for a block of the maximum size.
+// A block of a higher version than the blocks stored replaces them. A block of a lower version is refused.
+// It waits for a running update of the copy to end.
+func (cache *BlockchainCache) StoreBlock(publicKey ed25519.PublicKey, raw []byte) (err error) {
+	cache.peerLock.Lock(string(publicKey))
+	defer cache.peerLock.Unlock(string(publicKey))
+
+	if isKept, _ := cache.isKept(publicKey); !isKept {
+		return errors.New("no reason is set to keep the blockchain")
+	}
+
+	// The version of the block is the one that its owner signed.
+	block, _, err := blockchain.DecodeBlockRaw(raw, publicKey)
+	if err != nil {
+		return err
+	}
+
+	header, found, err := cache.Store.ReadBlockchainHeader(publicKey)
+	if err != nil {
+		return err
+	} else if found && header.Version < block.BlockchainVersion {
+		cache.deleteBlockchain(header)
+		found = false
+	}
+
+	if !found {
+		header = blockchain.NewBlockchainHeader(publicKey, block.BlockchainVersion)
+	}
+
+	if cache.reserve(header, 1) == 0 {
+		return errors.New("no room for a further block")
+	}
+	defer cache.release(1)
+
+	decoded, err := cache.Store.IngestBlock(header, raw)
+	if err != nil {
+		return err
+	}
+
+	cache.backend.SearchIndex.IndexNewBlockDecoded(publicKey, header.Version, decoded.Number, decoded.RecordsDecoded)
+
+	return nil
 }
 
 // hasRoom returns whether the copy and the cache have room for a block of the maximum size.
