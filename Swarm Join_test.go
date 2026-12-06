@@ -581,3 +581,409 @@ func TestSwarmJoinDueChange(t *testing.T) {
 		t.Errorf("other swarm: no Join due")
 	}
 }
+
+// testSwarmSorted returns the Peer IDs of the peers in the routing table, the closest to the key first.
+func testSwarmSorted(backend *Backend, key []byte) (sorted [][]byte) {
+	nodes := backend.nodesDHT.Nodes()
+	sort.Slice(nodes, func(i, j int) bool {
+		for n := range key {
+			if a, b := nodes[i].ID[n]^key[n], nodes[j].ID[n]^key[n]; a != b {
+				return a < b
+			}
+		}
+		return false
+	})
+
+	for _, node := range nodes {
+		sorted = append(sorted, node.ID)
+	}
+
+	return sorted
+}
+
+// testSwarmSent fails the test unless the Swarm messages sent are one message with the control for the blockchain to each of the receivers, in any order. It returns the messages and empties out.
+func testSwarmSent(t *testing.T, name string, out *[]testSwarmOut, control uint8, blockchainPublicKey ed25519.PublicKey, receivers ...[]byte) (sent []testSwarmOut) {
+	t.Helper()
+
+	sent, *out = *out, nil
+
+	expected := make(map[string]int)
+	for _, receiver := range receivers {
+		expected[string(receiver)]++
+	}
+	for _, message := range sent {
+		if message.msg.Control != control || !message.msg.BlockchainPublicKey.Equal(blockchainPublicKey) {
+			t.Fatalf("%s: message with the control %d for blockchain %x sent, expected the control %d", name, message.msg.Control, message.msg.BlockchainPublicKey, control)
+		}
+		expected[string(message.receiver)]--
+	}
+	for receiver, count := range expected {
+		if count != 0 {
+			t.Fatalf("%s: %d messages sent, expected one to each of %d peers; the count for peer %x is off by %d", name, len(sent), len(receivers), receiver, -count)
+		}
+	}
+
+	return sent
+}
+
+// TestSwarmJoinOther checks the swarm of another blockchain that the client joins with SwarmJoin: one Join to each of the 20 closest peers to the Peer ID of the blockchain
+// that answered the lookup for it, and to each participant that is in the peer list. The Join is repeated after 12 hours. A participant that is added later is sent the Join at once,
+// which leaves the time of the next Join. SwarmLeave sends the Leave to the peers the Join was sent to.
+func TestSwarmJoinOther(t *testing.T) {
+	backend, _, silent := testKeywordAnnounceBackend(t, 25)
+	backend.nodesDHT.TimeoutIR = 20 * time.Millisecond
+	backend.swarms.wake = make(chan struct{}, 1)
+	out := testSwarmCollect(t, backend)
+	key, _, _ := ed25519.GenerateKey(rand.Reader)
+
+	// Every peer answers the lookup: the Join goes to the 20 closest of the 25.
+	sorted := testSwarmSorted(backend, key)
+	closest := sorted[:20:20]
+
+	// Participants: two peers that are not among the 22 closest, one that is not in the peer list, and one of the closest peers.
+	participant1, participant2 := backend.PeerlistLookup(sorted[22]), backend.PeerlistLookup(sorted[23])
+	notListedKey, _, _ := ed25519.GenerateKey(rand.Reader)
+	notListed := &PeerInfo{Backend: backend, PublicKey: notListedKey}
+	amongClosest := backend.PeerlistLookup(sorted[2])
+
+	if err := backend.SwarmJoin(backend.peerPublicKey); err == nil {
+		t.Fatalf("SwarmJoin for the own blockchain returned no error")
+	}
+	if err := backend.SwarmJoin(key[:31]); err == nil {
+		t.Fatalf("SwarmJoin with a Peer ID of 31 bytes returned no error")
+	}
+	if backend.swarmsWait(10 * time.Millisecond) {
+		t.Fatalf("a swarm counts as requested after SwarmJoin returned an error")
+	}
+
+	start := time.Now()
+
+	backend.swarmsDue(start)
+	testSwarmSent(t, "no swarm requested", out, protocol.SwarmControlJoin, key)
+
+	// The request wakes the check for Joins that are due, once.
+	if err := backend.SwarmJoin(key, participant1, notListed, amongClosest); err != nil {
+		t.Fatal(err)
+	}
+	if !backend.swarmsWait(5 * time.Second) {
+		t.Fatalf("SwarmJoin did not end the wait for the next check")
+	}
+	if backend.swarmsWait(10 * time.Millisecond) {
+		t.Fatalf("a swarm counts as requested a second time")
+	}
+
+	// lookups counts the requests of lookups, which are all for the blockchain.
+	lookups, send := 0, backend.nodesDHT.SendRequest
+	backend.nodesDHT.SendRequest = func(request *dht.InformationRequest) {
+		if request.Action != dht.ActionFindBlockchain || !bytes.Equal(request.Key, key) {
+			t.Errorf("request of a lookup with the action %d for the key %x", request.Action, request.Key)
+		}
+		lookups++
+		send(request)
+	}
+
+	backend.swarmsDue(start)
+	sent := testSwarmSent(t, "first Join", out, protocol.SwarmControlJoin, key, append(closest, participant1.PublicKey)...)
+	if lookups == 0 {
+		t.Fatalf("first Join: no lookup for the blockchain")
+	}
+
+	// The peer stores no block of the blockchain: the record states the version 0 and the count 0 without a flag.
+	for _, message := range sent {
+		if record := message.msg.Record; record.Version != 0 || record.Count != 0 || record.Flags != 0 || record.Time != uint32(start.Unix()) {
+			t.Fatalf("first Join: record with the version %d, the count %d, the flags %#x and the time %d", record.Version, record.Count, record.Flags, record.Time)
+		} else if !protocol.BlockchainRecordValid(backend.peerPublicKey, &record, start) {
+			t.Fatalf("first Join: the blockchain record is not valid")
+		}
+	}
+
+	lookups = 0
+	backend.swarmsDue(start.Add(time.Minute))
+	testSwarmSent(t, "a minute after the first Join", out, protocol.SwarmControlJoin, key)
+
+	// A further participant, and the ones given before: the Join goes to the new one. It does not count as the last Join.
+	if err := backend.SwarmJoin(key, participant2, participant1, amongClosest); err != nil {
+		t.Fatal(err)
+	}
+	backend.swarmsDue(start.Add(2 * time.Minute))
+	sent = testSwarmSent(t, "further participant", out, protocol.SwarmControlJoin, key, participant2.PublicKey)
+	if record := sent[0].msg.Record; record.Time != uint32(start.Add(2*time.Minute).Unix()) || !protocol.BlockchainRecordValid(backend.peerPublicKey, &record, start) {
+		t.Fatalf("further participant: record with the time %d, or it is not valid", record.Time)
+	}
+	if joined := testSwarmJoined(backend, key); joined == nil || !joined.time.Equal(start) || len(joined.peers) != 22 {
+		t.Fatalf("further participant: the last Join is not the first one, or the Join was not sent to 22 peers: %+v", joined)
+	}
+	if lookups != 0 {
+		t.Fatalf("further participant: %d requests of a lookup, expected none", lookups)
+	}
+
+	backend.swarmsDue(start.Add(3 * time.Minute))
+	backend.swarmsDue(start.Add(12*time.Hour - time.Second))
+	testSwarmSent(t, "before 12 hours", out, protocol.SwarmControlJoin, key)
+
+	// 12 hours after the first Join it is repeated, to the participants as well. The two closest peers no longer answer the lookup:
+	// the Join goes to the 20 closest that answered, which are the next ones, and to the two participants that follow them.
+	silent[string(sorted[0])], silent[string(sorted[1])] = true, true
+
+	backend.swarmsDue(start.Add(12 * time.Hour))
+	testSwarmSent(t, "after 12 hours", out, protocol.SwarmControlJoin, key, sorted[2:24]...)
+	if lookups == 0 {
+		t.Fatalf("after 12 hours: no lookup for the blockchain")
+	}
+	*out = nil
+
+	// A second blockchain is requested and left: the first one stays joined.
+	other, _, _ := ed25519.GenerateKey(rand.Reader)
+	if err := backend.SwarmJoin(other); err != nil {
+		t.Fatal(err)
+	}
+	if sent := backend.SwarmLeave(other); sent != 0 || len(*out) != 0 {
+		t.Fatalf("Leave for a swarm that no Join was sent for: %d sent", sent)
+	}
+	if sent := backend.SwarmLeave(backend.peerPublicKey); sent != 0 || len(*out) != 0 {
+		t.Fatalf("SwarmLeave for the own blockchain: %d sent", sent)
+	}
+
+	// The Leave goes to the peers that a Join was sent to in the last 24 hours: those of both Joins.
+	if sent := backend.SwarmLeave(key); sent != 24 {
+		t.Fatalf("Leave: %d sent, expected 24", sent)
+	}
+	testSwarmSent(t, "Leave", out, protocol.SwarmControlLeave, key, sorted[:24]...)
+	if testSwarmJoined(backend, key) != nil {
+		t.Fatalf("the swarm is joined after the Leave")
+	}
+
+	backend.swarmsDue(start.Add(24 * time.Hour))
+	if len(*out) != 0 {
+		t.Fatalf("%d messages sent after the Leave", len(*out))
+	}
+}
+
+// TestSwarmJoinCache checks the swarm of a blockchain that the blockchain cache keeps a copy of. It is joined if the setting CacheJoinSwarm is on, and if the client requests it.
+// The blockchain record states the version and the height of the copy, with COMPLETE_BLOCKS. With the setting on, the swarm stays joined for the copy when the client leaves it,
+// and it is left once the copy is deleted or the setting is off.
+func TestSwarmJoinCache(t *testing.T) {
+	backend, _, _ := testKeywordAnnounceBackend(t, 5)
+	backend.swarms.wake = make(chan struct{}, 1)
+	out := testSwarmCollect(t, backend)
+	cache := testBlockchainCache(t, backend)
+	peers := testSwarmSorted(backend, backend.peerPublicKey)
+
+	// A copy of a blockchain with 3 blocks, and one without a block.
+	ownerKey, ownerPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
+	chain := testBlockchain(t, ownerPrivateKey, 3)
+	_, _, version := chain.Header()
+	header := blockchain.NewBlockchainHeader(ownerKey, version)
+	for number := uint64(0); number < 3; number++ {
+		raw, status, err := chain.GetBlockRaw(number)
+		if status != blockchain.StatusOK {
+			t.Fatalf("reading block %d: status %d: %v", number, status, err)
+		}
+		if _, err = cache.Store.IngestBlock(header, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	emptyKey, _, _ := ed25519.GenerateKey(rand.Reader)
+	if err := cache.Store.WriteBlockchainHeader(blockchain.NewBlockchainHeader(emptyKey, 4)); err != nil {
+		t.Fatal(err)
+	}
+
+	// joins fails the test unless the Joins sent are one to each peer with a record of the copy.
+	joins := func(name string, now time.Time) {
+		t.Helper()
+
+		for _, message := range testSwarmSent(t, name, out, protocol.SwarmControlJoin, ownerKey, peers...) {
+			if record := message.msg.Record; record.Version != version || record.Count != 3 || record.Flags != protocol.BlockchainFlagCompleteBlocks || !protocol.BlockchainRecordValid(backend.peerPublicKey, &record, now) {
+				t.Fatalf("%s: record with the version %d, the count %d and the flags %#x, or it is not valid", name, record.Version, record.Count, record.Flags)
+			}
+		}
+	}
+
+	start := time.Now()
+
+	backend.swarmsDue(start)
+	testSwarmSent(t, "setting off", out, protocol.SwarmControlJoin, ownerKey)
+
+	// The client requests the swarm and leaves it.
+	if err := backend.SwarmJoin(ownerKey); err != nil {
+		t.Fatal(err)
+	}
+	backend.swarmsDue(start)
+	joins("requested, setting off", start)
+
+	if sent := backend.SwarmLeave(ownerKey); sent != 5 {
+		t.Fatalf("setting off: %d Leaves sent, expected 5", sent)
+	}
+	testSwarmSent(t, "left, setting off", out, protocol.SwarmControlLeave, ownerKey, peers...)
+
+	// The setting is on: the swarm is joined for the copy that has a block.
+	backend.Config.CacheJoinSwarm = true
+
+	backend.swarmsDue(start)
+	joins("setting on", start)
+
+	if err := backend.SwarmJoin(ownerKey); err != nil {
+		t.Fatal(err)
+	}
+	backend.swarmsDue(start.Add(time.Minute))
+	if sent := backend.SwarmLeave(ownerKey); sent != 0 || len(*out) != 0 || testSwarmJoined(backend, ownerKey) == nil {
+		t.Fatalf("left by the client with the setting on: %d Leaves sent, %d messages", sent, len(*out))
+	}
+	backend.swarmsDue(start.Add(2 * time.Minute))
+	testSwarmSent(t, "after the client left, setting on", out, protocol.SwarmControlJoin, ownerKey)
+
+	// The setting is off again: the swarm is left.
+	backend.Config.CacheJoinSwarm = false
+	backend.swarmsDue(start.Add(3 * time.Minute))
+	testSwarmSent(t, "setting off again", out, protocol.SwarmControlLeave, ownerKey, peers...)
+	if testSwarmJoined(backend, ownerKey) != nil {
+		t.Fatalf("the swarm is joined after the setting is off")
+	}
+
+	// On again, and the copy is deleted: the swarm is left.
+	backend.Config.CacheJoinSwarm = true
+	backend.swarmsDue(start.Add(4 * time.Minute))
+	joins("setting on again", start)
+
+	cache.Store.DeleteBlockchain(header)
+	backend.swarmsDue(start.Add(5 * time.Minute))
+	testSwarmSent(t, "copy deleted", out, protocol.SwarmControlLeave, ownerKey, peers...)
+
+	backend.swarmsDue(start.Add(6 * time.Minute))
+	if len(*out) != 0 {
+		t.Fatalf("%d messages sent after the copy was deleted", len(*out))
+	}
+
+	// The client requests and leaves the swarm of the blockchain whose copy has no block, with the setting on: the Leave is sent.
+	if err := backend.SwarmJoin(emptyKey); err != nil {
+		t.Fatal(err)
+	}
+	backend.swarmsDue(start.Add(7 * time.Minute))
+	for _, message := range testSwarmSent(t, "copy without a block", out, protocol.SwarmControlJoin, emptyKey, peers...) {
+		if record := message.msg.Record; record.Version != 0 || record.Count != 0 || record.Flags != 0 {
+			t.Fatalf("copy without a block: record with the version %d, the count %d and the flags %#x", record.Version, record.Count, record.Flags)
+		}
+	}
+	if sent := backend.SwarmLeave(emptyKey); sent != 5 {
+		t.Fatalf("copy without a block: %d Leaves sent, expected 5", sent)
+	}
+	testSwarmSent(t, "copy without a block, left", out, protocol.SwarmControlLeave, emptyKey, peers...)
+}
+
+// TestSwarmsDueOwn checks that the swarm of the own blockchain stays joined when the Joins and Leaves that are due are sent: it is joined without a request of the client.
+func TestSwarmsDueOwn(t *testing.T) {
+	backend, _ := testAnnounceBackend(t, 2, 5)
+	out := testSwarmCollect(t, backend)
+	peers := testSwarmSorted(backend, backend.peerPublicKey)
+	start := time.Now()
+
+	backend.swarmsDue(start)
+	testSwarmSent(t, "first check", out, protocol.SwarmControlJoin, backend.peerPublicKey, peers...)
+
+	backend.swarmsDue(start.Add(time.Minute))
+	if len(*out) != 0 || testSwarmJoined(backend, backend.peerPublicKey) == nil {
+		t.Fatalf("second check: %d messages sent, expected none and the swarm joined", len(*out))
+	}
+}
+
+// TestSwarmJoinOtherLive joins and leaves the swarm of another blockchain between live backends: the lookup for the blockchain is answered by two peers, and both receive the Join and the Leave.
+func TestSwarmJoinOtherLive(t *testing.T) {
+	testRootPeers(t)
+
+	backendA, networkA := testBackendLive(t, 0)
+	backendA.initKademlia()
+	backendA.swarms.wake = make(chan struct{}, 1)
+	key, _, _ := ed25519.GenerateKey(rand.Reader)
+
+	received := make(chan *protocol.MessageSwarm, 10)
+	for n := 0; n < 2; n++ {
+		backendN, networkN := testBackendLive(t, 0)
+		testConnect(backendN, networkN, backendA, networkA)
+
+		peer := testConnect(backendA, networkA, backendN, networkN)
+		backendA.nodesDHT.AddNode(&dht.Node{ID: peer.PublicKey, Info: peer})
+
+		backendN.Filters.MessageIn = func(peer *PeerInfo, raw *protocol.MessageRaw, message interface{}) {
+			if msg, ok := message.(*protocol.MessageSwarm); ok && peer.PublicKey.Equal(backendA.peerPublicKey) && raw.Command == 9 {
+				received <- msg
+			}
+		}
+	}
+
+	receive := func(name string) (msg *protocol.MessageSwarm) {
+		t.Helper()
+
+		select {
+		case msg = <-received:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: not received within 5 seconds", name)
+		}
+		return msg
+	}
+
+	now := time.Now()
+	if err := backendA.SwarmJoin(key); err != nil {
+		t.Fatal(err)
+	}
+	if !backendA.swarmsWait(5 * time.Second) {
+		t.Fatalf("SwarmJoin did not end the wait for the next check")
+	}
+	backendA.swarmsDue(now)
+
+	for n := 0; n < 2; n++ {
+		msg := receive("Join")
+		if msg.Control != protocol.SwarmControlJoin || !msg.BlockchainPublicKey.Equal(key) || msg.Record.Count != 0 || msg.Record.Flags != 0 {
+			t.Fatalf("Join received with control %d for blockchain %x, count %d, flags %#x", msg.Control, msg.BlockchainPublicKey, msg.Record.Count, msg.Record.Flags)
+		}
+		if !protocol.BlockchainRecordValid(backendA.peerPublicKey, &msg.Record, now) {
+			t.Fatalf("the blockchain record of the Join received is not valid")
+		}
+	}
+
+	if sent := backendA.SwarmLeave(key); sent != 2 {
+		t.Fatalf("Leave: %d sent, expected 2", sent)
+	}
+	for n := 0; n < 2; n++ {
+		if msg := receive("Leave"); msg.Control != protocol.SwarmControlLeave || !msg.BlockchainPublicKey.Equal(key) {
+			t.Fatalf("Leave received with control %d for blockchain %x", msg.Control, msg.BlockchainPublicKey)
+		}
+	}
+}
+
+// TestSwarmClosest checks the peers that a Join for another blockchain goes to when more than 20 peers answer the lookup: the 20 closest of them.
+// The routing table holds the 5 peers that are farthest from the Peer ID of the blockchain; the lookup starts with them and they report the 20 closer ones.
+func TestSwarmClosest(t *testing.T) {
+	backend, _, _ := testKeywordAnnounceBackend(t, 25)
+	key, _, _ := ed25519.GenerateKey(rand.Reader)
+
+	sorted, all := testSwarmSorted(backend, key), backend.nodesDHT.Nodes()
+	for _, peerKey := range sorted[:20] {
+		backend.nodesDHT.RemoveNode(peerKey)
+	}
+	if count := backend.nodesDHT.NumNodes(); count != 5 {
+		t.Fatalf("the routing table holds %d peers, expected 5", count)
+	}
+
+	answered := make(map[string]bool)
+	backend.nodesDHT.SendRequest = func(request *dht.InformationRequest) {
+		for _, node := range request.Nodes {
+			answered[string(node.ID)] = true
+			request.QueueResult(&dht.NodeMessage{SenderID: node.ID, Closest: all})
+			request.Done()
+		}
+	}
+
+	peers := backend.swarmClosest(key)
+	if len(answered) <= 20 {
+		t.Fatalf("%d peers answered the lookup, expected more than 20", len(answered))
+	}
+	if len(peers) != 20 {
+		t.Fatalf("%d peers, expected 20", len(peers))
+	}
+	for n, peer := range peers {
+		if !bytes.Equal(peer.PublicKey, sorted[n]) {
+			t.Fatalf("peer %d is not the peer that is number %d by distance", n, n)
+		}
+	}
+}

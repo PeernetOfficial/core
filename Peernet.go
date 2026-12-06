@@ -32,6 +32,7 @@ func Init(UserAgent string, ConfigFilename string, Filters *Filters, ConfigOut i
 		userAgent:      UserAgent,
 		Stdout:         newMultiWriter(),
 	}
+	backend.swarms.wake = make(chan struct{}, 1)
 
 	if Filters != nil {
 		backend.Filters = *Filters
