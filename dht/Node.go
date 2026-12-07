@@ -131,6 +131,3 @@ type NodeMessage struct {
 	Announcing []*Node     // ActionFindKeyword: Nodes that announced the keyword of the requested key
 	More       bool        // Further messages of the sender follow for the request. The sender has answered with the message that does not set it.
 }
-
-// NodeFilterFunc is called to filter nodes based on the callers choice
-type NodeFilterFunc func(node *Node) (accept bool)

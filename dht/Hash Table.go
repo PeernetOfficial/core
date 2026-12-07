@@ -89,8 +89,8 @@ func (ht *hashTable) doesNodeExist(ID []byte) (node *Node) {
 }
 
 // getClosestContacts returns the num nodes of the routing table closest to the target by XOR distance, closest first.
-// filterFunc is optional and allows the caller to filter the nodes. Ignored nodes are left out.
-func (ht *hashTable) getClosestContacts(num int, target []byte, filterFunc NodeFilterFunc, ignoredNodes ...[]byte) *shortList {
+// Ignored nodes are left out.
+func (ht *hashTable) getClosestContacts(num int, target []byte, ignoredNodes ...[]byte) *shortList {
 	ht.mutex.RLock()
 	defer ht.mutex.RUnlock()
 
@@ -112,11 +112,6 @@ func (ht *hashTable) getClosestContacts(num int, target []byte, filterFunc NodeF
 					if bytes.Equal(node.ID, ignored) {
 						continue bucketLoop
 					}
-				}
-
-				// Use the filter function if set. It allows the caller to only accept certain nodes.
-				if filterFunc != nil && !filterFunc(node) {
-					continue
 				}
 
 				group.Nodes = append(group.Nodes, node)

@@ -138,7 +138,7 @@ func (network *testNetwork) start(self []byte, action int, key []byte, alpha int
 				count = 20
 			}
 
-			closest := network.nodes[string(node.ID)].GetClosestContacts(count, key, nil, self)
+			closest := network.nodes[string(node.ID)].GetClosestContacts(count, key, self)
 
 			messages := []*NodeMessage{{SenderID: node.ID, Closest: closest}}
 			if action != ActionFindNode {

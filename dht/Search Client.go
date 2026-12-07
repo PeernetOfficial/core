@@ -235,7 +235,7 @@ func (client *SearchClient) SearchAway() {
 
 	// The search list starts with a full bucket size of the closest nodes of the routing table:
 	// a node that does not answer is replaced by the next closest one.
-	client.list = client.dht.ht.getClosestContacts(client.dht.ht.bSize, client.Key, nil)
+	client.list = client.dht.ht.getClosestContacts(client.dht.ht.bSize, client.Key)
 	if len(client.list.Nodes) == 0 {
 		client.Terminate()
 		return

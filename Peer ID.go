@@ -7,6 +7,7 @@ Author:     Peter Kleissner
 package core
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
@@ -14,6 +15,7 @@ import (
 	mathrand "math/rand"
 	"net"
 	"os"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -207,6 +209,52 @@ func (backend *Backend) PeerlistGet() (peers []*PeerInfo) {
 	}
 
 	return peers
+}
+
+// peerlistClosest returns the count peers of the peer list closest to the key by XOR distance, closest first. Active and passive peers are candidates.
+// A peer is returned while a connection to it is active that may be shared with a peer that listens on the given IP versions, see IsConnectable.
+// The peer with the ignored public key is left out.
+func (backend *Backend) peerlistClosest(count int, key []byte, allowLocal, allowIPv4, allowIPv6 bool, ignored ed25519.PublicKey) (closest []*PeerInfo) {
+	if count <= 0 {
+		return nil
+	}
+
+	backend.peerlistMutex.RLock()
+	defer backend.peerlistMutex.RUnlock()
+
+	closest = make([]*PeerInfo, 0, count)
+
+	// One pass over the peer list. The list of the closest peers is kept sorted; once it holds count peers, a peer is compared with the last one first.
+	// The Peer ID is taken from the key of the map, which is read without the peer itself.
+	for publicKey, peer := range backend.peerList {
+		if len(closest) == count && !isCloser(publicKey[:], closest[count-1].PublicKey, key) {
+			continue
+		}
+		if bytes.Equal(peer.PublicKey, ignored) || !peer.IsConnectable(allowLocal, allowIPv4, allowIPv6) {
+			continue
+		}
+
+		n := sort.Search(len(closest), func(n int) bool { return isCloser(peer.PublicKey, closest[n].PublicKey, key) })
+
+		if len(closest) < count {
+			closest = append(closest, nil)
+		}
+		copy(closest[n+1:], closest[n:])
+		closest[n] = peer
+	}
+
+	return closest
+}
+
+// isCloser checks if id1 is closer to the key than id2 by XOR distance. All three have the size of a Peer ID.
+func isCloser(id1, id2, key []byte) bool {
+	for n := range key {
+		if distance1, distance2 := id1[n]^key[n], id2[n]^key[n]; distance1 != distance2 {
+			return distance1 < distance2
+		}
+	}
+
+	return false
 }
 
 // PeerlistLookup returns the peer from the list with the public key

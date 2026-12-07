@@ -94,8 +94,8 @@ func (dht *DHT) RemoveNode(ID []byte) {
 }
 
 // GetClosestContacts returns the closes contacts in the hash table
-func (dht *DHT) GetClosestContacts(count int, target []byte, filterFunc NodeFilterFunc, ignoredNodes ...[]byte) []*Node {
-	closest := dht.ht.getClosestContacts(count, target, filterFunc, ignoredNodes...)
+func (dht *DHT) GetClosestContacts(count int, target []byte, ignoredNodes ...[]byte) []*Node {
+	closest := dht.ht.getClosestContacts(count, target, ignoredNodes...)
 	return closest.Nodes
 }
 
@@ -106,7 +106,7 @@ func (dht *DHT) IsAmongClosest(count int, target []byte) bool {
 		return false
 	}
 
-	closest := dht.ht.getClosestContacts(count, target, nil, target).Nodes
+	closest := dht.ht.getClosestContacts(count, target, target).Nodes
 	if len(closest) < count {
 		return true
 	}

@@ -51,20 +51,14 @@ const announcementMaxKeys = 20
 
 // cmdAnouncement handles an incoming announcement. Connection is nil for an announcement that was embedded in a Traverse or Relay message.
 func (peer *PeerInfo) cmdAnouncement(msg *protocol.MessageAnnouncement, connection *Connection) {
-	// Filter function to only share peers that are "connectable" to the remote one. It checks IPv4, IPv6, and local connection.
-	filterFunc := func(allowLocal, allowIPv4, allowIPv6 bool) dht.NodeFilterFunc {
-		return func(node *dht.Node) (accept bool) {
-			return node.Info.(*PeerInfo).IsConnectable(allowLocal, allowIPv4, allowIPv6)
-		}
-	}
-
 	allowIPv4 := msg.Features&(1<<protocol.FeatureIPv4Listen) > 0
 	allowIPv6 := msg.Features&(1<<protocol.FeatureIPv6Listen) > 0
 
 	// closestPeers returns the closest peers to the key for the response records of DHT A, excluding the sender, at most as many as the limit of the request.
+	// They are the closest ones of the peer list, see peerlistClosest.
 	closestPeers := func(key []byte, limit uint8) (closest []protocol.PeerRecord) {
-		for _, node := range peer.Backend.nodesDHT.GetClosestContacts(min(int(limit), respondPeersMax), key, filterFunc(connection.IsLocal(), allowIPv4, allowIPv6), peer.PublicKey) {
-			if info := node.Info.(*PeerInfo).peer2Record(connection.IsLocal(), allowIPv4, allowIPv6, respondAddressesMaxDHTA); info != nil {
+		for _, closePeer := range peer.Backend.peerlistClosest(min(int(limit), respondPeersMax), key, connection.IsLocal(), allowIPv4, allowIPv6, peer.PublicKey) {
+			if info := closePeer.peer2Record(connection.IsLocal(), allowIPv4, allowIPv6, respondAddressesMaxDHTA); info != nil {
 				closest = append(closest, *info)
 			}
 		}

@@ -11,7 +11,9 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"fmt"
+	"math/big"
 	"net"
+	"sort"
 	"testing"
 	"time"
 
@@ -59,6 +61,32 @@ func testPeerConnections(t *testing.T, backend *Backend, ips ...string) (peer *P
 	return peer
 }
 
+// testPeerlistAdd adds the peer to the peer list, and to the routing table if its bucket has a free place.
+func testPeerlistAdd(backend *Backend, peer *PeerInfo) {
+	backend.peerList[publicKey2Array(peer.PublicKey)] = peer
+	backend.nodesDHT.AddNode(&dht.Node{ID: peer.PublicKey, Info: peer})
+}
+
+// testPeerlistClosest returns the count peers of the peer list closest to the key, closest first, without the ignored peers. The XOR distance is compared as a number.
+func testPeerlistClosest(backend *Backend, key []byte, count int, ignored ...*PeerInfo) (closest []*PeerInfo) {
+peerLoop:
+	for _, peer := range backend.peerList {
+		for _, ignore := range ignored {
+			if peer == ignore {
+				continue peerLoop
+			}
+		}
+		closest = append(closest, peer)
+	}
+
+	distance := func(peer *PeerInfo) *big.Int {
+		return new(big.Int).Xor(new(big.Int).SetBytes(peer.PublicKey), new(big.Int).SetBytes(key))
+	}
+	sort.Slice(closest, func(i, j int) bool { return distance(closest[i]).Cmp(distance(closest[j])) < 0 })
+
+	return closest[:min(count, len(closest))]
+}
+
 // testFindKeys returns the keys of a find request with the limit.
 func testFindKeys(limit uint8, keys ...[]byte) (list []protocol.FindKey) {
 	for _, key := range keys {
@@ -77,6 +105,7 @@ func TestAnnouncementResponseAddresses(t *testing.T) {
 	backend := &Backend{peerPublicKey: self, peerPrivateKey: selfPrivateKey, UserBlockchain: testBlockchain(t, selfPrivateKey, 1), networks: &Networks{}, Config: &Config{}}
 	backend.initFilters()
 	backend.nodesDHT = dht.NewDHT(&dht.Node{ID: self}, 256, bucketSize, alpha, beta, gamma, delta)
+	backend.peerList = make(map[[ed25519.PublicKeySize]byte]*PeerInfo)
 
 	peerMany := testPeerConnections(t, backend, "203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4", "2001:db8::1", "2001:db8::2", "2001:db8::3", "2001:db8::4", "192.168.1.1", "127.0.0.1", "fe80::1")
 	peerOne := testPeerConnections(t, backend, "203.0.113.5", "2001:db8::5")
@@ -84,7 +113,7 @@ func TestAnnouncementResponseAddresses(t *testing.T) {
 	peerLocal := testPeerConnections(t, backend, "192.168.1.7")
 
 	for _, peer := range []*PeerInfo{peerMany, peerOne, peerNotShared, peerLocal} {
-		backend.nodesDHT.AddNode(&dht.Node{ID: peer.PublicKey, Info: peer})
+		testPeerlistAdd(backend, peer)
 	}
 
 	// The blockchain cache holds a copy of the blockchain of peerOne.
@@ -189,7 +218,7 @@ func TestAnnouncementResponseAddresses(t *testing.T) {
 }
 
 // TestAnnouncementResponseBlockchain checks the response to the requests of a lookup for a blockchain, A_FIND_PEER with the limit gamma and B_FIND_BLOCKCHAIN for the same key:
-// the gamma closest peers of the routing table in A_RESPONSE_PEER records of at most 10, and one B_RESPONSE_BLOCKCHAIN record with the storing peer, in packets within 1232 bytes.
+// the gamma closest peers of the peer list in A_RESPONSE_PEER records of at most 10, and one B_RESPONSE_BLOCKCHAIN record with the storing peer, in packets within 1232 bytes.
 func TestAnnouncementResponseBlockchain(t *testing.T) {
 	self, selfPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
 
@@ -205,7 +234,7 @@ func TestAnnouncementResponseBlockchain(t *testing.T) {
 	other, _, _ := ed25519.GenerateKey(rand.Reader)
 
 	for _, test := range []struct {
-		peers   int // count of peers in the routing table
+		peers   int // count of peers in the peer list
 		key     []byte
 		closest []int // count of closest peers per A_RESPONSE_PEER record
 		packets int
@@ -219,13 +248,12 @@ func TestAnnouncementResponseBlockchain(t *testing.T) {
 		{30, other, []int{10, 10}, 2},
 	} {
 		backend.nodesDHT = dht.NewDHT(&dht.Node{ID: self}, 256, bucketSize, alpha, beta, gamma, delta)
+		backend.peerList = make(map[[ed25519.PublicKeySize]byte]*PeerInfo)
 		for n := 0; n < test.peers; n++ {
-			peer := testPeerConnections(t, backend, "203.0.113.1", "2001:db8::1", "203.0.113.2", "2001:db8::2")
-			backend.nodesDHT.AddNode(&dht.Node{ID: peer.PublicKey, Info: peer})
+			testPeerlistAdd(backend, testPeerConnections(t, backend, "203.0.113.1", "2001:db8::1", "203.0.113.2", "2001:db8::2"))
 		}
-		// A bucket holds 20 peers: of 30 peers at least 20 are in the routing table.
-		if count := backend.nodesDHT.NumNodes(); count != test.peers && (test.peers <= 20 || count < 20) {
-			t.Fatalf("%d peers: the routing table holds %d", test.peers, count)
+		if count := backend.PeerlistCount(); count != test.peers {
+			t.Fatalf("%d peers: the peer list holds %d", test.peers, count)
 		}
 
 		announcement := &protocol.MessageAnnouncement{MessageRaw: &protocol.MessageRaw{}, Features: 1<<protocol.FeatureIPv4Listen | 1<<protocol.FeatureIPv6Listen}
@@ -263,14 +291,14 @@ func TestAnnouncementResponseBlockchain(t *testing.T) {
 			t.Fatalf("%d peers: last record of type %d with %d storing peers and %d closest peers, last %t", test.peers, record.Type, len(record.Storing), len(record.Closest), record.IsLast)
 		}
 
-		// The closest peers are the closest ones of the routing table, closest first.
-		expected := backend.nodesDHT.GetClosestContacts(gamma, test.key, nil)
+		// The closest peers are the closest ones of the peer list, closest first.
+		expected := testPeerlistClosest(backend, test.key, gamma)
 		if len(closest) != len(expected) {
 			t.Fatalf("%d peers: %d closest peers, expected %d", test.peers, len(closest), len(expected))
 		}
 		for n := range expected {
-			if !bytes.Equal(closest[n].PublicKey, expected[n].ID) {
-				t.Fatalf("%d peers: closest peer %d is not the one of the routing table", test.peers, n)
+			if !bytes.Equal(closest[n].PublicKey, expected[n].PublicKey) {
+				t.Fatalf("%d peers: closest peer %d is not the one of the peer list", test.peers, n)
 			}
 		}
 
@@ -484,7 +512,8 @@ func TestLimitPeerRecordsSize(t *testing.T) {
 }
 
 // TestAnnouncementResponseLimit checks the peers close to the key in the response to A_FIND_SELF and A_FIND_PEER: at most as many as the limit of the request
-// and at most 20, the closest ones of the routing table, spread over response records of at most 10 in packets within 1232 bytes. The last record indicates the last result.
+// and at most 20, the closest ones of the peer list without the sender of the request, spread over response records of at most 10 in packets within 1232 bytes.
+// The last record indicates the last result.
 func TestAnnouncementResponseLimit(t *testing.T) {
 	self, _, _ := ed25519.GenerateKey(rand.Reader)
 
@@ -496,11 +525,14 @@ func TestAnnouncementResponseLimit(t *testing.T) {
 		records = recordsOut
 	}
 
+	// The requester is in the peer list. The response is captured before it is sent: the peer that the request is handled for has no connection, sending it fails.
 	requester := testPeerConnections(t, backend)
+	requesterListed := testPeerConnections(t, backend, "203.0.113.9", "2001:db8::9")
+	requesterListed.PublicKey = requester.PublicKey
 	key, _, _ := ed25519.GenerateKey(rand.Reader)
 
 	for _, test := range []struct {
-		peers   int // count of peers in the routing table
+		peers   int // count of peers in the peer list next to the requester
 		limit   uint8
 		closest []int // count of closest peers per response record
 	}{
@@ -519,9 +551,10 @@ func TestAnnouncementResponseLimit(t *testing.T) {
 		{30, 255, []int{10, 10}},
 	} {
 		backend.nodesDHT = dht.NewDHT(&dht.Node{ID: self}, 256, bucketSize, alpha, beta, gamma, delta)
+		backend.peerList = make(map[[ed25519.PublicKeySize]byte]*PeerInfo)
+		testPeerlistAdd(backend, requesterListed)
 		for n := 0; n < test.peers; n++ {
-			peer := testPeerConnections(t, backend, "203.0.113.1", "2001:db8::1", "203.0.113.2", "2001:db8::2")
-			backend.nodesDHT.AddNode(&dht.Node{ID: peer.PublicKey, Info: peer})
+			testPeerlistAdd(backend, testPeerConnections(t, backend, "203.0.113.1", "2001:db8::1", "203.0.113.2", "2001:db8::2"))
 		}
 
 		for _, request := range []struct {
@@ -554,14 +587,14 @@ func TestAnnouncementResponseLimit(t *testing.T) {
 				closest = append(closest, record.Closest...)
 			}
 
-			// The closest peers are the closest ones of the routing table, closest first.
-			expected := backend.nodesDHT.GetClosestContacts(len(closest), request.key, nil)
-			if len(closest) > int(test.limit) || len(closest) > 20 || len(closest) != len(expected) {
-				t.Fatalf("%s: %d closest peers, the routing table returns %d", name, len(closest), len(expected))
+			// The closest peers are the closest ones of the peer list, closest first. The requester is not among them.
+			expected := testPeerlistClosest(backend, request.key, min(int(test.limit), 20), requesterListed)
+			if len(closest) != len(expected) {
+				t.Fatalf("%s: %d closest peers, expected %d", name, len(closest), len(expected))
 			}
 			for n := range expected {
-				if !bytes.Equal(closest[n].PublicKey, expected[n].ID) {
-					t.Fatalf("%s: closest peer %d is not the one of the routing table", name, n)
+				if !bytes.Equal(closest[n].PublicKey, expected[n].PublicKey) {
+					t.Fatalf("%s: closest peer %d is not the one of the peer list", name, n)
 				}
 			}
 
@@ -661,4 +694,90 @@ func TestAnnouncementLimitZero(t *testing.T) {
 			t.Fatalf("%s: Response with %d response records, expected %d", test.name, len(responses[0]), test.records)
 		}
 	}
+}
+
+// TestAnnouncementResponsePeerList checks that the peers close to the key in the response to A_FIND_PEER are the closest ones of the whole peer list.
+// A passive peer that is closer to the key than every peer of the routing table is reported first, while a connection to it is active.
+// A peer without an address the requester can use is left out, and the next closest peer is reported in its place.
+func TestAnnouncementResponsePeerList(t *testing.T) {
+	backend, network := testBackendLoopback(t)
+
+	var records []protocol.ResponseRecord
+	backend.Filters.MessageOutResponse = func(peer *PeerInfo, packet *protocol.PacketRaw, recordsOut []protocol.ResponseRecord) {
+		records = recordsOut
+	}
+
+	// add adds a peer to the peer list. It has one active connection to the IP, a packet was just received on it.
+	add := func(publicKey []byte, ip string) (peer *PeerInfo) {
+		peer, _ = backend.PeerlistAdd(publicKey, &Connection{backend: backend, Network: network, Address: &net.UDPAddr{IP: net.ParseIP(ip), Port: 112}, PortInternal: 112, Status: ConnectionActive, LastPacketIn: time.Now()})
+		return peer
+	}
+
+	// 20 peers fill the bucket of the farthest peers.
+	for backend.nodesDHT.NumNodes() < bucketSize {
+		if publicKey, _, _ := ed25519.GenerateKey(rand.Reader); publicKey[0]&0x80 != backend.peerPublicKey[0]&0x80 {
+			add(publicKey, "203.0.113.1")
+		}
+	}
+
+	// The key is in the range of that bucket. Two more peers for the bucket are passive peers: they are at the distance 1 and 2 to the key, closer than every peer of the routing table.
+	// The one at the distance 1 is only known by a local address.
+	key := make([]byte, 32)
+	rand.Read(key)
+	key[0] = key[0]&0x7F | ^backend.peerPublicKey[0]&0x80
+
+	peerLocal := add(append(bytes.Clone(key[:31]), key[31]^1), "192.168.1.2")
+	peerPassive := add(append(bytes.Clone(key[:31]), key[31]^2), "203.0.113.3")
+
+	for _, peer := range []*PeerInfo{peerLocal, peerPassive} {
+		if backend.PeerlistLookup(peer.PublicKey) != peer || peer.IsActive() || backend.nodesDHT.IsNodeContact(peer.PublicKey) != nil {
+			t.Fatalf("passive peer: in peer list %t, active %t, in routing table %t", backend.PeerlistLookup(peer.PublicKey) == peer, peer.IsActive(), backend.nodesDHT.IsNodeContact(peer.PublicKey) != nil)
+		}
+	}
+
+	// The requester is not connected via a local address. The response is captured before it is sent; the requester has no connection, sending it fails.
+	requester := testPeerConnections(t, backend)
+
+	closestPeers := func(limit uint8) (closest []protocol.PeerRecord) {
+		records = nil
+		requester.cmdAnouncement(&protocol.MessageAnnouncement{MessageRaw: &protocol.MessageRaw{}, Features: 1<<protocol.FeatureIPv4Listen | 1<<protocol.FeatureIPv6Listen, Requests: protocol.Requests{FindPeer: testFindKeys(limit, key)}}, nil)
+
+		for _, record := range records {
+			closest = append(closest, record.Closest...)
+		}
+		return closest
+	}
+
+	check := func(name string, limit uint8, passiveFirst bool, ignored ...*PeerInfo) {
+		closest := closestPeers(limit)
+		expected := testPeerlistClosest(backend, key, int(limit), ignored...)
+
+		if len(closest) != int(limit) || len(expected) != int(limit) {
+			t.Fatalf("%s, limit %d: %d closest peers, %d expected", name, limit, len(closest), len(expected))
+		}
+		for n := range expected {
+			if !bytes.Equal(closest[n].PublicKey, expected[n].PublicKey) {
+				t.Fatalf("%s, limit %d: closest peer %d is not the one of the peer list", name, limit, n)
+			}
+		}
+		if first := bytes.Equal(closest[0].PublicKey, peerPassive.PublicKey); first != passiveFirst {
+			t.Fatalf("%s, limit %d: passive peer reported first %t, expected %t", name, limit, first, passiveFirst)
+		}
+	}
+
+	// The passive peer is reported first, followed by the closest peers of the routing table. The peer with the local address is not reported.
+	check("passive peer", 5, true, peerLocal)
+	check("passive peer", 20, true, peerLocal)
+
+	// No packet arrived from the passive peer for longer than the time to invalidate a connection.
+	peerPassive.connectionActive[0].LastPacketIn = time.Now().Add(-(connectionInvalidate + 1) * time.Second)
+	backend.pingAll()
+
+	if backend.PeerlistLookup(peerPassive.PublicKey) != peerPassive || peerPassive.IsConnectionActive() {
+		t.Fatalf("passive peer without packets: in peer list %t, connection active %t", backend.PeerlistLookup(peerPassive.PublicKey) == peerPassive, peerPassive.IsConnectionActive())
+	}
+
+	// It is in the peer list with an inactive connection and is not reported.
+	check("inactive connection", 5, false, peerLocal, peerPassive)
+	check("inactive connection", 20, false, peerLocal, peerPassive)
 }
