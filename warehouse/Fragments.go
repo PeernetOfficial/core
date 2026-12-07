@@ -433,6 +433,8 @@ func (wh *Warehouse) HashTreeStored(hash []byte) (fileSize, treeSize uint64, com
 }
 
 // ReadStored reads data of a file that the warehouse stores whole or in fragments, and outputs it to the writer: limit bytes from the offset on. The bytes must be stored, see StoredRanges.
+// The data of fragments is read in pieces of at most the size of a fragment. The file with the data of the fragments is open while a piece is read from it, and closed while the piece is output to the writer:
+// a fragment that completes the file moves it to the files stored whole while the reader outputs data, and the reader reads the rest from there.
 // Return status codes: StatusInvalidHash, StatusFileNotFound, StatusErrorPartRange, StatusErrorOpenFile, StatusErrorSeekFile, StatusErrorReadFile, StatusOK
 func (wh *Warehouse) ReadStored(hash []byte, offset, limit uint64, writer io.Writer) (status int, bytesRead int64, err error) {
 	hashA, err := ValidateHash(hash)
@@ -454,26 +456,53 @@ func (wh *Warehouse) ReadStored(hash []byte, offset, limit uint64, writer io.Wri
 		return StatusErrorPartRange, 0, errors.New("data is not stored")
 	}
 
-	// Without a file of fragments the file is stored whole. It may have been moved there since the byte ranges were read.
+	buffer := make([]byte, min(limit, hashtree.FragmentSize))
+
+	for limit > 0 {
+		piece := buffer[:min(limit, uint64(len(buffer)))]
+
+		// Without a file of fragments the file is stored whole. It may have been moved there since the byte ranges were read, or since the piece before.
+		if status, err = wh.readFragments(hashA, offset, piece); status == StatusFileNotFound {
+			status, count, err := wh.ReadFile(hash, int64(offset), int64(limit), writer)
+			return status, bytesRead + count, err
+		} else if status != StatusOK {
+			return status, bytesRead, err
+		}
+
+		count, err := writer.Write(piece)
+		bytesRead += int64(count)
+		if err != nil {
+			return StatusErrorReadFile, bytesRead, err
+		}
+
+		offset += uint64(len(piece))
+		limit -= uint64(len(piece))
+	}
+
+	return StatusOK, bytesRead, nil
+}
+
+// readFragments reads the bytes at the offset of the file with the data of the fragments of a file. It returns StatusFileNotFound if there is no such file.
+// The lock of the fragments is held while the file is open: it is closed when a fragment that completes the file moves it.
+func (wh *Warehouse) readFragments(hashA string, offset uint64, data []byte) (status int, err error) {
+	wh.fragmentsMutex.Lock()
+	defer wh.fragmentsMutex.Unlock()
+
 	pathData, _, _ := wh.fragmentsPath(hashA)
 
 	file, err := os.Open(pathData)
 	if err != nil && os.IsNotExist(err) {
-		return wh.ReadFile(hash, int64(offset), int64(limit), writer)
+		return StatusFileNotFound, err
 	} else if err != nil {
-		return StatusErrorOpenFile, 0, err
+		return StatusErrorOpenFile, err
 	}
 	defer file.Close()
 
-	if _, err = file.Seek(int64(offset), io.SeekStart); err != nil {
-		return StatusErrorSeekFile, 0, err
+	if _, err = file.ReadAt(data, int64(offset)); err != nil {
+		return StatusErrorReadFile, err
 	}
 
-	if bytesRead, err = io.Copy(writer, io.LimitReader(file, int64(limit))); err != nil {
-		return StatusErrorReadFile, bytesRead, err
-	}
-
-	return StatusOK, bytesRead, nil
+	return StatusOK, nil
 }
 
 // deleteFragments deletes the fragments of a file and the hash tree while it is received. The hash tree at its place is deleted if the file is not stored whole.
