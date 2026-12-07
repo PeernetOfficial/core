@@ -165,7 +165,7 @@ func TestWritePart(t *testing.T) {
 		t.Fatalf("warehouse opened again: file size %d with the byte ranges %v", fileSize, ranges)
 	}
 
-	// The last parts. The file is then stored whole, with its Merkle tree, and the parts are gone.
+	// The last parts. The file is then stored whole, with its hash tree, and the parts are gone.
 	write(0, 1000, 0, 6000, 199999, 1001, 299999, 1)
 	write(201000, 98999, 0, 6000, 199999, 100001)
 
@@ -176,8 +176,8 @@ func TestWritePart(t *testing.T) {
 	if _, fileSize, status, _ := wh.FileExists(hash); status != StatusOK || fileSize != size {
 		t.Fatalf("file not stored whole after the last part: status %d, size %d", status, fileSize)
 	}
-	if _, _, status, _ := wh.MerkleFileExists(hash); status != StatusOK {
-		t.Fatalf("no Merkle tree of the file after the last part: status %d", status)
+	if fileSize, treeSize, found := wh.HashTreeStored(hash); !found || fileSize != size || treeSize != 64 {
+		t.Fatalf("hash tree of the file after the last part: found %t, file size %d, size %d", found, fileSize, treeSize)
 	}
 	if entries, _ := os.ReadDir(filepath.Join(wh.Directory, "_Parts")); len(entries) != 0 {
 		t.Fatalf("%d files of parts after the last part, expected none", len(entries))
@@ -273,7 +273,7 @@ func TestWritePartInvalid(t *testing.T) {
 		t.Fatalf("%d files of parts after the data did not match the hash, expected none", len(entries))
 	}
 
-	// The same parts with the data of the file: the file is stored whole with its last byte. It is below the size from which a file has a Merkle tree.
+	// The same parts with the data of the file: the file is stored whole with its last byte. It is below the size from which a file has a hash tree.
 	if _, status, _ := wh.WritePart(hash, 1000, 0, data[:500]); status != StatusOK {
 		t.Fatalf("part at 0: status %d", status)
 	}
@@ -353,7 +353,7 @@ func TestDeleteParts(t *testing.T) {
 
 	wh.WritePart(hash1, 1000, 0, data1[:100])
 	wh.WritePart(hash2, 1000, 500, data2[500:600])
-	if _, status, _ := wh.CreateFile(bytes.NewReader(data3), 1000); status != StatusOK {
+	if _, status, _ := wh.CreateFile(bytes.NewReader(data3)); status != StatusOK {
 		t.Fatalf("creating a file: status %d", status)
 	}
 
@@ -414,7 +414,7 @@ func TestDeleteParts(t *testing.T) {
 	}
 
 	// A file without data is stored whole and has no byte range.
-	empty, status, _ := wh.CreateFile(bytes.NewReader(nil), 0)
+	empty, status, _ := wh.CreateFile(bytes.NewReader(nil))
 	if status != StatusOK {
 		t.Fatalf("creating a file without data: status %d", status)
 	}

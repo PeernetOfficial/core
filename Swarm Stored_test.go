@@ -101,7 +101,7 @@ func testFile(t *testing.T, backend *Backend, size int) (hash []byte) {
 	data := make([]byte, size)
 	rand.Read(data)
 
-	if hash, _, err = backend.UserWarehouse.CreateFile(bytes.NewReader(data), uint64(size)); err != nil {
+	if hash, _, err = backend.UserWarehouse.CreateFile(bytes.NewReader(data)); err != nil {
 		t.Fatal(err)
 	}
 

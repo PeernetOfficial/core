@@ -188,7 +188,7 @@ func testFilePeers(t *testing.T, size, height int) (network *testFileNetwork) {
 	}
 
 	rand.Read(network.file)
-	if network.hash, _, err = backendB.UserWarehouse.CreateFile(bytes.NewReader(network.file), uint64(size)); err != nil {
+	if network.hash, _, err = backendB.UserWarehouse.CreateFile(bytes.NewReader(network.file)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1061,7 +1061,7 @@ func TestTransferInvalidData(t *testing.T) {
 
 	file := make([]byte, 3000)
 	rand.Read(file)
-	if hash, _, err = server.backend.UserWarehouse.CreateFile(bytes.NewReader(file), uint64(len(file))); err != nil {
+	if hash, _, err = server.backend.UserWarehouse.CreateFile(bytes.NewReader(file)); err != nil {
 		t.Fatal(err)
 	}
 

@@ -190,7 +190,7 @@ func TestRelayFileTransfer(t *testing.T) {
 
 	file := make([]byte, 300*1024+123)
 	rand.Read(file)
-	hash, _, err := net.backendB.UserWarehouse.CreateFile(bytes.NewReader(file), uint64(len(file)))
+	hash, _, err := net.backendB.UserWarehouse.CreateFile(bytes.NewReader(file))
 	if err != nil {
 		t.Fatal(err)
 	}

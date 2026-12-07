@@ -23,7 +23,6 @@ import (
 	"path/filepath"
 	"slices"
 
-	"github.com/PeernetOfficial/core/merkle"
 	"lukechampine.com/blake3"
 )
 
@@ -110,7 +109,7 @@ func rangesAdd(ranges []Range, part Range) (merged []Range) {
 // complete is true once the warehouse stores the file whole: when the parts cover the file and its data matches the hash, the file is moved to the files stored whole.
 // If the data does not match the hash, all parts of the file are deleted and StatusErrorHashMismatch is returned.
 // Return status codes: StatusInvalidHash, StatusErrorPartRange, StatusErrorCreatePath, StatusErrorOpenFile, StatusErrorWriteFile, StatusErrorReadFile, StatusErrorHashMismatch,
-// StatusErrorRenameTempFile, StatusErrorCreateMerkle, StatusOK
+// StatusErrorRenameTempFile, StatusErrorCreateHashTree, StatusOK
 func (wh *Warehouse) WritePart(hash []byte, fileSize, offset uint64, data []byte) (complete bool, status int, err error) {
 	hashA, err := ValidateHash(hash)
 	if err != nil {
@@ -198,17 +197,16 @@ func (wh *Warehouse) completeParts(hash []byte, pathData, pathRanges string) (st
 		return StatusErrorCreatePath, err
 	}
 
+	// The hash tree is stored before the file: a file that is stored has its hash tree.
+	if status, err = wh.createHashTree(hash, pathData, uint64(fileSize)); status != StatusOK {
+		return status, err
+	}
+
 	// If the file cannot be moved, for example while its data is read, the parts stay: they are served as before.
 	if err = os.Rename(pathData, pathFull); err != nil {
 		return StatusErrorRenameTempFile, err
 	}
 	os.Remove(pathRanges)
-
-	if uint64(fileSize) > merkle.MinimumFragmentSize {
-		if status, err = wh.createMerkleCompanionFile(pathFull); status != StatusOK {
-			return status, err
-		}
-	}
 
 	return StatusOK, nil
 }

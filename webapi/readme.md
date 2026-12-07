@@ -977,8 +977,7 @@ Status codes:
 | 12     | StatusErrorSeekFile       | Error seeking to position in file.                |
 | 13     | StatusErrorTargetExists   | Target file already exists.                       |
 | 14     | StatusErrorCreateTarget   | Error creating target file.                       |
-| 15     | StatusErrorCreateMerkle   | Error creating merkle tree.                       |
-| 16     | StatusErrorMerkleTreeFile | Invalid merkle tree companion file.               |
+| 15     | StatusErrorCreateHashTree | Error creating the hash tree of the file.         |
 
 ### Create File
 
