@@ -500,3 +500,113 @@ func TestHashTreeRequestIgnored(t *testing.T) {
 
 	testTransferOf(t, "Lite ID that is not in use", network.backendB, liteID).Terminate(TransferEndExpired)
 }
+
+// TestFileDownloadFragments downloads a file from a peer in fragments, as a download does: it requests what the peer stores of the file and the hash tree of the file,
+// then each fragment with a Transfer request of its own, in an order that is not the one of the file. Each fragment is checked as it is written.
+// While the download runs, the peer that downloads reports the fragments it stores, within the byte range it is asked for. It stores the file whole once the last fragment is written.
+func TestFileDownloadFragments(t *testing.T) {
+	network := testFilePeers(t, 5<<20+123, 0)
+	size := uint64(len(network.file))
+	const fragment = hashtree.FragmentSize
+	const count = 21
+
+	whA, err := warehouse.Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	network.backendA.UserWarehouse = whA
+
+	// B stores the whole file.
+	_, _, stored, err := network.peerB.SwarmRequestStored(network.backendB.peerPublicKey, nil, testWholeFiles(network.hash))
+	if err != nil || !testFilesEqual(stored, [][]protocol.ByteRange{testByteRanges(0, size)}) {
+		t.Fatalf("stored data of the peer that stores the file: %v: %v", stored, err)
+	}
+
+	// A fragment is not written before the hash tree is stored.
+	if _, status, _ := whA.WriteFragment(network.hash, size, 0, network.file[:fragment]); status == warehouse.StatusOK {
+		t.Fatalf("fragment written without the hash tree")
+	}
+
+	if err = network.peerB.HashTreeDownload(network.hash, size); err != nil {
+		t.Fatalf("download of the hash tree: %v", err)
+	}
+
+	// expected returns the byte ranges of the fragments written, within the byte range of the offset and the limit.
+	written := make([]bool, count)
+	expected := func(offset, limit uint64) (ranges []protocol.ByteRange) {
+		for number, has := range written {
+			if !has {
+				continue
+			}
+			first := uint64(number) * fragment
+			if last := len(ranges) - 1; last >= 0 && ranges[last].Offset+ranges[last].Size == first {
+				ranges[last].Size += min(fragment, size-first)
+			} else {
+				ranges = append(ranges, protocol.ByteRange{Offset: first, Size: min(fragment, size-first)})
+			}
+		}
+		return byteRangesWithin(ranges, offset, limit)
+	}
+
+	for n := 0; n < count; n++ {
+		number := (n*8 + 5) % count
+		offset := uint64(number) * fragment
+		limit := min(fragment, size-offset)
+
+		reader, fileSize, transferSize, _, err := network.peerB.FileTransferRequest(network.hash, offset, limit)
+		if err != nil || fileSize != size || transferSize != limit {
+			t.Fatalf("fragment %d: file size %d, size of the file data %d: %v", number, fileSize, transferSize, err)
+		}
+		data, err := io.ReadAll(reader)
+		reader.Close()
+		if err != nil {
+			t.Fatalf("fragment %d: %v", number, err)
+		}
+
+		// A fragment with one bit flipped is refused, and is not reported.
+		data[len(data)/2] ^= 4
+		if _, status, _ := whA.WriteFragment(network.hash, size, offset, data); status != warehouse.StatusErrorHashMismatch {
+			t.Fatalf("fragment %d with a bit flipped: status %d, expected %d", number, status, warehouse.StatusErrorHashMismatch)
+		}
+		data[len(data)/2] ^= 4
+
+		complete, status, err := whA.WriteFragment(network.hash, size, offset, data)
+		if status != warehouse.StatusOK || complete != (n == count-1) {
+			t.Fatalf("fragment %d: status %d, complete %t: %v", number, status, complete, err)
+		}
+		written[number] = true
+
+		// B requests what A stores of the file: the whole file, and a byte range that starts and ends within a fragment.
+		if n%5 == 2 || n == count-1 {
+			files := []protocol.FileRange{{Hash: network.hash, Offset: 0, Size: math.MaxUint64}, {Hash: network.hash, Offset: 3*fragment + 100, Size: 9 * fragment}}
+
+			_, _, stored, err := network.peerA.SwarmRequestStored(network.backendA.peerPublicKey, nil, files)
+			if err != nil || !testFilesEqual(stored, [][]protocol.ByteRange{expected(0, math.MaxUint64), expected(3*fragment+100, 9*fragment)}) {
+				t.Fatalf("after %d fragments: the peer reports %v, expected %v and %v: %v", n+1, stored, expected(0, math.MaxUint64), expected(3*fragment+100, 9*fragment), err)
+			}
+		}
+	}
+
+	// A stores the file whole, with its hash tree, and serves it.
+	if _, fileSize, status, err := whA.FileExists(network.hash); status != warehouse.StatusOK || fileSize != size {
+		t.Fatalf("file after the last fragment: status %d, size %d: %v", status, fileSize, err)
+	}
+
+	var buffer bytes.Buffer
+	if status, _, err := whA.ReadFile(network.hash, 0, 0, &buffer); status != warehouse.StatusOK || !bytes.Equal(buffer.Bytes(), network.file) {
+		t.Fatalf("file after the last fragment: status %d, %d bytes: %v", status, buffer.Len(), err)
+	}
+
+	_, tree := testHashTree(t, network.file)
+	testExpectHashTree(t, "file after the last fragment", whA, network.hash, size, tree, true)
+
+	reader, _, transferSize, _, err := network.peerA.FileTransferRequest(network.hash, size-1000, 5000)
+	if err != nil || transferSize != 1000 {
+		t.Fatalf("request to the peer that downloaded: size %d: %v", transferSize, err)
+	}
+	data, err := io.ReadAll(reader)
+	reader.Close()
+	if err != nil || !bytes.Equal(data, network.file[size-1000:]) {
+		t.Fatalf("request to the peer that downloaded: %d bytes: %v", len(data), err)
+	}
+}
