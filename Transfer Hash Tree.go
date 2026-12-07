@@ -24,7 +24,9 @@ var hashTreeWriteSize = 1024 * hashtree.NodeSize
 var (
 	ErrHashTreeInvalid    = errors.New("hash tree: a node that the peer sent is not valid")     // The nodes before it are stored. The transfer is ended.
 	ErrHashTreeIncomplete = errors.New("hash tree: the peer sent a part of the hash tree only") // The nodes that the peer sent are stored.
-	ErrHashTreeFileSize   = errors.New("hash tree: the size of the file differs from the size that the warehouse stores for the file")
+
+	// No node is stored. What the warehouse stores of a file that it does not store whole is deleted with warehouse.DeleteFragments.
+	ErrHashTreeFileSize = errors.New("hash tree: the size of the file differs from the size that the warehouse stores for the file")
 )
 
 // storedHashTree returns the size of the file, and the size of the encoded hash tree of the file that the peer stores from the offset on.
@@ -47,6 +49,7 @@ func (backend *Backend) storedHashTree(hash []byte, offset uint64) (fileSize, si
 // It returns nil once the warehouse stores the whole hash tree: fragments of the file are written from then on, see warehouse.WriteFragment. A file of at most one fragment has no hash tree.
 // With a node that is not valid it ends the transfer and returns ErrHashTreeInvalid. If the peer sends a part of the hash tree only, it returns ErrHashTreeIncomplete.
 // In both cases the valid nodes received are stored, and a further call continues after them, with this peer or another one. A peer that does not store the hash tree answers Not available.
+// It returns ErrHashTreeFileSize if the warehouse stores the file, a fragment or a node of its hash tree with another size of the file.
 func (peer *PeerInfo) HashTreeDownload(hash []byte, fileSize uint64) (err error) {
 	wh := peer.Backend.UserWarehouse
 	if wh == nil {
@@ -84,6 +87,8 @@ func (peer *PeerInfo) HashTreeDownload(hash []byte, fileSize uint64) (err error)
 		complete, status, err := wh.WriteHashTree(hash, fileSize, offset, nodes)
 		if status == warehouse.StatusErrorHashMismatch {
 			return ErrHashTreeInvalid
+		} else if status == warehouse.StatusErrorFileSize {
+			return ErrHashTreeFileSize
 		} else if status != warehouse.StatusOK {
 			return err
 		} else if complete {

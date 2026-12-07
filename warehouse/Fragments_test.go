@@ -153,6 +153,12 @@ func TestWriteHashTree(t *testing.T) {
 
 	testExpectTree(t, "nothing stored", wh, hash, 0, 0, false)
 
+	// A file of one fragment has no hash tree.
+	if _, status, _ := wh.WriteHashTree(hash, testFragmentSize, 0, tree[:64]); status != StatusErrorPartRange {
+		t.Fatalf("node of a file of one fragment: status %d", status)
+	}
+	testExpectTree(t, "node of a file of one fragment", wh, hash, 0, 0, false)
+
 	// The root node with a bit flipped: nothing is stored of the file.
 	tree[5] ^= 1
 	if _, status, _ := wh.WriteHashTree(hash, size, 0, tree[:128]); status != StatusErrorHashMismatch {
@@ -183,18 +189,23 @@ func TestWriteHashTree(t *testing.T) {
 	write("node after a gap", 3, 4, StatusErrorPartRange, 2)
 	write("no node", 2, 2, StatusErrorPartRange, 2)
 
+	// The size of the file is the one that the nodes stored were written with. With another size the status is the one of the size, whatever the data is.
 	for _, test := range []struct {
 		name          string
 		fileSize      uint64
 		offset, count int
+		expected      int
 	}{
-		{"a part of a node", size, 128, 63},
-		{"a node and a part of one", size, 128, 65},
-		{"another size of the file", size + testFragmentSize, 128, 64},
-		{"a file of one fragment", testFragmentSize, 0, 64},
+		{"a part of a node", size, 128, 63, StatusErrorPartRange},
+		{"a node and a part of one", size, 128, 65, StatusErrorPartRange},
+		{"another size of the file", size + testFragmentSize, 128, 64, StatusErrorFileSize},
+		{"another size of the file with the same count of fragments", size - 1, 128, 64, StatusErrorFileSize},
+		{"another size of the file, a part of a node", size - 1, 128, 63, StatusErrorFileSize},
+		{"another size of the file, a node that is stored", size - 1, 0, 64, StatusErrorFileSize},
+		{"a file of one fragment", testFragmentSize, 0, 64, StatusErrorFileSize},
 	} {
-		if _, status, _ := wh.WriteHashTree(hash, test.fileSize, uint64(test.offset), tree[test.offset:test.offset+test.count]); status != StatusErrorPartRange {
-			t.Fatalf("%s: status %d", test.name, status)
+		if _, status, _ := wh.WriteHashTree(hash, test.fileSize, uint64(test.offset), tree[test.offset:test.offset+test.count]); status != test.expected {
+			t.Fatalf("%s: status %d, expected %d", test.name, status, test.expected)
 		}
 		testExpectTree(t, test.name, wh, hash, size, 128, false)
 	}
@@ -266,7 +277,7 @@ func TestWriteHashTree(t *testing.T) {
 	if complete, status, _ := wh.WriteHashTree(hash, size, 0, tree[:64]); status != StatusOK || !complete {
 		t.Fatalf("node of a hash tree that is complete: status %d, complete %t", status, complete)
 	}
-	if complete, status, _ := wh.WriteHashTree(hash, size+1, 0, tree[:64]); status != StatusErrorPartRange || complete {
+	if complete, status, _ := wh.WriteHashTree(hash, size+1, 0, tree[:64]); status != StatusErrorFileSize || complete {
 		t.Fatalf("node of a hash tree that is complete, another size of the file: status %d, complete %t", status, complete)
 	}
 	if complete, status, _ := wh.WriteHashTree(hash, size, uint64(len(tree))+64, tree[:64]); status != StatusErrorPartRange || complete {
@@ -371,8 +382,10 @@ func TestWriteFragment(t *testing.T) {
 		{"no data", size, 2 * testFragmentSize, nil, StatusErrorPartRange},
 		{"offset at the end of the file", size, size, nil, StatusErrorPartRange},
 		{"offset of a fragment after the file", size, 5 * testFragmentSize, fragment(2), StatusErrorPartRange},
-		{"fragment 2 of a file of another size", size + 1, 2 * testFragmentSize, fragment(2), StatusErrorPartRange},
-		{"fragment 4 of a file of another size", size + 100, 4 * testFragmentSize, append(bytes.Clone(fragment(4)), make([]byte, 100)...), StatusErrorPartRange},
+		{"fragment 2 of a file of another size", size + 1, 2 * testFragmentSize, fragment(2), StatusErrorFileSize},
+		{"fragment 4 of a file of another size", size + 100, 4 * testFragmentSize, append(bytes.Clone(fragment(4)), make([]byte, 100)...), StatusErrorFileSize},
+		{"fragment 4 of a file of one byte less", size - 1, 4 * testFragmentSize, fragment(4)[:testFragmentSize-101], StatusErrorFileSize},
+		{"no data of a file of another size", size + 1, 2 * testFragmentSize, nil, StatusErrorFileSize},
 	} {
 		if complete, status, _ := wh.WriteFragment(hash, test.fileSize, test.offset, test.data); status != test.expected || complete {
 			t.Fatalf("%s: status %d, complete %t, expected status %d", test.name, status, complete, test.expected)
@@ -439,6 +452,17 @@ func TestWriteFragment(t *testing.T) {
 
 	// A file that is stored whole needs no fragment.
 	write("fragment of a file that is stored whole", 2, StatusOK, true, 0, 5)
+
+	// The size of a file that is stored whole is the size of that file.
+	if complete, status, _ := wh.WriteFragment(hash, size+1, 2*testFragmentSize, fragment(2)); status != StatusErrorFileSize || complete {
+		t.Fatalf("fragment of a file that is stored whole, another size of the file: status %d, complete %t", status, complete)
+	}
+	if complete, status, _ := wh.WriteHashTree(hash, size+1, 0, tree[:64]); status != StatusErrorFileSize || complete {
+		t.Fatalf("node of a file that is stored whole, another size of the file: status %d, complete %t", status, complete)
+	}
+	if complete, status, _ := wh.WriteHashTree(hash, size, 0, tree[:64]); status != StatusOK || !complete {
+		t.Fatalf("node of a file that is stored whole: status %d, complete %t", status, complete)
+	}
 }
 
 // TestWriteFragmentOne checks files of one fragment: the fragment is checked against the file hash, without a hash tree, and the file is stored whole with it.
@@ -611,7 +635,10 @@ func TestDeleteFragments(t *testing.T) {
 		t.Fatalf("%d files in the warehouse after the fragments of two files were deleted", count)
 	}
 
-	// After the fragments were deleted, the file may be written with another size.
+	// Before the fragments of file 4 are deleted, it is not written with another size. After the fragments were deleted, a file may be written with another size.
+	if _, status, _ := wh.WriteHashTree(hash4, 3*testFragmentSize-1, 0, testTree(t, data4)[:64]); status != StatusErrorFileSize {
+		t.Fatalf("hash tree of a file with fragments, another size of the file: status %d", status)
+	}
 	if _, status, _ := wh.WriteHashTree(hash1, 3*testFragmentSize-1, 0, testTree(t, data1[:3*testFragmentSize-1])[:64]); status != StatusErrorHashMismatch {
 		t.Fatalf("hash tree of another file after the fragments were deleted: status %d", status)
 	}
@@ -664,9 +691,21 @@ func TestDeleteFragments(t *testing.T) {
 	pathRanges := filepath.Join(wh.Directory, "_Fragments", hex.EncodeToString(hashSmall)+".ranges")
 	os.MkdirAll(filepath.Dir(pathRanges), 0777)
 
+	large, hashLarge := testData(3 * testFragmentSize)
+	pathRangesLarge := filepath.Join(wh.Directory, "_Fragments", hex.EncodeToString(hashLarge)+".ranges")
+
 	for _, size := range []int{0, 7, 8 + 15, 8 + 17} {
 		if err := os.WriteFile(pathRanges, make([]byte, size), 0666); err != nil {
 			t.Fatal(err)
+		}
+		if err := os.WriteFile(pathRangesLarge, make([]byte, size), 0666); err != nil {
+			t.Fatal(err)
+		}
+		if _, status, _ := wh.WriteHashTree(hashLarge, uint64(len(large)), 0, testTree(t, large)[:64]); status != StatusErrorReadFile {
+			t.Errorf("file of byte ranges of %d bytes: node written with the status %d, expected %d", size, status, StatusErrorReadFile)
+		}
+		if info, err := os.Stat(pathRangesLarge); err != nil || info.Size() != int64(size) {
+			t.Errorf("file of byte ranges of %d bytes: the file changed with the node: %v", size, err)
 		}
 		if _, _, found := wh.StoredRanges(hashSmall); found {
 			t.Errorf("file of byte ranges of %d bytes: data of the file found", size)

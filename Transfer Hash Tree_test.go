@@ -360,6 +360,16 @@ func TestHashTreeDownload(t *testing.T) {
 	}
 	download("file of the size, after another size", hashFourth, 6*fragment, ErrHashTreeFileSize)
 	expectNoRequest("file of the size, after another size")
+
+	// After what is stored of the file was deleted, the hash tree is downloaded with the size.
+	if status, err := whA.DeleteFragments(hashFourth); status != warehouse.StatusOK {
+		t.Fatalf("deleting the nodes stored: status %d: %v", status, err)
+	}
+	download("file of the size, after the nodes stored were deleted", hashFourth, 6*fragment, nil)
+	if request := network.watchA.requestHashTree(t, "file of the size, after the nodes stored were deleted"); request.Offset != 0 || request.Limit != uint64(len(treeFourth)) {
+		t.Fatalf("file of the size, after the nodes stored were deleted: request with the offset %d and the limit %d", request.Offset, request.Limit)
+	}
+	testExpectHashTree(t, "file of the size, after the nodes stored were deleted", whA, hashFourth, 6*fragment, treeFourth, true)
 }
 
 // TestHashTreeDownloadInvalid checks what the download of a hash tree does with the bytes that a peer sends. With a node that is not valid the download ends the transfer with Terminate:
@@ -441,6 +451,76 @@ func TestHashTreeDownloadInvalid(t *testing.T) {
 		server.watch.expectTerminate(t, test.name, test.terminate, transfer)
 		testTransferEnded(t, test.name, transfer, test.reason)
 	}
+}
+
+// TestHashTreeDownloadFileSize checks a download of a hash tree while the file is written with another size: the warehouse refuses the nodes that arrive,
+// the download returns ErrHashTreeFileSize, and what is stored of the file is kept. After it was deleted, the hash tree is downloaded.
+func TestHashTreeDownloadFileSize(t *testing.T) {
+	server := testTransferServerNew(t)
+
+	wh, err := warehouse.Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.backend.UserWarehouse = wh
+
+	file := make([]byte, 4*hashtree.FragmentSize)
+	rand.Read(file)
+	size := uint64(len(file))
+	hash, tree := testHashTree(t, file)
+
+	// download starts the download and returns the request sent, and the channel that the download returns its error on.
+	download := func(name string) (request *protocol.MessageTransfer, done chan error) {
+		t.Helper()
+
+		done = make(chan error, 1)
+		go func() { done <- server.peer.HashTreeDownload(hash, size) }()
+
+		if request = server.watch.requestHashTree(t, name); request.Offset != 0 || request.Limit != 192 {
+			t.Fatalf("%s: request with the offset %d and the limit %d", name, request.Offset, request.Limit)
+		}
+		return request, done
+	}
+	expect := func(name string, done chan error, expected error) {
+		t.Helper()
+
+		select {
+		case err := <-done:
+			if err != expected {
+				t.Fatalf("%s: the download returned the error %v, expected %v", name, err, expected)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: the download did not return", name)
+		}
+	}
+
+	// The root node is written with a size of one byte less after the request was sent. The hash tree is the same for both sizes.
+	request, done := download("another size")
+	if _, status, err := wh.WriteHashTree(hash, size-1, 0, tree[:64]); status != warehouse.StatusOK {
+		t.Fatalf("writing the root node: status %d: %v", status, err)
+	}
+	server.send(request.LiteID, pdt.EncodeData(true, 0, 0, testFileHeader(size, 0, 192, tree)))
+
+	expect("another size", done, ErrHashTreeFileSize)
+	testExpectHashTree(t, "another size", wh, hash, size-1, tree[:64], false)
+	server.watch.take()
+
+	if err := server.peer.HashTreeDownload(hash, size); err != ErrHashTreeFileSize {
+		t.Fatalf("another size stored: the download returned the error %v, expected %v", err, ErrHashTreeFileSize)
+	}
+	if transfers, _ := server.watch.take(); len(transfers) != 0 {
+		t.Fatalf("another size stored: %d Transfer messages sent, expected none", len(transfers))
+	}
+
+	if status, err := wh.DeleteFragments(hash); status != warehouse.StatusOK {
+		t.Fatalf("deleting the node stored: status %d: %v", status, err)
+	}
+
+	request, done = download("after the node stored was deleted")
+	server.send(request.LiteID, pdt.EncodeData(true, 0, 0, testFileHeader(size, 0, 192, tree)))
+
+	expect("after the node stored was deleted", done, nil)
+	testExpectHashTree(t, "after the node stored was deleted", wh, hash, size, tree, true)
 }
 
 // TestHashTreeRequestIgnored checks that a request for a hash tree is ignored if its Lite ID is in use, and if its transfer protocol is another one than PDT: no message is sent, and no transfer starts.

@@ -35,8 +35,9 @@ const (
 	StatusErrorCreateHashTree = 15 // Error creating the hash tree of the file.
 	StatusErrorHashTree       = 16 // The hash tree of the file is not stored whole, or the nodes stored are not valid.
 	StatusErrorWriteFile      = 17 // Error writing file.
-	StatusErrorPartRange      = 18 // The data is not a fragment of the file or not the nodes that follow in its hash tree, the size of the file differs from the size stored, or the data to read is not stored.
+	StatusErrorPartRange      = 18 // The data is not a fragment of the file or not the nodes that follow in its hash tree, or the data to read is not stored.
 	StatusErrorHashMismatch   = 19 // The fragment or the node of the hash tree is not valid.
+	StatusErrorFileSize       = 20 // The size of the file differs from the size that the warehouse stores for the file.
 )
 
 // CreateFile creates a new file in the warehouse. The hash tree of a file above the size of a fragment is stored with it.

@@ -111,17 +111,15 @@ func rangesAdd(ranges []Range, part Range) (merged []Range) {
 	return merged
 }
 
-// readFragments reads the byte ranges stored of a file that the warehouse does not store whole. found is false if nothing is stored of the file.
-// The size of the file has to be the one that is stored with the byte ranges.
-func readFragments(pathRanges string, fileSize uint64) (ranges []Range, found bool, status int, err error) {
-	fileSizeStored, ranges, found, err := readRanges(pathRanges)
-	if err != nil {
-		return nil, false, StatusErrorReadFile, err
-	} else if found && fileSizeStored != fileSize {
-		return nil, false, StatusErrorPartRange, errors.New("size of the file differs from the size stored")
+// checkFileSize checks the size of a file against the size that the warehouse stores for the file: the size of the file that is stored whole,
+// or the size that the hash tree and the fragments of the file were written with. Any size is the one of a file that the warehouse stores nothing of.
+// The caller holds the lock of the fragments.
+func (wh *Warehouse) checkFileSize(hash []byte, hashA string, fileSize uint64) (status int, err error) {
+	if fileSizeStored, _, found := wh.storedRanges(hash, hashA); found && fileSizeStored != fileSize {
+		return StatusErrorFileSize, errors.New("size of the file differs from the size stored")
 	}
 
-	return ranges, found, StatusOK, nil
+	return StatusOK, nil
 }
 
 // WriteHashTree stores bytes of the encoded hash tree of a file as they are received from another peer: the data is whole nodes, and it follows the bytes of the hash tree that are stored.
@@ -129,12 +127,21 @@ func readFragments(pathRanges string, fileSize uint64) (ranges []Range, found bo
 // the nodes before it are stored, and the hash tree continues at that node. See HashTreeStored for the bytes stored.
 // If the nodes stored are not valid themselves, they are deleted and StatusErrorHashTree is returned: the hash tree starts again.
 // complete is true once the warehouse stores the whole hash tree. Fragments of the file are written from then on, see WriteFragment.
-// Return status codes: StatusInvalidHash, StatusErrorPartRange, StatusErrorCreatePath, StatusErrorOpenFile, StatusErrorReadFile, StatusErrorWriteFile, StatusErrorHashTree, StatusErrorHashMismatch,
-// StatusErrorRenameTempFile, StatusOK
+// The size of the file is the one that the warehouse stores for the file, if it stores the file, a fragment or a node of it: with another size StatusErrorFileSize is returned, whatever the data is.
+// DeleteFragments deletes what is stored of a file that is not stored whole; the file is then written with any size.
+// Return status codes: StatusInvalidHash, StatusErrorFileSize, StatusErrorPartRange, StatusErrorCreatePath, StatusErrorOpenFile, StatusErrorReadFile, StatusErrorWriteFile, StatusErrorHashTree,
+// StatusErrorHashMismatch, StatusErrorRenameTempFile, StatusOK
 func (wh *Warehouse) WriteHashTree(hash []byte, fileSize, offset uint64, data []byte) (complete bool, status int, err error) {
 	hashA, err := ValidateHash(hash)
 	if err != nil {
 		return false, StatusInvalidHash, err
+	}
+
+	wh.fragmentsMutex.Lock()
+	defer wh.fragmentsMutex.Unlock()
+
+	if status, err = wh.checkFileSize(hash, hashA, fileSize); status != StatusOK {
+		return false, status, err
 	}
 
 	// The data is at least one node and lies within the hash tree. A file of at most one fragment has no hash tree.
@@ -143,21 +150,18 @@ func (wh *Warehouse) WriteHashTree(hash []byte, fileSize, offset uint64, data []
 		return false, StatusErrorPartRange, errors.New("data is not nodes within the hash tree")
 	}
 
-	wh.fragmentsMutex.Lock()
-	defer wh.fragmentsMutex.Unlock()
-
 	// A hash tree that is stored whole needs no node.
-	if fileSizeStored, treeSizeStored, complete := wh.hashTreeStored(hash, hashA); complete && fileSizeStored == fileSize {
+	if _, treeSizeStored, complete := wh.hashTreeStored(hash, hashA); complete {
 		return true, StatusOK, nil
 	} else if treeSizeStored != offset {
-		return false, StatusErrorPartRange, errors.New("data does not follow the hash tree stored, or the size of the file differs from the size stored")
+		return false, StatusErrorPartRange, errors.New("data does not follow the hash tree stored")
 	}
 
 	_, pathRanges, pathTree := wh.fragmentsPath(hashA)
 
-	_, found, status, err := readFragments(pathRanges, fileSize)
-	if status != StatusOK {
-		return false, status, err
+	_, _, found, err := readRanges(pathRanges)
+	if err != nil {
+		return false, StatusErrorReadFile, err
 	}
 
 	if err = createDirectory(filepath.Dir(pathTree)); err != nil {
@@ -242,21 +246,26 @@ func (wh *Warehouse) checkFragment(hash []byte, hashA string, fileSize, offset u
 // The fragment is checked against the hash tree of the file, which the warehouse has to store whole (see WriteHashTree), or against the file hash if the file is one fragment.
 // A fragment that is not valid is not stored, and StatusErrorHashMismatch is returned. A fragment that is stored is reported and served to other peers.
 // complete is true once the warehouse stores the file whole: when the fragments cover the file, it is moved to the files stored whole.
-// Return status codes: StatusInvalidHash, StatusErrorPartRange, StatusErrorHashTree, StatusErrorHashMismatch, StatusErrorCreatePath, StatusErrorOpenFile, StatusErrorWriteFile, StatusErrorReadFile,
-// StatusErrorRenameTempFile, StatusOK
+// The size of the file is the one that the warehouse stores for the file, see WriteHashTree: with another size StatusErrorFileSize is returned, whatever the data is.
+// Return status codes: StatusInvalidHash, StatusErrorFileSize, StatusErrorPartRange, StatusErrorHashTree, StatusErrorHashMismatch, StatusErrorCreatePath, StatusErrorOpenFile, StatusErrorWriteFile,
+// StatusErrorReadFile, StatusErrorRenameTempFile, StatusOK
 func (wh *Warehouse) WriteFragment(hash []byte, fileSize, offset uint64, data []byte) (complete bool, status int, err error) {
 	hashA, err := ValidateHash(hash)
 	if err != nil {
 		return false, StatusInvalidHash, err
 	}
 
+	wh.fragmentsMutex.Lock()
+	defer wh.fragmentsMutex.Unlock()
+
+	if status, err = wh.checkFileSize(hash, hashA, fileSize); status != StatusOK {
+		return false, status, err
+	}
+
 	// The data is the one of a whole fragment of the file.
 	if size, valid := hashtree.FragmentLength(fileSize, offset); !valid || uint64(len(data)) != size {
 		return false, StatusErrorPartRange, errors.New("data is not a fragment of the file")
 	}
-
-	wh.fragmentsMutex.Lock()
-	defer wh.fragmentsMutex.Unlock()
 
 	// A file that is stored whole needs no fragment.
 	if _, _, status, _ := wh.FileExists(hash); status == StatusOK {
@@ -265,9 +274,9 @@ func (wh *Warehouse) WriteFragment(hash []byte, fileSize, offset uint64, data []
 
 	pathData, pathRanges, _ := wh.fragmentsPath(hashA)
 
-	ranges, _, status, err := readFragments(pathRanges, fileSize)
-	if status != StatusOK {
-		return false, status, err
+	_, ranges, _, err := readRanges(pathRanges)
+	if err != nil {
+		return false, StatusErrorReadFile, err
 	}
 
 	if status, err = wh.checkFragment(hash, hashA, fileSize, offset, data); status != StatusOK {
