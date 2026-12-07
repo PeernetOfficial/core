@@ -119,6 +119,26 @@ func (backend *Backend) trustNode() (node *dht.Node) {
 	return &dht.Node{ID: peer.PublicKey, Info: peer}
 }
 
+// lookupClosest returns the peers that a record is stored at after a lookup for its key: the count closest peers that answered on the first path of the lookup
+// and the beta closest peers that answered on its second path, each peer once. A peer that is not in the peer list is left out. It is called when the lookup has ended.
+func (backend *Backend) lookupClosest(search *dht.SearchClient, count int) (peers []*PeerInfo) {
+	seen := make(map[[ed25519.PublicKeySize]byte]struct{})
+
+	for _, node := range append(search.ClosestAnswered(count), search.ClosestAnsweredSecond(beta)...) {
+		peerKey := publicKey2Array(node.ID)
+		if _, ok := seen[peerKey]; ok {
+			continue
+		}
+		seen[peerKey] = struct{}{}
+
+		if peer := backend.PeerlistLookup(node.ID); peer != nil {
+			peers = append(peers, peer)
+		}
+	}
+
+	return peers
+}
+
 // refreshBuckets runs one refresh of the routing table: a lookup for the own Peer ID, and a lookup for a random ID in every bucket that holds fewer peers than the bucket size,
 // from the bucket of the farthest peers to the bucket of the closest peer in the routing table.
 func (backend *Backend) refreshBuckets() {

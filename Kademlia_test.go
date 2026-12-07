@@ -12,6 +12,7 @@ import (
 	"crypto/rand"
 	"net"
 	"slices"
+	"sort"
 	"testing"
 	"time"
 
@@ -250,6 +251,58 @@ func TestLookupTrustPeer(t *testing.T) {
 	if requests := check("lookup for a peer", key, dht.MaxClosest, peer); len(requests.FindBlockchain) != 0 || len(requests.FindKeyword) != 0 {
 		t.Fatalf("lookup for a peer: unexpected Announcement: %+v", requests)
 	}
+}
+
+// testSecondPath sets up the lookups of a backend for the key with a second path. The routing table of the backend holds more than 20 peers: each one answers a lookup without reporting a peer.
+// A further peer of the peer list is the peer of the trust list. It reports the closest peer of the routing table and 6 further peers of the peer list that are farther from the key than that peer.
+// They answer without reporting a peer. It returns the Peer IDs of the peers that a record for the key is stored at after a lookup, in the order of lookupClosest: the 20 closest peers of the routing table,
+// then the 4 closest of the 6 further peers, which are with the closest peer of the routing table the 5 closest peers of the second path. It returns the peer of the trust list as well.
+func testSecondPath(t *testing.T, backend *Backend, key []byte) (expected [][]byte, trust *PeerInfo) {
+	network := backend.networks.networks4[0]
+	sorted := testSwarmSorted(backend, key)
+	if len(sorted) <= 20 {
+		t.Fatalf("the routing table holds %d peers, expected more than 20", len(sorted))
+	}
+
+	// further adds a peer to the peer list that is not in the routing table.
+	further := func() (peer *PeerInfo) {
+		peer, _, _ = testPeerSocket(t, backend, network)
+		backend.nodesDHT.RemoveNode(peer.PublicKey)
+		return peer
+	}
+
+	trust = further()
+
+	reported := []*dht.Node{{ID: sorted[0], Info: backend.PeerlistLookup(sorted[0])}}
+	for len(reported) < 7 {
+		if peer := further(); isCloser(sorted[0], peer.PublicKey, key) {
+			reported = append(reported, &dht.Node{ID: peer.PublicKey, Info: peer})
+		}
+	}
+
+	backend.nodesDHT.TrustNode = func() *dht.Node { return &dht.Node{ID: trust.PublicKey, Info: trust} }
+	backend.nodesDHT.SendRequest = func(request *dht.InformationRequest) {
+		for _, node := range request.Nodes {
+			message := &dht.NodeMessage{SenderID: node.ID}
+			if bytes.Equal(node.ID, trust.PublicKey) {
+				message.Closest = reported
+			}
+
+			request.QueueResult(message)
+			request.Done()
+		}
+	}
+
+	// The peers of the second path, the closest to the key first: the closest peer of the routing table, then the further peers.
+	second := append([]*dht.Node{}, reported...)
+	sort.Slice(second, func(i, j int) bool { return isCloser(second[i].ID, second[j].ID, key) })
+
+	expected = append(expected, sorted[:20]...)
+	for _, node := range second[1:5] {
+		expected = append(expected, node.ID)
+	}
+
+	return expected, trust
 }
 
 // TestFindPeerLimit checks the limit of the requests that a lookup for a peer sends: the count of closest peers that the lookup accepts from a peer.

@@ -331,6 +331,50 @@ func TestAnnounceKeyword(t *testing.T) {
 	}
 }
 
+// TestAnnounceKeywordSecondPath checks the announce of a keyword with a lookup that has a second path, see testSecondPath: one C_STORE_KEYWORD request to each of the 20 closest peers
+// that answered on the first path and to each of the 5 closest peers that answered on the second path, to a peer on both paths once.
+func TestAnnounceKeywordSecondPath(t *testing.T) {
+	key := protocol.KeywordKey("bitcoin")
+
+	backend, out, _ := testKeywordAnnounceBackend(t, 25)
+
+	testBlockchainAppend(t, backend, 1)
+	testAddFiles(t, backend, "Bitcoin.pdf")
+	if err := backend.keywordsOwnRefresh(); err != nil {
+		t.Fatal(err)
+	}
+
+	var keywordKey [protocol.HashSize]byte
+	copy(keywordKey[:], key)
+	own := backend.keywordsOwn.keywords[keywordKey]
+	if own == nil {
+		t.Fatalf("the keyword is not among the keywords to announce: %s", testKeywordsOwn(backend))
+	}
+
+	expected, trust := testSecondPath(t, backend, key)
+
+	*out = nil
+	if sent := backend.announceKeyword(own, 7); sent != 24 || len(*out) != 24 || len(expected) != 24 {
+		t.Fatalf("%d sent and %d Announcements, expected 24", sent, len(*out))
+	}
+
+	now := time.Now()
+
+	for n, message := range *out {
+		if !bytes.Equal(message.receiver, expected[n]) || message.receiver.Equal(trust.PublicKey) {
+			t.Fatalf("Announcement %d is sent to peer %x, expected %x", n, message.receiver, expected[n])
+		}
+
+		requests := message.requests
+		if requests == nil || len(requests.StoreKeyword) != 1 || requests.FindSelf != 0 || len(requests.FindPeer) != 0 || len(requests.FindBlockchain) != 0 || len(requests.FindKeyword) != 0 {
+			t.Fatalf("unexpected requests in Announcement %d: %+v", n, requests)
+		}
+		if record := requests.StoreKeyword[0]; !bytes.Equal(record.Key[:], key) || record.Version != 7 || !protocol.KeywordRecordValid(backend.peerPublicKey, &record, now) {
+			t.Fatalf("Announcement %d: the keyword record is not the one of the keyword in version 7, or it is not valid", n)
+		}
+	}
+}
+
 // TestAnnounceKeywordsDue checks when a keyword is announced: the first time once a file record has it and a peer answers the lookup, then every 12 hours,
 // and after a change of its version or block numbers once its last announce is 10 minutes ago.
 func TestAnnounceKeywordsDue(t *testing.T) {
