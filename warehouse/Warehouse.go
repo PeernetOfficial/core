@@ -24,7 +24,7 @@ type Warehouse struct {
 	Directory string // The main directory for the files
 	Temp      string // Temporary folder
 
-	partsMutex sync.Mutex // Synchronizes the access to the parts of files.
+	fragmentsMutex sync.Mutex // Synchronizes the access to the fragments of files and to the hash trees that are received.
 }
 
 // Init initializes the warehouse

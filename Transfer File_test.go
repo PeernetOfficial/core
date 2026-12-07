@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PeernetOfficial/core/hashtree"
 	"github.com/PeernetOfficial/core/pdt"
 	"github.com/PeernetOfficial/core/protocol"
 	"github.com/PeernetOfficial/core/warehouse"
@@ -390,27 +391,76 @@ func TestFileTransferNotAvailable(t *testing.T) {
 	}
 }
 
-// TestFileTransferPart requests data of a file that a peer stores parts of. The peer answers with the file data that it stores from the offset on without a gap, at most the limit,
-// and with Not available if it stores no file data at the offset. The header states the size of the file. Once the parts cover the file, the peer serves the whole file.
-func TestFileTransferPart(t *testing.T) {
+// testTreeBuffer is the encoded hash tree in memory as it is computed.
+type testTreeBuffer struct {
+	data []byte
+}
+
+func (buffer *testTreeBuffer) WriteAt(p []byte, offset int64) (n int, err error) {
+	if size := int(offset) + len(p); size > len(buffer.data) {
+		buffer.data = append(buffer.data, make([]byte, size-len(buffer.data))...)
+	}
+
+	return copy(buffer.data[offset:], p), nil
+}
+
+// testHashTree returns the hash of the file and its encoded hash tree.
+func testHashTree(t *testing.T, file []byte) (hash, tree []byte) {
+	t.Helper()
+
+	buffer := &testTreeBuffer{}
+	hash, err := hashtree.Create(buffer, bytes.NewReader(file), uint64(len(file)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return hash, buffer.data
+}
+
+// testFragments stores the hash tree of the file in the warehouse and the fragments of the file with the numbers, as they are received from another peer. It returns the hash of the file.
+func testFragments(t *testing.T, wh *warehouse.Warehouse, file []byte, fragments ...int) (hash []byte) {
+	t.Helper()
+
+	hash, tree := testHashTree(t, file)
+	size := uint64(len(file))
+
+	if len(tree) > 0 {
+		if complete, status, err := wh.WriteHashTree(hash, size, 0, tree); status != warehouse.StatusOK || !complete {
+			t.Fatalf("writing the hash tree: status %d, complete %t: %v", status, complete, err)
+		}
+	}
+
+	for _, number := range fragments {
+		offset := uint64(number) * hashtree.FragmentSize
+		if _, status, err := wh.WriteFragment(hash, size, offset, file[offset:min(offset+hashtree.FragmentSize, size)]); status != warehouse.StatusOK {
+			t.Fatalf("writing the fragment %d: status %d: %v", number, status, err)
+		}
+	}
+
+	return hash
+}
+
+// TestFileTransferFragments requests data of a file that a peer stores fragments of. The peer answers with the file data that it stores from the offset on without a gap, at most the limit,
+// and with Not available if it stores no file data at the offset. The header states the size of the file. Once the fragments cover the file, the peer serves the whole file.
+func TestFileTransferFragments(t *testing.T) {
 	network := testFilePeers(t, 1000, 0)
 	wh := network.backendB.UserWarehouse
 
-	// A second file of 300000 bytes, of which B stores the bytes 1000 to 4999 and 200000 to 200999.
-	file := make([]byte, 300000)
-	rand.Read(file)
-	hash := protocol.HashData(file)
-	size := uint64(len(file))
+	const fragment = hashtree.FragmentSize
 
-	write := func(offset, count uint64, expectComplete bool) {
+	// A second file of 5 fragments, the last one 300 bytes shorter, of which B stores the fragments 1 and 3.
+	file := make([]byte, 5*fragment-300)
+	rand.Read(file)
+	size := uint64(len(file))
+	hash := testFragments(t, wh, file, 1, 3)
+
+	write := func(number uint64, expectComplete bool) {
 		t.Helper()
 
-		if complete, status, err := wh.WritePart(hash, size, offset, file[offset:offset+count]); status != warehouse.StatusOK || complete != expectComplete {
-			t.Fatalf("writing the part at %d: status %d, complete %t: %v", offset, status, complete, err)
+		if complete, status, err := wh.WriteFragment(hash, size, number*fragment, file[number*fragment:min((number+1)*fragment, size)]); status != warehouse.StatusOK || complete != expectComplete {
+			t.Fatalf("writing the fragment %d: status %d, complete %t: %v", number, status, complete, err)
 		}
 	}
-	write(1000, 4000, false)
-	write(200000, 1000, false)
 
 	// request returns the data that B sends for the request.
 	request := func(name string, offset, limit, expected uint64) {
@@ -439,51 +489,51 @@ func TestFileTransferPart(t *testing.T) {
 		network.watchA.take()
 	}
 
-	request("start of the first part", 1000, math.MaxUint64, 4000)
-	request("start of the first part, limit of its size", 1000, 4000, 4000)
-	request("start of the first part, limit above its size", 1000, 4001, 4000)
-	request("start of the first part, limit below its size", 1000, 3999, 3999)
-	request("within the first part", 2500, 100, 100)
-	request("within the first part to its end", 2500, 100000, 2500)
-	request("last byte of the first part", 4999, 10, 1)
-	request("limit 0", 3000, 0, 0)
-	request("second part", 200000, math.MaxUint64, 1000)
-	request("last byte of the second part", 200999, math.MaxUint64, 1)
+	request("start of fragment 1", fragment, math.MaxUint64, fragment)
+	request("start of fragment 1, limit of its size", fragment, fragment, fragment)
+	request("start of fragment 1, limit above its size", fragment, fragment+1, fragment)
+	request("start of fragment 1, limit below its size", fragment, fragment-1, fragment-1)
+	request("within fragment 1", fragment+2500, 100, 100)
+	request("within fragment 1 to its end", fragment+2500, 2*fragment, fragment-2500)
+	request("last byte of fragment 1", 2*fragment-1, 10, 1)
+	request("limit 0", fragment+3000, 0, 0)
+	request("fragment 3", 3*fragment, math.MaxUint64, fragment)
+	request("last byte of fragment 3", 4*fragment-1, math.MaxUint64, 1)
 
 	for _, test := range []struct {
 		name          string
 		offset, limit uint64
 	}{
 		{"start of the file", 0, math.MaxUint64},
-		{"byte before the first part", 999, 10},
-		{"byte after the first part", 5000, 10},
-		{"between the parts", 100000, 10},
-		{"byte after the second part", 201000, 10},
+		{"byte before fragment 1", fragment - 1, 10},
+		{"byte after fragment 1", 2 * fragment, 10},
+		{"within fragment 2", 2*fragment + 100000, 10},
+		{"byte after fragment 3", 4 * fragment, 10},
 		{"end of the file", size, 10},
 	} {
 		network.testNotAvailable(t, test.name, hash, test.offset, test.limit)
 	}
 
-	// What B answers to a request for stored data: the two byte ranges.
-	if _, _, files, err := network.peerB.SwarmRequestStored(network.backendB.peerPublicKey, nil, [][]byte{hash, network.hash}); err != nil || !testFilesEqual(files, [][]protocol.ByteRange{{{Offset: 1000, Size: 4000}, {Offset: 200000, Size: 1000}}, {{Offset: 0, Size: 1000}}}) {
+	// What B answers to a request for stored data: the two fragments.
+	if _, _, files, err := network.peerB.SwarmRequestStored(network.backendB.peerPublicKey, nil, [][]byte{hash, network.hash}); err != nil || !testFilesEqual(files, [][]protocol.ByteRange{{{Offset: fragment, Size: fragment}, {Offset: 3 * fragment, Size: fragment}}, {{Offset: 0, Size: 1000}}}) {
 		t.Fatalf("request for stored data: files %v: %v", files, err)
 	}
 
-	// A part that touches the first one: the data is served across both.
-	write(5000, 1000, false)
-	request("across two parts that touch", 4000, math.MaxUint64, 2000)
+	// The fragment between the two: the data is served across the three.
+	write(2, false)
+	request("across fragments that touch", fragment+4000, math.MaxUint64, 3*fragment-4000)
 
-	// The other parts: the file is stored whole and served from its start.
-	write(0, 1000, false)
-	write(201000, size-201000, false)
-	write(6000, 194000, true)
+	// The other fragments: the file is stored whole and served from its start.
+	write(4, false)
+	request("last fragment", 4*fragment+10, math.MaxUint64, fragment-310)
+	write(0, true)
 
 	if _, fileSize, status, _ := wh.FileExists(hash); status != warehouse.StatusOK || fileSize != size {
-		t.Fatalf("the file is not stored whole after its last part: status %d", status)
+		t.Fatalf("the file is not stored whole after its last fragment: status %d", status)
 	}
 
 	request("whole file", 0, math.MaxUint64, size)
-	request("range of the whole file", 150000, 60000, 60000)
+	request("range of the whole file", 150000, 600000, 600000)
 }
 
 // TestFileTransferClose checks that a peer that closes the reader of a file transfer before the data is complete ends the transfer: it sends Terminate with the Lite ID, which ends the transfer at the other peer.
@@ -549,7 +599,7 @@ func TestFileTransferClose(t *testing.T) {
 }
 
 // TestFileTransferReadError checks a peer that cannot read file data to the end of the size it stated: it ends the transfer with Terminate. The other peer reads an error, and no end of the data.
-// The peer stores a part of a file, and the file with the data of its parts is shorter than that part. The part is larger than what the peer that requested holds for the reader,
+// The peer stores fragments of a file, and the file with the data of its fragments is shorter than those. They are larger than what the peer that requested holds for the reader,
 // so the header is read before the other peer reaches the end of the data.
 func TestFileTransferReadError(t *testing.T) {
 	network := testFilePeers(t, 3*1024*1024, 0)
@@ -559,15 +609,11 @@ func TestFileTransferReadError(t *testing.T) {
 	unknown := make([]byte, protocol.HashSize)
 	rand.Read(unknown)
 
-	// short stores the data of the file as a part of a file with another hash and one byte more, and cuts the data stored by the count of bytes.
+	// short stores the data of the file as the first 12 fragments of a file that has one byte more, and cuts the data stored by the count of bytes.
 	short := func(cut int64) (hash []byte) {
-		hash = make([]byte, protocol.HashSize)
-		rand.Read(hash)
+		hash = testFragments(t, network.backendB.UserWarehouse, append(bytes.Clone(network.file), byte(cut)), 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
 
-		if _, status, err := network.backendB.UserWarehouse.WritePart(hash, size+1, 0, network.file); status != warehouse.StatusOK {
-			t.Fatalf("writing the part: status %d: %v", status, err)
-		}
-		if err := os.Truncate(filepath.Join(network.backendB.UserWarehouse.Directory, "_Parts", hex.EncodeToString(hash)), int64(size)-cut); err != nil {
+		if err := os.Truncate(filepath.Join(network.backendB.UserWarehouse.Directory, "_Fragments", hex.EncodeToString(hash)), int64(size)-cut); err != nil {
 			t.Fatal(err)
 		}
 

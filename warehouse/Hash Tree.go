@@ -3,8 +3,9 @@ File Name:  Hash Tree.go
 Copyright:  2026 Kleissner Ventures Ltd
 Author:     Peter Kleissner
 
-The hash tree of a file (whitepaper § Blockchain, Hash Tree). The warehouse stores the encoded hash tree of each file above the size of a fragment that it stores,
+The hash tree of a file (whitepaper § Blockchain, Hash Tree). The warehouse stores the encoded hash tree of each file above the size of a fragment that it stores whole or in fragments,
 in a file next to the place of the file, with the extension ".tree". A file of at most one fragment has no hash tree.
+The hash tree of a file that is stored is computed from its data. The one of a file that is stored in fragments is received from another peer, see WriteHashTree.
 */
 
 package warehouse
@@ -69,25 +70,6 @@ func (wh *Warehouse) createHashTree(hash []byte, pathData string, fileSize uint6
 	}
 
 	return StatusOK, nil
-}
-
-// HashTreeStored returns the size of the file and the size of its encoded hash tree, if the warehouse stores the hash tree of the file.
-// found is false for a file of at most one fragment, which has no hash tree.
-func (wh *Warehouse) HashTreeStored(hash []byte) (fileSize, treeSize uint64, found bool) {
-	hashA, err := ValidateHash(hash)
-	if err != nil {
-		return 0, 0, false
-	}
-
-	// The hash tree stored is the one of the file if it has the size of the hash tree of a file of that size.
-	_, fileSize, _, _ = wh.FileExists(hash)
-	treeSize = hashtree.Size(fileSize)
-
-	if info, err := os.Stat(wh.hashTreePath(hashA)); err != nil || uint64(info.Size()) != treeSize {
-		return 0, 0, false
-	}
-
-	return fileSize, treeSize, true
 }
 
 // ReadHashTree reads the encoded hash tree of a file and outputs it to the writer: limit bytes from the offset on. The bytes must be stored, see HashTreeStored.

@@ -67,7 +67,7 @@ func testHashTree(t *testing.T, wh *Warehouse, hash, data []byte) {
 
 	fileSize, treeSize, found := wh.HashTreeStored(hash)
 	if size <= hashtree.FragmentSize {
-		if found || fileSize != 0 || treeSize != 0 {
+		if found || fileSize != uint64(size) || treeSize != 0 {
 			t.Fatalf("file of %d bytes: hash tree found %t, file size %d, size %d", size, found, fileSize, treeSize)
 		}
 		if status, _, _ := wh.ReadHashTree(hash, 0, 64, &bytes.Buffer{}); status != StatusFileNotFound {

@@ -34,7 +34,7 @@ var (
 	ErrSwarmRequests     = errors.New("swarm: the answers are not complete after the max count of requests")
 )
 
-// storedFile returns the size of the file and the byte ranges of it that the peer stores in the warehouse, in ascending order: the whole file, or parts of it.
+// storedFile returns the size of the file and the byte ranges of it that the peer stores in the warehouse, in ascending order: the whole file, or fragments of it.
 // No byte range is a file it stores no data of.
 func (backend *Backend) storedFile(hash []byte) (fileSize uint64, ranges []protocol.ByteRange) {
 	if backend.UserWarehouse == nil {

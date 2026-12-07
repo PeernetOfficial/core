@@ -7,6 +7,7 @@ Author:     Peter Kleissner
 package warehouse
 
 import (
+	"encoding/hex"
 	"io"
 	"os"
 	"path/filepath"
@@ -32,9 +33,10 @@ const (
 	StatusErrorTargetExists   = 13 // Target file already exists.
 	StatusErrorCreateTarget   = 14 // Error creating target file.
 	StatusErrorCreateHashTree = 15 // Error creating the hash tree of the file.
+	StatusErrorHashTree       = 16 // The hash tree of the file is not stored whole, or the nodes stored are not valid.
 	StatusErrorWriteFile      = 17 // Error writing file.
-	StatusErrorPartRange      = 18 // The part is not within the file, the size of the file differs from the one of the parts stored, or the data to read is not stored.
-	StatusErrorHashMismatch   = 19 // The data of the file does not match its hash.
+	StatusErrorPartRange      = 18 // The data is not a fragment of the file or not the nodes that follow in its hash tree, the size of the file differs from the size stored, or the data to read is not stored.
+	StatusErrorHashMismatch   = 19 // The fragment or the node of the hash tree is not valid.
 )
 
 // CreateFile creates a new file in the warehouse. The hash tree of a file above the size of a fragment is stored with it.
@@ -185,12 +187,15 @@ retryOpenFile:
 	return StatusOK, bytesRead, nil
 }
 
-// DeleteFile deletes a file from the warehouse, and its hash tree.
+// DeleteFile deletes a file from the warehouse, with its hash tree and with fragments of the file that are stored next to it.
 func (wh *Warehouse) DeleteFile(hash []byte) (status int, err error) {
 	path, _, status, err := wh.FileExists(hash)
 	if status != StatusOK {
 		return status, err
 	}
+
+	wh.fragmentsMutex.Lock()
+	defer wh.fragmentsMutex.Unlock()
 
 	if err := os.Remove(path); err != nil {
 		return StatusErrorDeleteFile, err
@@ -198,6 +203,10 @@ func (wh *Warehouse) DeleteFile(hash []byte) (status int, err error) {
 
 	if err := os.Remove(path + hashTreeExt); err != nil && !os.IsNotExist(err) {
 		return StatusErrorDeleteFile, err
+	}
+
+	if status, err := wh.deleteFragments(hash, hex.EncodeToString(hash)); status != StatusOK && status != StatusFileNotFound {
+		return status, err
 	}
 
 	return StatusOK, nil
@@ -221,13 +230,9 @@ func (wh *Warehouse) FileExists(hash []byte) (path string, fileSize uint64, stat
 	return "", 0, StatusFileNotFound, os.ErrNotExist
 }
 
-// DeleteWarehouse deletes all files in the warehouse, and all parts of files.
+// DeleteWarehouse deletes all files in the warehouse, all fragments of files and all hash trees.
 func (wh *Warehouse) DeleteWarehouse() (err error) {
-	wh.partsMutex.Lock()
-	err = os.RemoveAll(filepath.Join(wh.Directory, partsDirectory))
-	wh.partsMutex.Unlock()
-
-	if err != nil {
+	if err = wh.deleteAllFragments(); err != nil {
 		return err
 	}
 
