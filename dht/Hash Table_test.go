@@ -80,15 +80,13 @@ func TestGetClosestContacts(t *testing.T) {
 	}
 
 	all := func(node *Node) bool { return true }
-	half := func(node *Node) bool { return node.ID[31]&1 == 0 }
 
 	for n := 0; n < 500; n++ {
 		target := testID(t)
 
 		// The count is below the bucket size, above it, and above the size of the routing table.
 		for _, count := range []int{5, 30, len(nodes) + 1} {
-			testCompareNodes(t, "no filter", dht.GetClosestContacts(count, target, nil), testClosest(nodes, target, count, all))
-			testCompareNodes(t, "filter", dht.GetClosestContacts(count, target, half), testClosest(nodes, target, count, half))
+			testCompareNodes(t, "closest", dht.GetClosestContacts(count, target), testClosest(nodes, target, count, all))
 		}
 
 		// Ignore the closest and the third closest node.
@@ -98,13 +96,13 @@ func TestGetClosestContacts(t *testing.T) {
 			return !bytes.Equal(node.ID, ignored1) && !bytes.Equal(node.ID, ignored2)
 		}
 
-		testCompareNodes(t, "ignored nodes", dht.GetClosestContacts(5, target, nil, ignored1, ignored2), testClosest(nodes, target, 5, notIgnored))
+		testCompareNodes(t, "ignored nodes", dht.GetClosestContacts(5, target, ignored1, ignored2), testClosest(nodes, target, 5, notIgnored))
 	}
 
 	// The own ID as target.
-	testCompareNodes(t, "own ID", dht.GetClosestContacts(5, dht.GetSelfID(), nil), testClosest(nodes, dht.GetSelfID(), 5, all))
+	testCompareNodes(t, "own ID", dht.GetClosestContacts(5, dht.GetSelfID()), testClosest(nodes, dht.GetSelfID(), 5, all))
 
-	if result := dht.GetClosestContacts(0, testID(t), nil); len(result) != 0 {
+	if result := dht.GetClosestContacts(0, testID(t)); len(result) != 0 {
 		t.Fatalf("count 0: %d nodes returned", len(result))
 	}
 }
@@ -137,7 +135,7 @@ func TestGetClosestContactsBucketOrder(t *testing.T) {
 		if count < len(expected) {
 			want = expected[:count]
 		}
-		testCompareNodes(t, "bucket order", dht.GetClosestContacts(count, target, nil), want)
+		testCompareNodes(t, "bucket order", dht.GetClosestContacts(count, target), want)
 	}
 }
 

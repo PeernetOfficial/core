@@ -217,7 +217,7 @@ func testKeywordAnnounceBackend(t *testing.T, peers int) (backend *Backend, out 
 	backend.nodesDHT.SendRequest = func(request *dht.InformationRequest) {
 		for _, node := range request.Nodes {
 			if !silent[string(node.ID)] {
-				request.QueueResult(&dht.NodeMessage{SenderID: node.ID, Closest: backend.nodesDHT.GetClosestContacts(100, request.Key, nil)})
+				request.QueueResult(&dht.NodeMessage{SenderID: node.ID, Closest: backend.nodesDHT.GetClosestContacts(100, request.Key)})
 				request.Done()
 			}
 		}

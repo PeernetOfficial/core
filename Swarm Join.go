@@ -185,7 +185,7 @@ func (backend *Backend) swarmOwnDue(now time.Time) {
 	}
 
 	var peers []*PeerInfo
-	for _, node := range backend.nodesDHT.GetClosestContacts(gamma, backend.peerPublicKey, nil) {
+	for _, node := range backend.nodesDHT.GetClosestContacts(gamma, backend.peerPublicKey) {
 		peers = append(peers, node.Info.(*PeerInfo))
 	}
 
