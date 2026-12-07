@@ -66,18 +66,6 @@ func (n *shortList) RemoveNode(ID []byte) {
 	}
 }
 
-func (n *shortList) AppendUniqueNodes(nodes ...*Node) {
-nodesLoop:
-	for _, vv := range nodes {
-		for _, v := range n.Nodes {
-			if bytes.Compare(v.ID, vv.ID) == 0 {
-				continue nodesLoop
-			}
-		}
-		n.Nodes = append(n.Nodes, vv)
-	}
-}
-
 func (n *shortList) Len() int {
 	return len(n.Nodes)
 }

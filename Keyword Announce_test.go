@@ -207,7 +207,8 @@ func TestKeywordsOwnRefresh(t *testing.T) {
 	refresh("file record deleted", "pokemon:3 bitcoin:3 whitepaper:2 pdf:2")
 }
 
-// testKeywordAnnounceBackend returns a backend with the count of peers in the peer list and the routing table. Each peer answers a lookup at once and reports the peers of the routing table, except the silent ones.
+// testKeywordAnnounceBackend returns a backend with the count of peers in the peer list and the routing table. Each peer answers a lookup at once, except the silent ones,
+// and reports the 20 closest peers of the routing table to the key that are not silent.
 // Each Announcement that is sent is appended to out.
 func testKeywordAnnounceBackend(t *testing.T, peers int) (backend *Backend, out *[]testAnnounceOut, silent map[string]bool) {
 	backend, out = testAnnounceBackend(t, 0, peers)
@@ -215,9 +216,14 @@ func testKeywordAnnounceBackend(t *testing.T, peers int) (backend *Backend, out 
 
 	backend.nodesDHT.TimeoutSearch, backend.nodesDHT.TimeoutIR = time.Second, 50*time.Millisecond
 	backend.nodesDHT.SendRequest = func(request *dht.InformationRequest) {
+		var ignored [][]byte
+		for id := range silent {
+			ignored = append(ignored, []byte(id))
+		}
+
 		for _, node := range request.Nodes {
 			if !silent[string(node.ID)] {
-				request.QueueResult(&dht.NodeMessage{SenderID: node.ID, Closest: backend.nodesDHT.GetClosestContacts(100, request.Key)})
+				request.QueueResult(&dht.NodeMessage{SenderID: node.ID, Closest: backend.nodesDHT.GetClosestContacts(20, request.Key, ignored...)})
 				request.Done()
 			}
 		}

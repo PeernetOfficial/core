@@ -8,6 +8,7 @@ package dht
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -29,13 +30,21 @@ func testCollectAnnouncing(search *SearchClient) (announcing []*SearchResult) {
 // Two of the delta closest nodes to the key report announcing nodes: one of them two, the other one a third and one of the two again.
 // The search must end when the delta closest nodes have all answered and hand over every announcing node, without waiting for a timeout: it runs in a synctest bubble and the clock of the bubble does not advance.
 // The nodes that answered, the closest first, start with the delta closest nodes of the network.
+// The searches are run with one path, and with a second path through a node of the trust list, which is a node of the network that reports the closest nodes of the whole network.
+// The nodes of the second path that answered, the closest first, start with the beta closest nodes of the network.
 func TestLookupKeyword(t *testing.T) {
 	network := testNetwork2000(t)
-	defer func() { network.announcing, network.limit = nil, 0 }()
+	defer func() { network.announcing, network.limit, network.trust = nil, 0, nil }()
 	network.limit = 5
 	random := testRandom(3)
 
-	for _, delayed := range []bool{false, true} {
+	for _, test := range []struct{ second, delayed bool }{{false, false}, {false, true}, {true, false}, {true, true}} {
+		delayed, paths := test.delayed, "one path"
+		network.trust = nil
+		if test.second {
+			network.trust, paths = network.ids[1000], "a second path"
+		}
+
 		lookups, requests := 200, 0
 		newID := func() []byte { return testID(t) }
 		if delayed {
@@ -88,6 +97,12 @@ func TestLookupKeyword(t *testing.T) {
 					}
 				}
 
+				if second := lookup.search.ClosestAnsweredSecond(20); test.second {
+					testCompareNodes(t, fmt.Sprintf("lookup %d: second path", n), second[:min(5, len(second))], closest[:5])
+				} else if len(second) != 0 {
+					t.Fatalf("lookup %d: %d nodes answered on a second path, the search has one path", n, len(second))
+				}
+
 				if len(announcing) != len(expected) {
 					t.Fatalf("lookup %d: %d announcing nodes handed over, expected %d", n, len(announcing), len(expected))
 				}
@@ -99,7 +114,7 @@ func TestLookupKeyword(t *testing.T) {
 					expected[id]--
 				}
 
-				if max := MaxRequests; lookup.requests > max {
+				if max := len(lookup.search.paths) * MaxRequests; lookup.requests > max {
 					t.Fatalf("lookup %d: %d requests sent, expected at most %d", n, lookup.requests, max)
 				}
 
@@ -110,9 +125,9 @@ func TestLookupKeyword(t *testing.T) {
 		synctest.Test(t, run)
 
 		if delayed {
-			t.Logf("%d lookups with delayed answers, %.1f requests per lookup", lookups, float64(requests)/float64(lookups))
+			t.Logf("%s: %d lookups with delayed answers, %.1f requests per lookup", paths, lookups, float64(requests)/float64(lookups))
 		} else {
-			t.Logf("%d lookups, %.1f requests per lookup", lookups, float64(requests)/float64(lookups))
+			t.Logf("%s: %d lookups, %.1f requests per lookup", paths, lookups, float64(requests)/float64(lookups))
 		}
 	}
 }

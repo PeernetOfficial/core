@@ -1035,7 +1035,7 @@ func TestSwarmClosest(t *testing.T) {
 	backend, _, _ := testKeywordAnnounceBackend(t, 25)
 	key, _, _ := ed25519.GenerateKey(rand.Reader)
 
-	sorted, all := testSwarmSorted(backend, key), backend.nodesDHT.Nodes()
+	sorted, closest := testSwarmSorted(backend, key), backend.nodesDHT.GetClosestContacts(20, key)
 	for _, peerKey := range sorted[:20] {
 		backend.nodesDHT.RemoveNode(peerKey)
 	}
@@ -1047,7 +1047,7 @@ func TestSwarmClosest(t *testing.T) {
 	backend.nodesDHT.SendRequest = func(request *dht.InformationRequest) {
 		for _, node := range request.Nodes {
 			answered[string(node.ID)] = true
-			request.QueueResult(&dht.NodeMessage{SenderID: node.ID, Closest: all})
+			request.QueueResult(&dht.NodeMessage{SenderID: node.ID, Closest: closest})
 			request.Done()
 		}
 	}

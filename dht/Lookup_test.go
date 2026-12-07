@@ -41,6 +41,8 @@ type testNetwork struct {
 
 	announcing map[string][]*Node // Search for a keyword: the announcing nodes that a node reports, by the ID of the node that reports them.
 	limit      uint8              // Search for a keyword: the limit of the search.
+
+	trust []byte // Search for a blockchain or a keyword: the ID of the node of the trust list. If it is set, the search has a second path. The node answers with the closest nodes of the whole network.
 }
 
 // newTestNetwork creates a network of count nodes with IDs from the random generator. Every node is added to the routing table of every other node.
@@ -83,9 +85,13 @@ func testNetwork2000(t *testing.T) *testNetwork {
 // testLookup is a single search started by one node of the simulated network.
 type testLookup struct {
 	search   *SearchClient
-	requests int     // Count of nodes that were sent the request.
-	reported []*Node // All nodes reported in responses.
-	failed   string  // Set if a request was sent to a node that was not the closest one not yet contacted.
+	dht      *DHT               // The searching node.
+	requests int                // Count of nodes that were sent the request.
+	sent     map[string]int     // Count of requests that each node was sent.
+	answers  map[string][]*Node // The nodes that each node reported in the messages that were delivered.
+	failed   string             // Set if a request was sent that checkRequest does not accept.
+
+	fakeDistance uint32 // Distance to the key of the last fake node that a fake node reported.
 
 	pending   []testAnswer // Delayed answers: the nodes that were sent the request and did not answer yet.
 	activeMax int          // Delayed answers: highest count of such nodes during the search.
@@ -101,34 +107,20 @@ type testAnswer struct {
 // In a search for a blockchain it answers with the 20 closest nodes in two messages of 10, and reports the storing nodes that network.storing holds for it in the last one.
 // In a search for a keyword it answers the same way and reports the announcing nodes that network.announcing holds for it in the last one.
 // It answers at once. If delayed is set, the answers are kept until run delivers them.
-// Each information request is checked: its nodes must be closer to the key than every node of the search list that is not yet contacted.
+// If network.trust is set, a search for a blockchain and a search for a keyword have a second path that starts with the node of that ID.
+// Each information request is checked, see checkRequest.
 func (network *testNetwork) start(self []byte, action int, key []byte, alpha int, delayed bool) (lookup *testLookup) {
-	lookup = &testLookup{}
-	dht := network.nodes[string(self)]
+	return network.startFrom(network.nodes[string(self)], action, key, alpha, delayed)
+}
+
+// startFrom is start with the searching node given. Its routing table may hold nodes that are not nodes of the network: such a node is a fake node.
+// A fake node answers with fake nodes that are closer to the key than every node of the network and every fake node before, as many as the search requests.
+func (network *testNetwork) startFrom(dht *DHT, action int, key []byte, alpha int, delayed bool) (lookup *testLookup) {
+	lookup = &testLookup{dht: dht, sent: make(map[string]int), answers: make(map[string][]*Node), fakeDistance: 1 << 30}
+	self := dht.GetSelfID()
 
 	dht.SendRequest = func(request *InformationRequest) {
-		list := lookup.search.list
-
-		uncontacted := 0
-		for _, candidate := range list.Nodes {
-			if list.Contacted[string(candidate.ID)] {
-				continue
-			}
-			uncontacted++
-
-			for _, node := range request.Nodes {
-				if lookup.failed == "" && testXorCompare(node.ID, candidate.ID, key) > 0 {
-					lookup.failed = "request sent to a node while a closer node was not yet contacted"
-				}
-			}
-		}
-
-		// A request to the node searched for alone is sent as soon as the node is reported.
-		isTarget := len(request.Nodes) == 1 && bytes.Equal(request.Nodes[0].ID, key)
-
-		if len(request.Nodes) < alpha && uncontacted > 0 && !isTarget && lookup.failed == "" {
-			lookup.failed = "request sent to fewer nodes than alpha while nodes were not yet contacted"
-		}
+		lookup.checkRequest(request, key, alpha)
 
 		for _, node := range request.Nodes {
 			lookup.requests++
@@ -138,7 +130,20 @@ func (network *testNetwork) start(self []byte, action int, key []byte, alpha int
 				count = 20
 			}
 
-			closest := network.nodes[string(node.ID)].GetClosestContacts(count, key, self)
+			var closest []*Node
+			switch {
+			case network.nodes[string(node.ID)] == nil:
+				for n := 0; n < count; n++ {
+					lookup.fakeDistance--
+					closest = append(closest, &Node{ID: testIDDistance(key, lookup.fakeDistance)})
+				}
+
+			case bytes.Equal(node.ID, network.trust):
+				closest = testClosest(network.all, key, count, func(other *Node) bool { return !bytes.Equal(other.ID, self) && !bytes.Equal(other.ID, node.ID) })
+
+			default:
+				closest = network.nodes[string(node.ID)].GetClosestContacts(count, key, self)
+			}
 
 			messages := []*NodeMessage{{SenderID: node.ID, Closest: closest}}
 			if action != ActionFindNode {
@@ -152,7 +157,7 @@ func (network *testNetwork) start(self []byte, action int, key []byte, alpha int
 			if delayed {
 				lookup.pending = append(lookup.pending, testAnswer{request: request, messages: messages})
 			} else {
-				lookup.reported = append(lookup.reported, closest...)
+				lookup.answers[string(node.ID)] = append(lookup.answers[string(node.ID)], closest...)
 				for _, message := range messages {
 					request.QueueResult(message)
 				}
@@ -163,9 +168,62 @@ func (network *testNetwork) start(self []byte, action int, key []byte, alpha int
 
 	lookup.search = dht.NewSearch(action, key, dht.TimeoutSearch, dht.TimeoutIR, alpha)
 	lookup.search.limit = network.limit
+	if network.trust != nil && action != ActionFindNode {
+		lookup.search.second = &Node{ID: network.trust}
+	}
 	lookup.search.SearchAway()
 
 	return lookup
+}
+
+// checkRequest checks an information request that the search sends. On one of the paths of the search its nodes are nodes of the path, they are closer to the key than every node of the path
+// that is not yet contacted, and they are alpha nodes unless no node of the path is left to contact or the path reached MaxRequests.
+// The node searched for is sent a request alone as soon as it is reported, and the node of the trust list is sent the request alone.
+// No node is sent the request twice, the node searched for left out.
+func (lookup *testLookup) checkRequest(request *InformationRequest, key []byte, alpha int) {
+	search := lookup.search
+
+	for _, node := range request.Nodes {
+		if lookup.sent[string(node.ID)]++; lookup.sent[string(node.ID)] > 1 && !bytes.Equal(node.ID, key) && lookup.failed == "" {
+			lookup.failed = "a node was sent the request twice"
+		}
+	}
+
+	isTarget := len(request.Nodes) == 1 && bytes.Equal(request.Nodes[0].ID, key)
+	if len(request.Nodes) == 1 && search.second != nil && bytes.Equal(request.Nodes[0].ID, search.second.ID) {
+		return
+	}
+
+	for _, path := range search.paths {
+		valid, uncontacted := true, 0
+
+		for _, node := range request.Nodes {
+			if !path.isMember[string(node.ID)] {
+				valid = false
+			}
+		}
+
+		for _, candidate := range path.list.Nodes {
+			if path.list.Contacted[string(candidate.ID)] {
+				continue
+			}
+			uncontacted++
+
+			for _, node := range request.Nodes {
+				if testXorCompare(node.ID, candidate.ID, key) > 0 {
+					valid = false
+				}
+			}
+		}
+
+		if valid && (len(request.Nodes) == alpha || uncontacted == 0 || isTarget || path.requests+len(request.Nodes) == MaxRequests) {
+			return
+		}
+	}
+
+	if lookup.failed == "" {
+		lookup.failed = "request sent to nodes that are not the alpha closest nodes of a path that are not yet contacted"
+	}
 }
 
 // run delivers the delayed answers of a search until the search ended: one node at a time, picked by the random generator. It returns the storing nodes and the announcing nodes that the search handed over.
@@ -215,7 +273,7 @@ func (lookup *testLookup) run(t *testing.T, random *rand.Rand) (storing []*Searc
 
 		ended := false
 		for _, message := range answer.messages {
-			lookup.reported = append(lookup.reported, message.Closest...)
+			lookup.answers[string(message.SenderID)] = append(lookup.answers[string(message.SenderID)], message.Closest...)
 			answer.request.QueueResult(message)
 
 			if ended = !handled(); ended {
@@ -236,32 +294,70 @@ func (lookup *testLookup) run(t *testing.T, random *rand.Rand) (storing []*Searc
 	return storing
 }
 
-// checkEnd checks a search that ended without result.
-// The beta closest nodes of the search list (gamma in a search for a blockchain, delta in a search for a keyword) have all answered, the nodes that did not answer left out.
-// All reported nodes are in the search list.
+// checkEnd checks a search that ended without result: the nodes of each path, see checkPaths, and that each path has ended, see checkEndPath.
 func (lookup *testLookup) checkEnd(t *testing.T, key []byte) {
 	t.Helper()
+
+	lookup.checkPaths(t, key)
+
+	for number := range lookup.search.paths {
+		lookup.checkEndPath(t, key, number)
+	}
+}
+
+// checkPaths checks the requests and the nodes of each path of a search that ended without result. The nodes of the first path are the closest nodes of the routing table and the nodes that they report in turn,
+// the nodes of the second path are the nodes that the node of the trust list reports and the nodes that they report in turn. The answer of a node counts on each path the node is on.
+func (lookup *testLookup) checkPaths(t *testing.T, key []byte) {
+	t.Helper()
 	search := lookup.search
-	list := search.list
 
 	if lookup.failed != "" {
 		t.Fatal(lookup.failed)
 	}
 
-	candidates := make(map[string]struct{})
-	for _, node := range list.Nodes {
-		candidates[string(node.ID)] = struct{}{}
-	}
-	for _, node := range lookup.reported {
-		if _, ok := candidates[string(node.ID)]; !ok {
-			t.Fatalf("reported node %x is not in the search list", node.ID)
+	for number, path := range search.paths {
+		queue := lookup.dht.GetClosestContacts(20, key)
+		if number == 1 {
+			queue = append([]*Node{}, lookup.answers[string(search.second.ID)]...)
+		}
+
+		expected := make(map[string]bool)
+		for len(queue) > 0 {
+			node := queue[0]
+			queue = queue[1:]
+
+			if !expected[string(node.ID)] {
+				expected[string(node.ID)] = true
+				queue = append(queue, lookup.answers[string(node.ID)]...)
+			}
+		}
+
+		if len(path.list.Nodes) != len(expected) {
+			t.Fatalf("path %d holds %d nodes, expected %d", number+1, len(path.list.Nodes), len(expected))
+		}
+		for _, node := range path.list.Nodes {
+			if !expected[string(node.ID)] {
+				t.Fatalf("node %x is on path %d, no node of the path reported it", node.ID, number+1)
+			}
 		}
 	}
+}
 
-	closest := testClosest(list.Nodes, key, search.closestEnd(), func(node *Node) bool { return !search.unanswered[string(node.ID)] })
+// checkEndPath checks that the path with the number has ended: its closest nodes have all answered, the nodes that did not answer left out.
+// They are the beta closest nodes of the first path (gamma in a search for a blockchain, delta in a search for a keyword) and the beta closest nodes of the second path.
+func (lookup *testLookup) checkEndPath(t *testing.T, key []byte, number int) {
+	t.Helper()
+	search := lookup.search
+	path := search.paths[number]
+
+	if end := []int{search.closestEnd(), 5}[number]; path.end != end {
+		t.Fatalf("path %d ends when its %d closest nodes have answered, expected %d", number+1, path.end, end)
+	}
+
+	closest := testClosest(path.list.Nodes, key, path.end, func(node *Node) bool { return !search.unanswered[string(node.ID)] })
 	for _, node := range closest {
 		if !search.answered[string(node.ID)] {
-			t.Fatalf("search ended while node %x, one of the %d closest nodes in the search list, did not answer", node.ID, search.closestEnd())
+			t.Fatalf("search ended while node %x, one of the %d closest nodes of path %d, did not answer", node.ID, path.end, number+1)
 		}
 	}
 }
