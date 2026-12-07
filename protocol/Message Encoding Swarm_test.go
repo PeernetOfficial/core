@@ -11,6 +11,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
+	mathrand "math/rand"
 	"slices"
 	"testing"
 	"time"
@@ -29,6 +30,31 @@ func testHashes(count int) (hashes [][]byte) {
 		hashes = append(hashes, hash)
 	}
 	return hashes
+}
+
+// testFileRanges returns the given count of file ranges with random file hashes, offsets and sizes.
+func testFileRanges(count int) (files []FileRange) {
+	for _, hash := range testHashes(count) {
+		files = append(files, FileRange{Hash: hash, Offset: mathrand.Uint64(), Size: mathrand.Uint64()})
+	}
+	return files
+}
+
+// testFileRangesRaw returns the file ranges as they are encoded in a request: the file hash, the offset and the size of each.
+func testFileRangesRaw(files []FileRange) (raw []byte) {
+	for _, file := range files {
+		raw = append(raw, file.Hash...)
+		raw = binary.LittleEndian.AppendUint64(raw, file.Offset)
+		raw = binary.LittleEndian.AppendUint64(raw, file.Size)
+	}
+	return raw
+}
+
+// testFileRangesEqual returns whether the file ranges are the same.
+func testFileRangesEqual(a, b []FileRange) bool {
+	return slices.EqualFunc(a, b, func(x, y FileRange) bool {
+		return bytes.Equal(x.Hash, y.Hash) && x.Offset == y.Offset && x.Size == y.Size
+	})
 }
 
 // TestSwarmJoin checks the bytes of a Join against the whitepaper § Swarm, and that the blockchain record it carries is decoded and verifies.
@@ -156,50 +182,64 @@ func TestSwarmLeave(t *testing.T) {
 func TestSwarmRequestStored(t *testing.T) {
 	blockchain := testKey(t)
 	blocks := []BlockRange{{Offset: 0x1122334455667788, Limit: 2}, {Offset: 7, Limit: 0xA1A2A3A4A5A6A7A8}}
-	files := testHashes(3)
+	files := testFileRanges(3)
+	files[1].Offset, files[1].Size = 0x0102030405060708, 0xF1F2F3F4F5F6F7F8
 
 	raw, countBlocks, countFiles, err := EncodeSwarmRequestStored(blockchain, blocks, files, SwarmPayloadMax)
 	if err != nil || countBlocks != 2 || countFiles != 3 {
-		t.Fatalf("request names %d block ranges and %d file hashes: %v", countBlocks, countFiles, err)
+		t.Fatalf("request names %d block ranges and %d file ranges: %v", countBlocks, countFiles, err)
 	}
 
-	if len(raw) != 35+2*16+3*32 || raw[0] != 2 || !bytes.Equal(raw[1:33], blockchain) || binary.LittleEndian.Uint16(raw[33:35]) != 2 {
+	if len(raw) != 35+2*16+3*48 || raw[0] != 2 || !bytes.Equal(raw[1:33], blockchain) || binary.LittleEndian.Uint16(raw[33:35]) != 2 {
 		t.Fatalf("request of %d bytes starts with % x", len(raw), raw[:35])
 	}
 	if binary.LittleEndian.Uint64(raw[35:43]) != 0x1122334455667788 || binary.LittleEndian.Uint64(raw[43:51]) != 2 || binary.LittleEndian.Uint64(raw[51:59]) != 7 || binary.LittleEndian.Uint64(raw[59:67]) != 0xA1A2A3A4A5A6A7A8 {
 		t.Errorf("block ranges are % x", raw[35:67])
 	}
-	if !bytes.Equal(raw[67:], bytes.Join(files, nil)) {
-		t.Errorf("the file hashes do not follow the block ranges")
+	if !bytes.Equal(raw[67:], testFileRangesRaw(files)) {
+		t.Errorf("the file ranges do not follow the block ranges")
+	}
+	if !bytes.Equal(raw[67+48:67+48+32], files[1].Hash) || binary.LittleEndian.Uint64(raw[67+48+32:67+48+40]) != 0x0102030405060708 || binary.LittleEndian.Uint64(raw[67+48+40:67+96]) != 0xF1F2F3F4F5F6F7F8 {
+		t.Errorf("the second file range is % x", raw[67+48:67+96])
 	}
 
 	msg, err := testSwarmDecode(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if msg.Control != SwarmControlRequestStored || !msg.BlockchainPublicKey.Equal(blockchain) || !slices.Equal(msg.RequestBlocks, blocks) || !slices.EqualFunc(msg.RequestFiles, files, bytes.Equal) {
+	if msg.Control != SwarmControlRequestStored || !msg.BlockchainPublicKey.Equal(blockchain) || !slices.Equal(msg.RequestBlocks, blocks) || !testFileRangesEqual(msg.RequestFiles, files) {
 		t.Errorf("request decoded as %+v", msg)
 	}
 
-	// The packet of a request with one block range is 119 bytes, with one file hash 135 bytes, without the randomized garbage.
+	// The file hashes decoded do not share the bytes of the packet.
+	packet := bytes.Clone(raw)
+	if msg, err = testSwarmDecode(packet); err != nil {
+		t.Fatal(err)
+	}
+	clear(packet[67:])
+	if !testFileRangesEqual(msg.RequestFiles, files) {
+		t.Errorf("the file ranges decoded change with the bytes of the packet")
+	}
+
+	// The packet of a request with one block range is 119 bytes, with one file range 151 bytes, without the randomized garbage.
 	for _, test := range []struct {
 		blocks, files, size, packet int
-	}{{1, 0, 51, 119}, {0, 1, 67, 135}, {0, 0, 35, 103}} {
+	}{{1, 0, 51, 119}, {0, 1, 83, 151}, {0, 0, 35, 103}} {
 		raw, _, _, err := EncodeSwarmRequestStored(blockchain, blocks[:test.blocks], files[:test.files], SwarmPayloadMax)
 		if err != nil || len(raw) != test.size || PacketLengthMin+len(raw) != test.packet {
-			t.Errorf("request with %d block ranges and %d file hashes: %d bytes, expected %d: %v", test.blocks, test.files, len(raw), test.size, err)
+			t.Errorf("request with %d block ranges and %d file ranges: %d bytes, expected %d: %v", test.blocks, test.files, len(raw), test.size, err)
 		}
 
 		msg, err := testSwarmDecode(raw)
 		if err != nil || len(msg.RequestBlocks) != test.blocks || len(msg.RequestFiles) != test.files {
-			t.Errorf("request with %d block ranges and %d file hashes: decoded as %+v: %v", test.blocks, test.files, msg, err)
+			t.Errorf("request with %d block ranges and %d file ranges: decoded as %+v: %v", test.blocks, test.files, msg, err)
 		}
 	}
 
-	// A request that is cut is decoded only where it ends after the block ranges or after a file hash.
+	// A request that is cut is decoded only where it ends after the block ranges or after a file range.
 	for size := 0; size < len(raw); size++ {
-		_, err := testSwarmDecode(raw[:size])
-		if valid := size >= 67 && (size-67)%32 == 0; valid != (err == nil) {
+		_, err := testSwarmDecode(raw[:size:size])
+		if valid := size >= 67 && (size-67)%48 == 0; valid != (err == nil) {
 			t.Errorf("request cut to %d bytes: %v", size, err)
 		}
 	}
@@ -218,7 +258,7 @@ func TestSwarmRequestStored(t *testing.T) {
 	if _, _, _, err := EncodeSwarmRequestStored(blockchain[:31], blocks, files, SwarmPayloadMax); err == nil {
 		t.Errorf("request with a Peer ID of 31 bytes: encoded")
 	}
-	if _, _, _, err := EncodeSwarmRequestStored(blockchain, nil, [][]byte{files[0], files[1][:31]}, SwarmPayloadMax); err == nil {
+	if _, _, _, err := EncodeSwarmRequestStored(blockchain, nil, []FileRange{files[0], {Hash: files[1].Hash[:31]}}, SwarmPayloadMax); err == nil {
 		t.Errorf("request with a file hash of 31 bytes: encoded")
 	}
 	if _, _, _, err := EncodeSwarmRequestStored(blockchain, blocks, files, 34); err == nil {
@@ -226,15 +266,15 @@ func TestSwarmRequestStored(t *testing.T) {
 	}
 }
 
-// TestSwarmRequestStoredFit checks how many block ranges and file hashes a request names for a max size of its payload: block ranges first.
-// A request of 508 bytes names 12 file hashes, one of 1232 bytes 35 file hashes or 70 block ranges.
+// TestSwarmRequestStoredFit checks how many block ranges and file ranges a request names for a max size of its payload: block ranges first.
+// A request of 508 bytes names 8 file ranges, one of 1232 bytes 23 file ranges or 70 block ranges.
 func TestSwarmRequestStoredFit(t *testing.T) {
 	blockchain := testKey(t)
 	blocks := make([]BlockRange, 200)
 	for n := range blocks {
 		blocks[n] = BlockRange{Offset: uint64(n * 10), Limit: uint64(n + 1)}
 	}
-	files := testHashes(100)
+	files := testFileRanges(100)
 
 	if SwarmPayloadMax != 1232-68 || SwarmPayloadMaxRelay != 1232-68-69 {
 		t.Fatalf("max payload sizes %d and %d", SwarmPayloadMax, SwarmPayloadMaxRelay)
@@ -247,21 +287,23 @@ func TestSwarmRequestStoredFit(t *testing.T) {
 		expectedBlocks, expectedFiles int
 		expectedSize                  int
 	}{
-		{"packet of 508 bytes, file hashes", 0, 100, 508 - PacketLengthMin, 0, 12, 35 + 12*32},
-		{"packet of 1232 bytes, file hashes", 0, 100, SwarmPayloadMax, 0, 35, 35 + 35*32},
+		{"packet of 508 bytes, file ranges", 0, 100, 508 - PacketLengthMin, 0, 8, 35 + 8*48},
+		{"packet of 1232 bytes, file ranges", 0, 100, SwarmPayloadMax, 0, 23, 35 + 23*48},
 		{"packet of 1232 bytes, block ranges", 200, 0, SwarmPayloadMax, 70, 0, 35 + 70*16},
 		{"packet of 1232 bytes, both", 200, 100, SwarmPayloadMax, 70, 0, 35 + 70*16},
 		{"69 block ranges", 69, 100, SwarmPayloadMax, 69, 0, 35 + 69*16},
-		{"68 block ranges", 68, 100, SwarmPayloadMax, 68, 1, 35 + 68*16 + 32},
-		{"10 block ranges", 10, 100, SwarmPayloadMax, 10, 30, 35 + 10*16 + 30*32},
-		{"all fit", 3, 4, SwarmPayloadMax, 3, 4, 35 + 3*16 + 4*32},
-		{"relay, file hashes", 0, 100, SwarmPayloadMaxRelay, 0, 33, 35 + 33*32},
+		{"68 block ranges", 68, 100, SwarmPayloadMax, 68, 0, 35 + 68*16},
+		{"67 block ranges", 67, 100, SwarmPayloadMax, 67, 1, 35 + 67*16 + 48},
+		{"10 block ranges", 10, 100, SwarmPayloadMax, 10, 20, 35 + 10*16 + 20*48},
+		{"all fit", 3, 4, SwarmPayloadMax, 3, 4, 35 + 3*16 + 4*48},
+		{"relay, file ranges", 0, 100, SwarmPayloadMaxRelay, 0, 22, 35 + 22*48},
 		{"relay, block ranges", 200, 100, SwarmPayloadMaxRelay, 66, 0, 35 + 66*16},
 		{"no space", 200, 100, 35, 0, 0, 35},
 		{"space for one block range less one byte", 200, 100, 35 + 15, 0, 0, 35},
 		{"space for one block range", 200, 100, 35 + 16, 1, 0, 35 + 16},
-		{"space for one file hash less one byte", 0, 100, 35 + 31, 0, 0, 35},
-		{"max payload size above a packet", 5, 5, 1 << 20, 5, 5, 35 + 5*16 + 5*32},
+		{"space for one file range less one byte", 0, 100, 35 + 47, 0, 0, 35},
+		{"space for one file range", 0, 100, 35 + 48, 0, 1, 35 + 48},
+		{"max payload size above a packet", 5, 5, 1 << 20, 5, 5, 35 + 5*16 + 5*48},
 	} {
 		raw, countBlocks, countFiles, err := EncodeSwarmRequestStored(blockchain, blocks[:test.blocks], files[:test.files], test.payloadMax)
 		if err != nil {
@@ -269,12 +311,12 @@ func TestSwarmRequestStoredFit(t *testing.T) {
 			continue
 		}
 		if countBlocks != test.expectedBlocks || countFiles != test.expectedFiles || len(raw) != test.expectedSize || len(raw) > test.payloadMax {
-			t.Errorf("%s: %d block ranges and %d file hashes in %d bytes, expected %d and %d in %d", test.name, countBlocks, countFiles, len(raw), test.expectedBlocks, test.expectedFiles, test.expectedSize)
+			t.Errorf("%s: %d block ranges and %d file ranges in %d bytes, expected %d and %d in %d", test.name, countBlocks, countFiles, len(raw), test.expectedBlocks, test.expectedFiles, test.expectedSize)
 		}
 
 		msg, err := testSwarmDecode(raw)
-		if err != nil || !slices.Equal(msg.RequestBlocks, blocks[:countBlocks]) || !slices.EqualFunc(msg.RequestFiles, files[:countFiles], bytes.Equal) {
-			t.Errorf("%s: decoded with %d block ranges and %d file hashes, or they differ: %v", test.name, len(msg.RequestBlocks), len(msg.RequestFiles), err)
+		if err != nil || !slices.Equal(msg.RequestBlocks, blocks[:countBlocks]) || !testFileRangesEqual(msg.RequestFiles, files[:countFiles]) {
+			t.Errorf("%s: decoded with %d block ranges and %d file ranges, or they differ: %v", test.name, len(msg.RequestBlocks), len(msg.RequestFiles), err)
 		}
 	}
 }
@@ -393,6 +435,7 @@ func TestSwarmStored(t *testing.T) {
 }
 
 // TestSwarmStoredFit checks an answer that does not fit: it lists the block ranges and then the file entries that fit, and sets MORE.
+// A file entry that does not fit is cut to the byte ranges that fit, at least one, and is the last one listed.
 // An answer of 1232 bytes holds 70 block ranges, or 62 files with one byte range each; through a relay 65 block ranges, or 58 files.
 func TestSwarmStoredFit(t *testing.T) {
 	blockchain := testKey(t)
@@ -439,14 +482,15 @@ func TestSwarmStoredFit(t *testing.T) {
 		{"relay, files with one byte range", 0, files(repeat(1, 100)...), SwarmPayloadMaxRelay, 0, 58, 44 + 58*18, true},
 		{"files without a byte range", 0, files(repeat(0, 1000)...), SwarmPayloadMax, 0, 560, 44 + 560*2, true},
 		{"block ranges, then files", 10, files(1, 0, 3, 2), SwarmPayloadMax, 10, 4, 44 + 10*16 + 4*2 + 6*16, false},
-		{"block ranges fit, a file does not", 60, files(1, 2, 8, 0, 0), SwarmPayloadMax, 60, 2, 44 + 60*16 + 2*2 + 3*16, true},
+		{"block ranges fit, a file is cut to 6 byte ranges", 60, files(1, 2, 8, 0, 0), SwarmPayloadMax, 60, 3, 44 + 60*16 + 3*2 + 9*16, true},
 		{"block ranges fit, no file does", 69, files(1, 0), SwarmPayloadMax, 69, 0, 44 + 69*16, true},
 		{"block ranges fit, a file without a byte range does", 69, files(0, 1), SwarmPayloadMax, 69, 1, 44 + 69*16 + 2, true},
 		{"block ranges do not fit, space for a file entry", 4, files(0), 44 + 3*16 + 10, 3, 0, 44 + 3*16, true},
 		{"file of 69 byte ranges", 0, files(69, 1), SwarmPayloadMax, 0, 1, 44 + 2 + 69*16, true},
 		{"file of 69 byte ranges and a file without one", 0, files(69, 0), SwarmPayloadMax, 0, 2, 44 + 2 + 69*16 + 2, false},
-		{"file of 69 byte ranges after a block range", 1, files(69), SwarmPayloadMax, 1, 0, 44 + 16, true},
-		{"file of 70 byte ranges after a file", 0, files(0, 70), SwarmPayloadMax, 0, 1, 44 + 2, true},
+		{"file of 69 byte ranges after a block range, cut to 68", 1, files(69), SwarmPayloadMax, 1, 1, 44 + 16 + 2 + 68*16, true},
+		{"file of 70 byte ranges after a file, cut to 69", 0, files(0, 70), SwarmPayloadMax, 0, 2, 44 + 2 + 2 + 69*16, true},
+		{"file of 2 byte ranges after block ranges, space for one", 68, files(2), SwarmPayloadMax, 68, 1, 44 + 68*16 + 2 + 16, true},
 		{"no space", 5, files(0), 44, 0, 0, 44, true},
 		{"no space for a file entry", 0, files(0), 44, 0, 0, 44, true},
 		{"space of one byte for a file entry", 0, files(1), 45, 0, 0, 44, true},
@@ -478,14 +522,16 @@ func TestSwarmStoredFit(t *testing.T) {
 			t.Errorf("%s: decoded with %d block ranges and %d file entries", test.name, len(msg.Stored.Blocks), len(msg.Stored.Files))
 			continue
 		}
+		// The last file entry may be cut to its first byte ranges, at least one, if MORE is set. Its count of byte ranges follows from the size of the answer.
 		for n, ranges := range msg.Stored.Files {
-			if !slices.Equal(ranges, test.files[n]) {
+			cut := test.expectedMore && n == countFiles-1 && len(ranges) > 0 && len(ranges) < len(test.files[n])
+			if !slices.Equal(ranges, test.files[n]) && !(cut && slices.Equal(ranges, test.files[n][:len(ranges)])) {
 				t.Errorf("%s: file entry %d decoded with %d byte ranges, expected %d", test.name, n, len(ranges), len(test.files[n]))
 			}
 		}
 	}
 
-	// A file entry that does not fit into an answer that lists nothing else is cut to the byte ranges that fit: 69 in a packet of 1232 bytes.
+	// A file entry that does not fit is cut to the byte ranges that fit: 69 in a packet of 1232 bytes that lists nothing else.
 	// It is the last one listed, and MORE is set.
 	for _, entries := range [][][]ByteRange{files(70), files(70, 0), files(300, 1)} {
 		raw, countBlocks, countFiles, err := EncodeSwarmStored(blockchain, &SwarmStored{Files: entries}, SwarmPayloadMax)

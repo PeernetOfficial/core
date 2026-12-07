@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PeernetOfficial/core/hashtree"
 	"github.com/PeernetOfficial/core/protocol"
 	"github.com/PeernetOfficial/core/warehouse"
 )
@@ -108,13 +109,107 @@ func testFile(t *testing.T, backend *Backend, size int) (hash []byte) {
 	return hash
 }
 
+// testFileRangesOf returns the file ranges of the first bytes of the files with the hashes, of the given size.
+func testFileRangesOf(size uint64, hashes ...[]byte) (files []protocol.FileRange) {
+	for _, hash := range hashes {
+		files = append(files, protocol.FileRange{Hash: hash, Offset: 0, Size: size})
+	}
+	return files
+}
+
+// testWholeFiles returns the file ranges of the whole files with the hashes.
+func testWholeFiles(hashes ...[]byte) (files []protocol.FileRange) {
+	return testFileRangesOf(math.MaxUint64, hashes...)
+}
+
+// testByteRanges returns byte ranges from pairs of an offset and a size.
+func testByteRanges(numbers ...uint64) (ranges []protocol.ByteRange) {
+	for n := 0; n < len(numbers); n += 2 {
+		ranges = append(ranges, protocol.ByteRange{Offset: numbers[n], Size: numbers[n+1]})
+	}
+	return ranges
+}
+
 // testFilesEqual compares file entries: an entry without byte ranges is equal whether it is nil or empty.
 func testFilesEqual(a, b [][]protocol.ByteRange) bool {
 	return slices.EqualFunc(a, b, func(x, y []protocol.ByteRange) bool { return slices.Equal(x, y) })
 }
 
+// TestByteRanges checks the bytes of byte ranges that lie within a byte range, and which byte ranges are a file entry of an answer to a file range.
+func TestByteRanges(t *testing.T) {
+	const max = math.MaxUint64
+
+	for _, test := range []struct{ offset, size, end uint64 }{{0, 0, 0}, {5, 0, 5}, {5, 10, 15}, {0, max, max}, {1, max - 1, max}, {1, max, max}, {max, 1, max}, {max, max, max}, {max - 5, 5, max}, {max - 5, 6, max}} {
+		if end := byteRangeEnd(test.offset, test.size); end != test.end {
+			t.Errorf("byte range of %d bytes from %d on ends at %d, expected %d", test.size, test.offset, end, test.end)
+		}
+	}
+
+	stored := testByteRanges(10, 10, 30, 10, 40, 5, 100, 1)
+
+	for _, test := range []struct {
+		name         string
+		ranges       []protocol.ByteRange
+		offset, size uint64
+		expected     []protocol.ByteRange
+	}{
+		{"whole file", stored, 0, max, stored},
+		{"exactly the byte ranges", stored, 10, 91, stored},
+		{"no byte range", nil, 0, max, nil},
+		{"size 0", stored, 10, 0, nil},
+		{"before the first byte range", stored, 0, 10, nil},
+		{"up to the first byte", stored, 0, 11, testByteRanges(10, 1)},
+		{"between byte ranges", stored, 20, 10, nil},
+		{"after the last byte range", stored, 101, max, nil},
+		{"last byte", stored, 100, max, testByteRanges(100, 1)},
+		{"within a byte range", stored, 12, 3, testByteRanges(12, 3)},
+		{"across byte ranges", stored, 15, 20, testByteRanges(15, 5, 30, 5)},
+		{"across byte ranges that touch", stored, 39, 2, testByteRanges(39, 1, 40, 1)},
+		{"from within a byte range to the end", stored, 44, max, testByteRanges(44, 1, 100, 1)},
+		{"end of a byte range", stored, 19, 1, testByteRanges(19, 1)},
+		{"behind the end of a byte range", stored, 20, 1, nil},
+		{"byte range up to the highest offset", testByteRanges(max-10, 10), max - 4, max, testByteRanges(max-4, 4)},
+		{"byte range beyond the highest offset", testByteRanges(max-10, 50), 0, max, testByteRanges(max-10, 10)},
+	} {
+		if within := byteRangesWithin(test.ranges, test.offset, test.size); !slices.Equal(within, test.expected) {
+			t.Errorf("%s: %v, expected %v", test.name, within, test.expected)
+		}
+	}
+
+	for _, test := range []struct {
+		name         string
+		ranges       []protocol.ByteRange
+		offset, size uint64
+		valid        bool
+	}{
+		{"no byte range", nil, 0, 0, true},
+		{"the file range", testByteRanges(10, 20), 10, 20, true},
+		{"within the file range", testByteRanges(11, 5, 20, 10), 10, 20, true},
+		{"byte ranges that touch", testByteRanges(11, 5, 16, 5), 10, 20, true},
+		{"first byte before the file range", testByteRanges(9, 5), 10, 20, false},
+		{"last byte after the file range", testByteRanges(25, 6), 10, 20, false},
+		{"after the file range", testByteRanges(30, 1), 10, 20, false},
+		{"second byte range after the file range", testByteRanges(10, 1, 29, 2), 10, 20, false},
+		{"byte range without a byte", testByteRanges(15, 0), 10, 20, false},
+		{"byte range without a byte after one", testByteRanges(10, 5, 15, 0), 10, 20, false},
+		{"descending order", testByteRanges(20, 5, 10, 5), 10, 20, false},
+		{"byte twice", testByteRanges(10, 5, 14, 5), 10, 20, false},
+		{"byte range twice", testByteRanges(10, 5, 10, 5), 10, 20, false},
+		{"file range without a byte", testByteRanges(10, 1), 10, 0, false},
+		{"whole file", testByteRanges(0, 5, max-1, 1), 0, max, true},
+		{"file range up to the highest offset", testByteRanges(max-3, 3), max - 5, max, true},
+		{"byte range beyond the highest offset", testByteRanges(max-3, 4), 0, max, false},
+		{"byte range that wraps into the file range", testByteRanges(max, 12), 10, 20, false},
+		{"byte range that wraps after one", testByteRanges(10, 1, max-1, 15), 10, max, false},
+	} {
+		if valid := byteRangesValid(test.ranges, protocol.FileRange{Offset: test.offset, Size: test.size}); valid != test.valid {
+			t.Errorf("%s: valid %t, expected %t", test.name, valid, test.valid)
+		}
+	}
+}
+
 // TestSwarmStored checks what a peer answers to a request for stored data: the version it stores, the blocks of the requested block ranges that it stores,
-// in the order of the request, and for each file hash the byte ranges of the file that it stores. It has no answer if it stores no block of the blockchain and no data of the files.
+// in the order of the request, and for each file range the byte ranges that it stores within it. It has no answer if it stores no block of the blockchain and no data of the files.
 func TestSwarmStored(t *testing.T) {
 	backend := testListingBackend(t, 6)
 	self := backend.peerPublicKey
@@ -128,11 +223,25 @@ func TestSwarmStored(t *testing.T) {
 
 	whole := func(size uint64) []protocol.ByteRange { return []protocol.ByteRange{{Offset: 0, Size: size}} }
 
+	// A file of which the peer stores the first and the third fragment.
+	const fragment = hashtree.FragmentSize
+	fragments := make([]byte, 3*fragment+10)
+	rand.Read(fragments)
+	file3 := testFragments(t, backend.UserWarehouse, fragments, 0, 2)
+
+	// ranges returns file ranges from an offset and a size for each of the hashes.
+	ranges := func(hashes [][]byte, numbers ...uint64) (files []protocol.FileRange) {
+		for n, hash := range hashes {
+			files = append(files, protocol.FileRange{Hash: hash, Offset: numbers[2*n], Size: numbers[2*n+1]})
+		}
+		return files
+	}
+
 	for _, test := range []struct {
 		name      string
 		key       ed25519.PublicKey
 		blocks    []protocol.BlockRange
-		files     [][]byte
+		files     []protocol.FileRange
 		available bool
 		expected  []protocol.BlockRange
 		entries   [][]protocol.ByteRange
@@ -143,13 +252,19 @@ func TestSwarmStored(t *testing.T) {
 		{"blocks above the height", self, testRanges(6, 5, math.MaxUint64, 1), nil, true, nil, nil},
 		{"count of 0", self, testRanges(2, 0), nil, true, nil, nil},
 		{"nothing requested", self, nil, nil, true, nil, nil},
-		{"files", self, nil, [][]byte{file1, unknown, file2, empty, file1}, true, nil, [][]protocol.ByteRange{whole(700), nil, whole(1), nil, whole(700)}},
-		{"blocks and files", self, testRanges(5, 5), [][]byte{unknown, file2}, true, testRanges(5, 1), [][]protocol.ByteRange{nil, whole(1)}},
-		{"file hash of 31 bytes", self, nil, [][]byte{file1[:31]}, true, nil, [][]protocol.ByteRange{nil}},
+		{"files", self, nil, testWholeFiles(file1, unknown, file2, empty, file1), true, nil, [][]protocol.ByteRange{whole(700), nil, whole(1), nil, whole(700)}},
+		{"blocks and files", self, testRanges(5, 5), testWholeFiles(unknown, file2), true, testRanges(5, 1), [][]protocol.ByteRange{nil, whole(1)}},
+		{"file hash of 31 bytes", self, nil, testWholeFiles(file1[:31]), true, nil, [][]protocol.ByteRange{nil}},
+		{"byte ranges of a file", self, nil, ranges([][]byte{file1, file1, file1, file1, file1}, 0, 700, 100, 50, 699, 1, 650, math.MaxUint64, 0, 701), true, nil, [][]protocol.ByteRange{whole(700), testByteRanges(100, 50), testByteRanges(699, 1), testByteRanges(650, 50), whole(700)}},
+		{"byte ranges after the end of a file", self, nil, ranges([][]byte{file1, file1, file2}, 700, 10, math.MaxUint64, math.MaxUint64, 1, 1), true, nil, [][]protocol.ByteRange{nil, nil, nil}},
+		{"byte range of no byte", self, nil, ranges([][]byte{file1, file2}, 0, 0, 0, 1), true, nil, [][]protocol.ByteRange{nil, whole(1)}},
+		{"file with fragments", self, nil, testWholeFiles(file3), true, nil, [][]protocol.ByteRange{testByteRanges(0, fragment, 2*fragment, fragment)}},
+		{"file with fragments, byte ranges", self, nil, ranges([][]byte{file3, file3, file3, file3}, fragment-5, fragment+10, fragment, fragment, 2*fragment+7, math.MaxUint64, 3*fragment, 10), true, nil, [][]protocol.ByteRange{testByteRanges(fragment-5, 5, 2*fragment, 5), nil, testByteRanges(2*fragment+7, fragment-7), nil}},
+		{"other blockchain, byte range that is not stored of a file", other, nil, ranges([][]byte{file3, file1}, fragment, fragment, 700, 1), true, nil, [][]protocol.ByteRange{nil, nil}},
 		{"other blockchain, blocks", other, testRanges(0, 10), nil, false, nil, nil},
 		{"other blockchain, nothing requested", other, nil, nil, false, nil, nil},
-		{"other blockchain, files not stored", other, testRanges(0, 10), [][]byte{unknown, empty}, false, nil, [][]protocol.ByteRange{nil, nil}},
-		{"other blockchain, file stored", other, testRanges(0, 10), [][]byte{unknown, file1}, true, nil, [][]protocol.ByteRange{nil, whole(700)}},
+		{"other blockchain, files not stored", other, testRanges(0, 10), testWholeFiles(unknown, empty), false, nil, [][]protocol.ByteRange{nil, nil}},
+		{"other blockchain, file stored", other, testRanges(0, 10), testWholeFiles(unknown, file1), true, nil, [][]protocol.ByteRange{nil, whole(700)}},
 	} {
 		stored, available := backend.swarmStored(test.key, test.blocks, test.files)
 
@@ -175,7 +290,7 @@ func TestSwarmStored(t *testing.T) {
 
 	// Without a warehouse no file is stored.
 	backend.UserWarehouse = nil
-	if stored, available := backend.swarmStored(other, nil, [][]byte{file1}); available || !testFilesEqual(stored.Files, [][]protocol.ByteRange{nil}) {
+	if stored, available := backend.swarmStored(other, nil, testWholeFiles(file1)); available || !testFilesEqual(stored.Files, [][]protocol.ByteRange{nil}) {
 		t.Errorf("no warehouse: available %t with the files %v", available, stored.Files)
 	}
 }
@@ -207,7 +322,7 @@ func TestSwarmRequestStoredLive(t *testing.T) {
 	}
 
 	// request sends the request and checks the packets: one request and one answer with the control expected, the same sequence, and a size within a packet of 1232 bytes.
-	request := func(name string, key ed25519.PublicKey, blocks []protocol.BlockRange, files [][]byte, control uint8) (version uint64, blocksStored []protocol.BlockRange, filesStored [][]protocol.ByteRange, err error) {
+	request := func(name string, key ed25519.PublicKey, blocks []protocol.BlockRange, files []protocol.FileRange, control uint8) (version uint64, blocksStored []protocol.BlockRange, filesStored [][]protocol.ByteRange, err error) {
 		t.Helper()
 
 		mutex.Lock()
@@ -237,7 +352,7 @@ func TestSwarmRequestStoredLive(t *testing.T) {
 		return version, blocksStored, filesStored, err
 	}
 
-	version, blocks, files, err := request("blocks and files", backendB.peerPublicKey, testRanges(3, 100, 0, 1), [][]byte{unknown, file}, protocol.SwarmControlStored)
+	version, blocks, files, err := request("blocks and files", backendB.peerPublicKey, testRanges(3, 100, 0, 1), testWholeFiles(unknown, file), protocol.SwarmControlStored)
 	if err != nil {
 		t.Fatalf("blocks and files: %v", err)
 	}
@@ -246,13 +361,13 @@ func TestSwarmRequestStoredLive(t *testing.T) {
 	}
 
 	// A blockchain the peer stores no block of: the answer states the file it stores.
-	version, blocks, files, err = request("other blockchain, file stored", other, testRanges(0, 5), [][]byte{file}, protocol.SwarmControlStored)
+	version, blocks, files, err = request("other blockchain, file stored", other, testRanges(0, 5), testWholeFiles(file), protocol.SwarmControlStored)
 	if err != nil || version != 0 || len(blocks) != 0 || !testFilesEqual(files, [][]protocol.ByteRange{{{Offset: 0, Size: 3000}}}) {
 		t.Fatalf("other blockchain, file stored: version %d, blocks %v, files %v: %v", version, blocks, files, err)
 	}
 
 	// No data of the blockchain: Not available.
-	if _, blocks, files, err = request("other blockchain", other, testRanges(0, 5), [][]byte{unknown}, protocol.SwarmControlNotAvailable); err != ErrSwarmNotAvailable || blocks != nil || files != nil {
+	if _, blocks, files, err = request("other blockchain", other, testRanges(0, 5), testWholeFiles(unknown), protocol.SwarmControlNotAvailable); err != ErrSwarmNotAvailable || blocks != nil || files != nil {
 		t.Fatalf("other blockchain: %v with blocks %v and files %v, expected %v", err, blocks, files, ErrSwarmNotAvailable)
 	}
 
@@ -318,8 +433,8 @@ func (model *testSwarmModel) answer(key ed25519.PublicKey, request *protocol.Mes
 	for _, target := range request.RequestBlocks {
 		stored.Blocks = append(stored.Blocks, blockRangesStored(target, model.blocks)...)
 	}
-	for _, hash := range request.RequestFiles {
-		stored.Files = append(stored.Files, model.files[string(hash)])
+	for _, file := range request.RequestFiles {
+		stored.Files = append(stored.Files, byteRangesWithin(model.files[string(file.Hash)], file.Offset, file.Size))
 	}
 
 	payload, _, _, _ = protocol.EncodeSwarmStored(key, stored, payloadMax)
@@ -372,7 +487,7 @@ func TestSwarmRequestStoredMore(t *testing.T) {
 		var err error
 
 		testWait(t, name, 30*time.Second, func() {
-			version, blocksStored, filesStored, err = server.peer.SwarmRequestStored(key, blocks, hashes)
+			version, blocksStored, filesStored, err = server.peer.SwarmRequestStored(key, blocks, testWholeFiles(hashes...))
 		})
 
 		if err != nil {
@@ -406,23 +521,57 @@ func TestSwarmRequestStoredMore(t *testing.T) {
 		}
 	}
 
-	// 300 files: a request names 35 file hashes, and an answer lists the entries that fit into its 1120 bytes: 2 bytes each, and 48 bytes for the three byte ranges
-	// of a file that is stored. Each further request starts at the first file without an entry.
+	// 300 files: a request names 23 file ranges, and an answer lists the entries that fit into its 1120 bytes: 2 bytes each, and 48 bytes for the three byte ranges
+	// of a file that is stored. A file entry that does not fit is cut. Each further request starts behind the last byte range of the last file entry, or at the first file without an entry.
 	count := run("files", nil, files, nil, entries)
 	position := 0
 	for n, request := range server.requests {
-		named := min(35, 300-position)
-		if len(request.RequestFiles) != named || !bytes.Equal(request.RequestFiles[0], files[position]) || len(request.RequestBlocks) != 0 {
-			t.Fatalf("files: request %d names %d files, expected %d from file %d on", n, len(request.RequestFiles), named, position)
+		// position is the first file without a complete entry. The request names it from behind the byte ranges that the answer before listed of it.
+		first := request.RequestFiles[0]
+		if len(request.RequestFiles) != min(23, 300-position) || !bytes.Equal(first.Hash, files[position]) || len(request.RequestBlocks) != 0 {
+			t.Fatalf("files: request %d names %d files, expected %d from file %d on", n, len(request.RequestFiles), min(23, 300-position), position)
 		}
 
 		space := protocol.SwarmPayloadMax - 44
-		for end := position + named; position < end && space >= 2+len(entries[position])*16; position++ {
-			space -= 2 + len(entries[position])*16
+		for named := 0; named < len(request.RequestFiles); named++ {
+			entry := byteRangesWithin(entries[position], request.RequestFiles[named].Offset, request.RequestFiles[named].Size)
+			if size := 2 + len(entry)*16; size <= space {
+				space -= size
+				position++
+				continue
+			}
+
+			// The entry is cut if a byte range of it fits. The file is then named again, from behind the last byte range listed.
+			if listed := (space - 2) / 16; listed >= 1 {
+				if next := server.requests[n+1].RequestFiles[0]; !bytes.Equal(next.Hash, files[position]) || next.Offset != entry[listed-1].Offset+entry[listed-1].Size || next.Size != math.MaxUint64-next.Offset {
+					t.Fatalf("files: request %d names file %d from %d on, expected from behind the byte range %v", n+1, position, next.Offset, entry[listed-1])
+				}
+			}
+			break
 		}
 	}
-	if position != 300 || count < 300/35 {
+	if position != 300 || count < 300/23 {
 		t.Errorf("files: the %d requests end at file %d, expected 300", count, position)
+	}
+
+	// A file of 500 byte ranges and a file of three: an answer lists 69 byte ranges, so the eighth answer lists the last 17 and the entry of the other file.
+	// Each further request names the file from behind the last byte range of the answer before.
+	big := testHashesCore(1)[0]
+	for n := uint64(0); n < 500; n++ {
+		model.files[string(big)] = append(model.files[string(big)], protocol.ByteRange{Offset: n * 100, Size: 60})
+	}
+
+	if count := run("file of 500 byte ranges", nil, [][]byte{big, files[0]}, nil, [][]protocol.ByteRange{model.files[string(big)], entries[0]}); count != 8 {
+		t.Errorf("file of 500 byte ranges: %d requests, expected 8", count)
+	}
+	for n, request := range server.requests {
+		offset := uint64(n) * 69 * 100
+		if n > 0 {
+			offset -= 40
+		}
+		if len(request.RequestFiles) != 2 || !bytes.Equal(request.RequestFiles[0].Hash, big) || request.RequestFiles[0].Offset != offset || request.RequestFiles[0].Size != math.MaxUint64-offset || !bytes.Equal(request.RequestFiles[1].Hash, files[0]) {
+			t.Errorf("file of 500 byte ranges: request %d names %d files, the first from %d on, expected from %d on", n, len(request.RequestFiles), request.RequestFiles[0].Offset, offset)
+		}
 	}
 
 	// 200 block ranges of 4 blocks, 10 blocks apart, in descending order with every range twice, and the files. The first requests name 70 block ranges in ascending order.
@@ -440,7 +589,7 @@ func TestSwarmRequestStoredMore(t *testing.T) {
 		t.Errorf("block ranges and files: the first request names %d block ranges and %d files, from %v to %v", len(first.RequestBlocks), len(first.RequestFiles), first.RequestBlocks[0], first.RequestBlocks[len(first.RequestBlocks)-1])
 	}
 	for n, request := range server.requests {
-		if protocol.PacketLengthMin+35+len(request.RequestBlocks)*16+len(request.RequestFiles)*32 > 1232 {
+		if protocol.PacketLengthMin+35+len(request.RequestBlocks)*16+len(request.RequestFiles)*48 > 1232 {
 			t.Errorf("block ranges and files: request %d exceeds a packet of 1232 bytes", n)
 		}
 	}
@@ -449,10 +598,11 @@ func TestSwarmRequestStoredMore(t *testing.T) {
 	payloadMax = protocol.SwarmPayloadMaxRelay
 	run("block ranges and files, smaller answers", blocks, files, expectedBlocks, entries)
 
-	// Answers with room for three block ranges, or for one file entry with three byte ranges.
+	// Answers with room for three block ranges, or for one file entry with three byte ranges. The entries of the 4 files take 3 answers:
+	// the three byte ranges of the first file; no further one of it, none of the second file and two byte ranges of the third; its last byte range and none of the fourth file.
 	payloadMax = 44 + 3*16 + 2
-	if count := run("answers of three block ranges", testRanges(0, 100, 5000, 3), files[:4], slices.Concat(model.blocks[:50], testRanges(5000, 3)), entries[:4]); count != 17+4 {
-		t.Errorf("answers of three block ranges: %d requests, expected 17 for the 51 block ranges and 4 for the files", count)
+	if count := run("answers of three block ranges", testRanges(0, 100, 5000, 3), files[:4], slices.Concat(model.blocks[:50], testRanges(5000, 3)), entries[:4]); count != 17+3 {
+		t.Errorf("answers of three block ranges: %d requests, expected 17 for the 51 block ranges and 3 for the files", count)
 	}
 }
 
@@ -468,7 +618,9 @@ func TestSwarmRequestStoredAnswers(t *testing.T) {
 	swarmRequestTimeout = 300 * time.Millisecond
 	t.Cleanup(func() { swarmRequestTimeout = previous })
 
-	files := testHashesCore(3)
+	// The request names the first 10 bytes of three files.
+	hashes := testHashesCore(3)
+	files := testFileRangesOf(10, hashes...)
 	whole := []protocol.ByteRange{{Offset: 0, Size: 10}}
 
 	// stored returns the payload of an answer.
@@ -560,7 +712,7 @@ func TestSwarmRequestStoredAnswers(t *testing.T) {
 	if len(server.requests) != 3 || !slices.Equal(server.requests[1].RequestBlocks, testRanges(12, 8, 30, 10)) || len(server.requests[1].RequestFiles) != 3 {
 		t.Fatalf("three answers: the second request names the blocks %v and %d files", server.requests[1].RequestBlocks, len(server.requests[1].RequestFiles))
 	}
-	if len(server.requests[2].RequestBlocks) != 0 || len(server.requests[2].RequestFiles) != 2 || !bytes.Equal(server.requests[2].RequestFiles[0], files[1]) {
+	if len(server.requests[2].RequestBlocks) != 0 || len(server.requests[2].RequestFiles) != 2 || !bytes.Equal(server.requests[2].RequestFiles[0].Hash, hashes[1]) {
 		t.Fatalf("three answers: the third request names the blocks %v and %d files", server.requests[2].RequestBlocks, len(server.requests[2].RequestFiles))
 	}
 
@@ -608,8 +760,169 @@ func TestSwarmRequestStoredAnswers(t *testing.T) {
 	if _, _, _, err := unconnected.SwarmRequestStored(key, requested, nil); err == nil || err == ErrSwarmNoAnswer {
 		t.Errorf("peer without a connection: %v", err)
 	}
-	if _, _, _, err := server.peer.SwarmRequestStored(key, nil, [][]byte{files[0][:31]}); err == nil {
+	if _, _, _, err := server.peer.SwarmRequestStored(key, nil, testWholeFiles(hashes[0][:31])); err == nil {
 		t.Errorf("file hash of 31 bytes: no error")
+	}
+}
+
+// TestSwarmRequestStoredFiles checks the file entries of the answers to a request for stored data. Each file entry lists byte ranges within its file range, in ascending order; another answer is an error.
+// An answer with MORE is complete, in its last file entry, up to the end of the last byte range: the next request names the remainder of that file range first, and the byte ranges of its answer
+// are returned in the same entry. A last file entry without byte ranges, and one whose last byte range ends with the file range, is complete.
+func TestSwarmRequestStoredFiles(t *testing.T) {
+	backend, network := testBackendLoopback(t)
+	server := testSwarmServerNew(t, backend, network)
+	key, _, _ := ed25519.GenerateKey(rand.Reader)
+
+	previous := swarmRequestTimeout
+	swarmRequestTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { swarmRequestTimeout = previous })
+
+	// The request names the bytes 100 to 199 of the first file, the whole second file, and the bytes from 50 on of the third file.
+	const max = math.MaxUint64
+	hashes := testHashesCore(3)
+	files := []protocol.FileRange{{Hash: hashes[0], Offset: 100, Size: 100}, {Hash: hashes[1], Offset: 0, Size: max}, {Hash: hashes[2], Offset: 50, Size: max}}
+
+	// stored returns the payload of an answer with the file entries.
+	stored := func(more bool, entries ...[]protocol.ByteRange) []byte {
+		payload, _, _, err := protocol.EncodeSwarmStored(key, &protocol.SwarmStored{Version: 1, More: more, Files: entries}, protocol.SwarmPayloadMax)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return payload
+	}
+	// file returns a file range of the file with the number.
+	file := func(number int, offset, size uint64) protocol.FileRange {
+		return protocol.FileRange{Hash: hashes[number], Offset: offset, Size: size}
+	}
+	r := testByteRanges
+
+	for _, test := range []struct {
+		name     string
+		answers  [][]byte               // The answer to each request. A request above the last one is not answered.
+		expected error                  // The error that the request returns
+		requests [][]protocol.FileRange // The file ranges that each request names
+		entries  [][]protocol.ByteRange // The file entries returned
+	}{
+		{"complete", [][]byte{stored(false, r(100, 10, 150, 50), nil, r(50, 1, max-1, 1))}, nil, [][]protocol.FileRange{files}, [][]protocol.ByteRange{r(100, 10, 150, 50), nil, r(50, 1, max-1, 1)}},
+		{"byte range before the file range", [][]byte{stored(false, r(99, 2), nil, nil)}, ErrSwarmAnswer, [][]protocol.FileRange{files}, nil},
+		{"byte range after the file range", [][]byte{stored(false, r(199, 2), nil, nil)}, ErrSwarmAnswer, [][]protocol.FileRange{files}, nil},
+		{"byte range before the file range, third file", [][]byte{stored(false, nil, nil, r(49, 1))}, ErrSwarmAnswer, [][]protocol.FileRange{files}, nil},
+		{"byte range beyond the highest offset", [][]byte{stored(false, nil, r(max-1, 2), nil)}, ErrSwarmAnswer, [][]protocol.FileRange{files}, nil},
+		{"byte range without a byte", [][]byte{stored(false, nil, r(5, 0), nil)}, ErrSwarmAnswer, [][]protocol.FileRange{files}, nil},
+		{"byte ranges in descending order", [][]byte{stored(false, nil, r(20, 5, 10, 5), nil)}, ErrSwarmAnswer, [][]protocol.FileRange{files}, nil},
+		{"byte twice", [][]byte{stored(false, nil, r(10, 5, 14, 5), nil)}, ErrSwarmAnswer, [][]protocol.FileRange{files}, nil},
+		{"byte range that is not valid, with MORE", [][]byte{stored(true, r(99, 2))}, ErrSwarmAnswer, [][]protocol.FileRange{files}, nil},
+
+		{"MORE within the first file", [][]byte{stored(true, r(100, 10, 120, 5)), stored(false, r(150, 50), r(7, 1), nil)}, nil,
+			[][]protocol.FileRange{files, {file(0, 125, 75), files[1], files[2]}}, [][]protocol.ByteRange{r(100, 10, 120, 5, 150, 50), r(7, 1), nil}},
+		{"MORE within the first file, nothing more of it", [][]byte{stored(true, r(100, 10)), stored(false, nil, r(7, 1), nil)}, nil,
+			[][]protocol.FileRange{files, {file(0, 110, 90), files[1], files[2]}}, [][]protocol.ByteRange{r(100, 10), r(7, 1), nil}},
+		{"MORE at the end of the first file range", [][]byte{stored(true, r(100, 10, 190, 10)), stored(false, r(7, 1), nil)}, nil,
+			[][]protocol.FileRange{files, {files[1], files[2]}}, [][]protocol.ByteRange{r(100, 10, 190, 10), r(7, 1), nil}},
+		{"MORE after a file entry without byte ranges", [][]byte{stored(true, r(100, 10), nil), stored(false, r(60, 1))}, nil,
+			[][]protocol.FileRange{files, {files[2]}}, [][]protocol.ByteRange{r(100, 10), nil, r(60, 1)}},
+		{"MORE within the second file", [][]byte{stored(true, nil, r(0, 5, 10, 5)), stored(false, r(20, 1), r(50, 1))}, nil,
+			[][]protocol.FileRange{files, {file(1, 15, max-15), files[2]}}, [][]protocol.ByteRange{nil, r(0, 5, 10, 5, 20, 1), r(50, 1)}},
+		{"MORE within the last file", [][]byte{stored(true, nil, nil, r(50, 10)), stored(false, r(60, 5))}, nil,
+			[][]protocol.FileRange{files, {file(2, 60, max-60)}}, [][]protocol.ByteRange{nil, nil, r(50, 10, 60, 5)}},
+		{"MORE at the end of the last file range", [][]byte{stored(true, nil, nil, r(max-1, 1))}, nil,
+			[][]protocol.FileRange{files}, [][]protocol.ByteRange{nil, nil, r(max-1, 1)}},
+		{"MORE after the last file entry without byte ranges", [][]byte{stored(true, r(100, 1), nil, nil)}, nil,
+			[][]protocol.FileRange{files}, [][]protocol.ByteRange{r(100, 1), nil, nil}},
+		{"MORE three times within a file", [][]byte{stored(true, r(100, 10)), stored(true, r(120, 10)), stored(true, r(130, 10)), stored(false, nil, nil, nil)}, nil,
+			[][]protocol.FileRange{files, {file(0, 110, 90), files[1], files[2]}, {file(0, 130, 70), files[1], files[2]}, {file(0, 140, 60), files[1], files[2]}}, [][]protocol.ByteRange{r(100, 10, 120, 10, 130, 10), nil, nil}},
+		{"MORE within a file, then within the next", [][]byte{stored(true, r(100, 10)), stored(true, r(150, 1), r(3, 3)), stored(false, nil, r(50, 5))}, nil,
+			[][]protocol.FileRange{files, {file(0, 110, 90), files[1], files[2]}, {file(1, 6, max-6), files[2]}}, [][]protocol.ByteRange{r(100, 10, 150, 1), r(3, 3), r(50, 5)}},
+		{"MORE within a file, then MORE after nothing more of it", [][]byte{stored(true, r(100, 10)), stored(true, nil), stored(false, r(7, 1), nil)}, nil,
+			[][]protocol.FileRange{files, {file(0, 110, 90), files[1], files[2]}, {files[1], files[2]}}, [][]protocol.ByteRange{r(100, 10), r(7, 1), nil}},
+		{"MORE within a file, then MORE at the end of its file range", [][]byte{stored(true, r(100, 10)), stored(true, r(190, 10)), stored(false, r(7, 1), nil)}, nil,
+			[][]protocol.FileRange{files, {file(0, 110, 90), files[1], files[2]}, {files[1], files[2]}}, [][]protocol.ByteRange{r(100, 10, 190, 10), r(7, 1), nil}},
+		{"MORE within a file, then a byte range of the first answer", [][]byte{stored(true, r(100, 10)), stored(false, r(109, 5), nil, nil)}, ErrSwarmAnswer,
+			[][]protocol.FileRange{files, {file(0, 110, 90), files[1], files[2]}}, nil},
+		{"MORE within a file, then no answer", [][]byte{stored(true, r(100, 10))}, ErrSwarmNoAnswer,
+			[][]protocol.FileRange{files, {file(0, 110, 90), files[1], files[2]}}, nil},
+		{"MORE within a file, then one file entry less", [][]byte{stored(true, r(100, 10)), stored(false, nil, nil)}, ErrSwarmAnswer,
+			[][]protocol.FileRange{files, {file(0, 110, 90), files[1], files[2]}}, nil},
+	} {
+		server.answer = func(number int, request *protocol.MessageSwarm) []byte {
+			if number < len(test.answers) {
+				return test.answers[number]
+			}
+			return nil
+		}
+
+		server.Lock()
+		server.requests = nil
+		server.Unlock()
+
+		var err error
+		var filesStored [][]protocol.ByteRange
+		testWait(t, test.name, 10*time.Second, func() {
+			_, _, filesStored, err = server.peer.SwarmRequestStored(key, nil, files)
+		})
+
+		if err != test.expected {
+			t.Errorf("%s: %v, expected %v", test.name, err, test.expected)
+		}
+		if !testFilesEqual(filesStored, test.entries) {
+			t.Errorf("%s: file entries %v, expected %v", test.name, filesStored, test.entries)
+		}
+
+		server.Lock()
+		if len(server.requests) != len(test.requests) {
+			t.Errorf("%s: %d requests, expected %d", test.name, len(server.requests), len(test.requests))
+		}
+		for n, request := range server.requests {
+			if n < len(test.requests) && !slices.EqualFunc(request.RequestFiles, test.requests[n], func(x, y protocol.FileRange) bool {
+				return bytes.Equal(x.Hash, y.Hash) && x.Offset == y.Offset && x.Size == y.Size
+			}) {
+				t.Errorf("%s: request %d names the file ranges %v, expected %v", test.name, n, request.RequestFiles, test.requests[n])
+			}
+		}
+		server.Unlock()
+	}
+
+	// The file ranges of the caller are not changed.
+	if files[0].Offset != 100 || files[0].Size != 100 || files[1].Offset != 0 || files[2].Offset != 50 {
+		t.Errorf("the file ranges of the caller changed: %v", files)
+	}
+
+	// 30 file ranges, of which a request names 23. The first answer sets MORE within the first file; the second one lists the remainder of it and the 22 files after it, without MORE.
+	// The third request names the 7 files that did not fit, and each of its file entries is one of its own.
+	many := testFileRangesOf(1000, testHashesCore(30)...)
+	one := func(count int) (entries [][]protocol.ByteRange) {
+		for n := 0; n < count; n++ {
+			entries = append(entries, r(uint64(n), 1))
+		}
+		return entries
+	}
+
+	server.answer = func(number int, request *protocol.MessageSwarm) []byte {
+		switch number {
+		case 0:
+			return stored(true, r(500, 10))
+		case 1:
+			return stored(false, append([][]protocol.ByteRange{r(900, 1)}, one(22)...)...)
+		default:
+			return stored(false, one(len(request.RequestFiles))...)
+		}
+	}
+	server.Lock()
+	server.requests = nil
+	server.Unlock()
+
+	_, _, filesStored, err := server.peer.SwarmRequestStored(key, nil, many)
+	if err != nil || !testFilesEqual(filesStored, slices.Concat([][]protocol.ByteRange{r(500, 10, 900, 1)}, one(22), one(7))) {
+		t.Fatalf("30 file ranges: %d file entries: %v", len(filesStored), err)
+	}
+
+	server.Lock()
+	defer server.Unlock()
+	if len(server.requests) != 3 || len(server.requests[0].RequestFiles) != 23 || len(server.requests[1].RequestFiles) != 23 || len(server.requests[2].RequestFiles) != 7 {
+		t.Fatalf("30 file ranges: %d requests", len(server.requests))
+	}
+	if second, third := server.requests[1].RequestFiles, server.requests[2].RequestFiles; !bytes.Equal(second[0].Hash, many[0].Hash) || second[0].Offset != 510 || second[0].Size != 490 || !bytes.Equal(second[22].Hash, many[22].Hash) || !bytes.Equal(third[0].Hash, many[23].Hash) || third[0].Offset != 0 || third[0].Size != 1000 {
+		t.Errorf("30 file ranges: the second request names the first file from %d on, the third one %d files from %x on", second[0].Offset, len(third), third[0].Hash)
 	}
 }
 

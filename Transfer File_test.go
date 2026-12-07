@@ -515,7 +515,7 @@ func TestFileTransferFragments(t *testing.T) {
 	}
 
 	// What B answers to a request for stored data: the two fragments.
-	if _, _, files, err := network.peerB.SwarmRequestStored(network.backendB.peerPublicKey, nil, [][]byte{hash, network.hash}); err != nil || !testFilesEqual(files, [][]protocol.ByteRange{{{Offset: fragment, Size: fragment}, {Offset: 3 * fragment, Size: fragment}}, {{Offset: 0, Size: 1000}}}) {
+	if _, _, files, err := network.peerB.SwarmRequestStored(network.backendB.peerPublicKey, nil, testWholeFiles(hash, network.hash)); err != nil || !testFilesEqual(files, [][]protocol.ByteRange{{{Offset: fragment, Size: fragment}, {Offset: 3 * fragment, Size: fragment}}, {{Offset: 0, Size: 1000}}}) {
 		t.Fatalf("request for stored data: files %v: %v", files, err)
 	}
 

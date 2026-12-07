@@ -443,7 +443,7 @@ func TestRelaySwarmStored(t *testing.T) {
 	var err error
 
 	testWait(t, "blocks and file", 30*time.Second, func() {
-		version, blocksStored, filesStored, err = net.peerB.SwarmRequestStored(net.backendB.peerPublicKey, blocks, [][]byte{file})
+		version, blocksStored, filesStored, err = net.peerB.SwarmRequestStored(net.backendB.peerPublicKey, blocks, testWholeFiles(file))
 	})
 	if err != nil {
 		t.Fatalf("blocks and file: %v", err)
