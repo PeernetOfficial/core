@@ -371,7 +371,7 @@ func TestBlockchainCacheReasons(t *testing.T) {
 	cache.Store.FilterBlockchainDelete = func(multi *blockchain.MultiStore, header *blockchain.MultiBlockchainHeader) { deleted++ }
 
 	// The last block of the owner holds a file.
-	file := blockchain.BlockRecordFile{Hash: protocol.HashData([]byte("test")), MerkleRootHash: protocol.HashData([]byte("test")), ID: uuid.New(), Size: 4, Tags: []blockchain.BlockRecordFileTag{blockchain.TagFromText(blockchain.TagName, "cachereasons.txt")}}
+	file := blockchain.BlockRecordFile{Hash: protocol.HashData([]byte("test")), ID: uuid.New(), Size: 4, Tags: []blockchain.BlockRecordFileTag{blockchain.TagFromText(blockchain.TagName, "cachereasons.txt")}}
 	if _, _, status := owner.UserBlockchain.AddFiles([]blockchain.BlockRecordFile{file}); status != blockchain.StatusOK {
 		t.Fatalf("adding the file: status %d", status)
 	}
@@ -917,7 +917,7 @@ func TestBlockchainCacheStoreBlock(t *testing.T) {
 	publicKey := owner.peerPublicKey
 
 	// Block 3 of the owner holds a file. Blocks 4 and 5 follow it.
-	file := blockchain.BlockRecordFile{Hash: protocol.HashData([]byte("test")), MerkleRootHash: protocol.HashData([]byte("test")), ID: uuid.New(), Size: 4, Tags: []blockchain.BlockRecordFileTag{blockchain.TagFromText(blockchain.TagName, "storeblock.txt")}}
+	file := blockchain.BlockRecordFile{Hash: protocol.HashData([]byte("test")), ID: uuid.New(), Size: 4, Tags: []blockchain.BlockRecordFileTag{blockchain.TagFromText(blockchain.TagName, "storeblock.txt")}}
 	if _, _, status := owner.UserBlockchain.AddFiles([]blockchain.BlockRecordFile{file}); status != blockchain.StatusOK {
 		t.Fatalf("adding the file: status %d", status)
 	}

@@ -19,11 +19,10 @@ import (
 	"github.com/PeernetOfficial/core/protocol"
 )
 
-// testFileRecord returns a file record with random hashes and the tags.
+// testFileRecord returns a file record with a random hash and the tags.
 func testFileRecord(tags ...BlockRecordFileTag) (file BlockRecordFile) {
-	file = BlockRecordFile{Hash: make([]byte, protocol.HashSize), MerkleRootHash: make([]byte, protocol.HashSize), ID: uuid.New(), FragmentSize: 65536, Type: 1, Format: 10, Size: mathrand.Uint64(), Tags: tags}
+	file = BlockRecordFile{Hash: make([]byte, protocol.HashSize), ID: uuid.New(), Type: 1, Format: 10, Size: mathrand.Uint64(), Tags: tags}
 	rand.Read(file.Hash)
-	rand.Read(file.MerkleRootHash)
 
 	return file
 }
@@ -39,7 +38,7 @@ func testFileRecordsEqual(t *testing.T, decoded, expected []BlockRecordFile) {
 	for n := range expected {
 		d, e := decoded[n], expected[n]
 
-		if !bytes.Equal(d.Hash, e.Hash) || d.ID != e.ID || !bytes.Equal(d.MerkleRootHash, e.MerkleRootHash) || d.FragmentSize != e.FragmentSize || d.Type != e.Type || d.Format != e.Format || d.Size != e.Size {
+		if !bytes.Equal(d.Hash, e.Hash) || d.ID != e.ID || d.Type != e.Type || d.Format != e.Format || d.Size != e.Size {
 			t.Errorf("file record %d: the decoded fields differ from the encoded ones", n)
 		}
 
@@ -152,8 +151,6 @@ func testTagRaw(tagType uint16, data []byte) (raw []byte) {
 func testFileRecordRaw(file BlockRecordFile, countTags uint16, tagsRaw ...[]byte) (raw []byte) {
 	raw = append(raw, file.Hash...)
 	raw = append(raw, file.ID[:]...)
-	raw = append(raw, file.MerkleRootHash...)
-	raw = binary.LittleEndian.AppendUint64(raw, file.FragmentSize)
 	raw = append(raw, file.Type)
 	raw = binary.LittleEndian.AppendUint16(raw, file.Format)
 	raw = binary.LittleEndian.AppendUint64(raw, file.Size)
@@ -182,7 +179,7 @@ func TestFileRecordLayout(t *testing.T) {
 		testTagRaw(1000, unknown),
 		testTagRaw(1001, nil))
 
-	if len(expected) != 101+6*4+14+20+23+8+len(unknown) {
+	if len(expected) != 61+6*4+14+20+23+8+len(unknown) {
 		t.Fatalf("the expected record is %d bytes", len(expected))
 	}
 
