@@ -21,8 +21,8 @@ import (
 // swarmRequestTimeout is the time to wait for the answer to a request for stored data.
 var swarmRequestTimeout = 10 * time.Second
 
-// swarmRequestsMax is the highest count of requests that SwarmRequestStored sends to learn what a peer stores of one list of block ranges and file hashes.
-// A further request is sent while the answer sets MORE; an answer of one packet lists at most 70 block ranges or 62 files.
+// swarmRequestsMax is the highest count of requests that SwarmRequestStored sends to learn what a peer stores of one list of block ranges and file ranges.
+// A further request is sent while the answer sets MORE; an answer of one packet lists at most 70 block ranges, 62 files, or 69 byte ranges of one file.
 const swarmRequestsMax = 256
 
 // Errors of a request for stored data.
@@ -34,7 +34,7 @@ var (
 	ErrSwarmRequests     = errors.New("swarm: the answers are not complete after the max count of requests")
 )
 
-// storedFile returns the size of the file and the byte ranges of it that the peer stores in the warehouse, in ascending order: the whole file, or parts of it.
+// storedFile returns the size of the file and the byte ranges of it that the peer stores in the warehouse, in ascending order: the whole file, or fragments of it.
 // No byte range is a file it stores no data of.
 func (backend *Backend) storedFile(hash []byte) (fileSize uint64, ranges []protocol.ByteRange) {
 	if backend.UserWarehouse == nil {
@@ -62,10 +62,46 @@ func (backend *Backend) storedFileData(hash []byte, offset uint64) (fileSize, si
 	return fileSize, 0
 }
 
+// byteRangeEnd returns the offset behind the byte range. A byte range that reaches beyond the highest offset ends there.
+func byteRangeEnd(offset, size uint64) (end uint64) {
+	if size > math.MaxUint64-offset {
+		return math.MaxUint64
+	}
+
+	return offset + size
+}
+
+// byteRangesWithin returns the bytes of the byte ranges, which are in ascending order, that lie within the byte range of the offset and the size.
+func byteRangesWithin(ranges []protocol.ByteRange, offset, size uint64) (within []protocol.ByteRange) {
+	end := byteRangeEnd(offset, size)
+
+	for _, part := range ranges {
+		if first, last := max(part.Offset, offset), min(byteRangeEnd(part.Offset, part.Size), end); first < last {
+			within = append(within, protocol.ByteRange{Offset: first, Size: last - first})
+		}
+	}
+
+	return within
+}
+
+// byteRangesValid returns whether the byte ranges are a file entry of an answer to the file range: each has at least one byte and lies within the file range, and they are in ascending order.
+func byteRangesValid(ranges []protocol.ByteRange, file protocol.FileRange) bool {
+	offset, end := file.Offset, byteRangeEnd(file.Offset, file.Size)
+
+	for _, part := range ranges {
+		if part.Size == 0 || part.Offset < offset || part.Size > math.MaxUint64-part.Offset || part.Offset+part.Size > end {
+			return false
+		}
+		offset = part.Offset + part.Size
+	}
+
+	return true
+}
+
 // swarmStored returns what the peer stores of a request for stored data: the version of the blockchain that it stores, the blocks of the requested block ranges
-// that it stores in that version, in the order of the request, and for each file hash the byte ranges of the file that it stores.
+// that it stores in that version, in the order of the request, and for each file range the byte ranges that it stores within the requested byte range.
 // available is false if the peer stores no block of the blockchain and no data of the files.
-func (backend *Backend) swarmStored(blockchainPublicKey ed25519.PublicKey, blocks []protocol.BlockRange, files [][]byte) (stored *protocol.SwarmStored, available bool) {
+func (backend *Backend) swarmStored(blockchainPublicKey ed25519.PublicKey, blocks []protocol.BlockRange, files []protocol.FileRange) (stored *protocol.SwarmStored, available bool) {
 	stored = &protocol.SwarmStored{}
 
 	version, _, _, found := backend.storedBlockchain(blockchainPublicKey)
@@ -79,9 +115,9 @@ func (backend *Backend) swarmStored(blockchainPublicKey ed25519.PublicKey, block
 		}
 	}
 
-	for _, hash := range files {
-		_, ranges := backend.storedFile(hash)
-		stored.Files = append(stored.Files, ranges)
+	for _, file := range files {
+		_, ranges := backend.storedFile(file.Hash)
+		stored.Files = append(stored.Files, byteRangesWithin(ranges, file.Offset, file.Size))
 		available = available || len(ranges) > 0
 	}
 
@@ -132,9 +168,9 @@ func (peer *PeerInfo) cmdSwarmAnswer(msg *protocol.MessageSwarm) {
 	}
 }
 
-// swarmRequest sends one request for stored data to the peer and waits for the answer. The request names as many of the block ranges, then of the file hashes, as fit into a packet of 1232 bytes.
-// It returns the answer, Stored data or Not available, and the count of block ranges and file hashes that the request named.
-func (peer *PeerInfo) swarmRequest(blockchainPublicKey ed25519.PublicKey, blocks []protocol.BlockRange, files [][]byte) (answer *protocol.MessageSwarm, countBlocks, countFiles int, err error) {
+// swarmRequest sends one request for stored data to the peer and waits for the answer. The request names as many of the block ranges, then of the file ranges, as fit into a packet of 1232 bytes.
+// It returns the answer, Stored data or Not available, and the count of block ranges and file ranges that the request named.
+func (peer *PeerInfo) swarmRequest(blockchainPublicKey ed25519.PublicKey, blocks []protocol.BlockRange, files []protocol.FileRange) (answer *protocol.MessageSwarm, countBlocks, countFiles int, err error) {
 	packetRaw, countBlocks, countFiles, err := protocol.EncodeSwarmRequestStored(blockchainPublicKey, blocks, files, peer.swarmPayloadMax())
 	if err != nil {
 		return nil, 0, 0, err
@@ -167,14 +203,19 @@ func (peer *PeerInfo) swarmRequest(blockchainPublicKey ed25519.PublicKey, blocks
 	return answer, countBlocks, countFiles, nil
 }
 
-// SwarmRequestStored requests from the peer which blocks of the block ranges and which data of the files it stores. The blockchain is the one of the swarm; the files are named by their hash.
+// SwarmRequestStored requests from the peer which blocks of the block ranges and which data of the file ranges it stores. The blockchain is the one of the swarm.
+// A file range names a file by its hash and a byte range of it: the whole file is the offset 0 with a size at or above the size of the file.
 // It returns the version of the blockchain that the peer stores, the blocks of the block ranges that it stores in that version, as block ranges in ascending order,
-// and for each file hash, in the order given, the byte ranges of the file that it stores. No byte range is a file the peer stores no data of.
-// A list that does not fit into one request, and an answer that sets MORE, are continued in further requests, at most swarmRequestsMax.
+// and for each file range, in the order given, the byte ranges that the peer stores within it, in ascending order. No byte range is a file the peer stores no data of within the file range.
+// A list that does not fit into one request, and an answer that sets MORE, are continued in further requests, at most swarmRequestsMax:
+// after the last block that the answer lists, and behind the last byte range of its last file entry.
 // The error is ErrSwarmNotAvailable if the peer stores no data of the blockchain, and ErrSwarmNoAnswer if it does not answer. Blocking until the last answer arrived.
-func (peer *PeerInfo) SwarmRequestStored(blockchainPublicKey ed25519.PublicKey, blocks []protocol.BlockRange, files [][]byte) (version uint64, blocksStored []protocol.BlockRange, filesStored [][]protocol.ByteRange, err error) {
+func (peer *PeerInfo) SwarmRequestStored(blockchainPublicKey ed25519.PublicKey, blocks []protocol.BlockRange, files []protocol.FileRange) (version uint64, blocksStored []protocol.BlockRange, filesStored [][]protocol.ByteRange, err error) {
 	// The request names block ranges in ascending order that do not touch: the answer is then in ascending order, and each block range of it lies in one of the request.
 	blocks = blockRangesMerge(blocks)
+
+	// continued is whether the first file range of the request is the remainder of the file range that the last file entry of the answers before is for.
+	continued := false
 
 	for request := 0; request == 0 || len(blocks) > 0 || len(files) > 0; request++ {
 		if request == swarmRequestsMax {
@@ -194,7 +235,7 @@ func (peer *PeerInfo) SwarmRequestStored(blockchainPublicKey ed25519.PublicKey, 
 		}
 		version = stored.Version
 
-		// The answer lists blocks of the request in ascending order, and no more file entries than the request has file hashes.
+		// The answer lists blocks of the request in ascending order, and no more file entries than the request has file ranges. Each file entry lists byte ranges within its file range.
 		last, listed := uint64(0), false
 		for _, answered := range stored.Blocks {
 			if inside := blockRangesStored(answered, blocks[:countBlocks]); len(inside) != 1 || inside[0] != answered || listed && answered.Offset <= last {
@@ -205,15 +246,43 @@ func (peer *PeerInfo) SwarmRequestStored(blockchainPublicKey ed25519.PublicKey, 
 		if len(stored.Files) > countFiles || !stored.More && len(stored.Files) != countFiles {
 			return 0, nil, nil, ErrSwarmAnswer
 		}
+		for n, ranges := range stored.Files {
+			if !byteRangesValid(ranges, files[n]) {
+				return 0, nil, nil, ErrSwarmAnswer
+			}
+		}
 
 		blocksStored = append(blocksStored, stored.Blocks...)
-		filesStored = append(filesStored, stored.Files...)
+		for n, ranges := range stored.Files {
+			if n == 0 && continued {
+				filesStored[len(filesStored)-1] = append(filesStored[len(filesStored)-1], ranges...)
+			} else {
+				filesStored = append(filesStored, ranges)
+			}
+		}
+		continued = false
 
-		// The answer is complete up to the last block or file it lists. With a file entry, or without MORE, it is complete for the block ranges of the request.
+		// The answer is complete up to the last block it lists. With a file entry, or without MORE, it is complete for the block ranges of the request.
+		// With MORE its last file entry is complete up to the end of its last byte range, and complete if it has no byte range.
 		switch {
-		case !stored.More || len(stored.Files) > 0:
+		case !stored.More:
 			blocks = blocks[countBlocks:]
-			files = files[len(stored.Files):]
+			files = files[countFiles:]
+
+		case len(stored.Files) > 0:
+			blocks = blocks[countBlocks:]
+			files = files[len(stored.Files)-1:]
+
+			if ranges := stored.Files[len(stored.Files)-1]; len(ranges) > 0 {
+				last := ranges[len(ranges)-1]
+				if end := byteRangeEnd(files[0].Offset, files[0].Size); last.Offset+last.Size < end {
+					files = append([]protocol.FileRange{{Hash: files[0].Hash, Offset: last.Offset + last.Size, Size: end - (last.Offset + last.Size)}}, files[1:]...)
+					continued = true
+					continue
+				}
+			}
+
+			files = files[1:]
 
 		case listed:
 			blocks = blockRangesAfter(blocks, last)

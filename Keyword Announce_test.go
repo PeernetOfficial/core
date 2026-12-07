@@ -29,7 +29,7 @@ func testAddFiles(t *testing.T, backend *Backend, names ...string) (ids []uuid.U
 
 	var files []blockchain.BlockRecordFile
 	for _, name := range names {
-		file := blockchain.BlockRecordFile{Hash: make([]byte, protocol.HashSize), MerkleRootHash: make([]byte, protocol.HashSize), ID: uuid.New(), Tags: []blockchain.BlockRecordFileTag{blockchain.TagFromText(blockchain.TagName, name)}}
+		file := blockchain.BlockRecordFile{Hash: make([]byte, protocol.HashSize), ID: uuid.New(), Tags: []blockchain.BlockRecordFileTag{blockchain.TagFromText(blockchain.TagName, name)}}
 		rand.Read(file.Hash)
 
 		files = append(files, file)
@@ -184,7 +184,7 @@ func TestKeywordsOwnRefresh(t *testing.T) {
 
 	// A block without a file record, and a file record without a name.
 	testBlockchainAppend(t, backend, 1)
-	file := blockchain.BlockRecordFile{Hash: make([]byte, protocol.HashSize), MerkleRootHash: make([]byte, protocol.HashSize), ID: uuid.New(), Tags: []blockchain.BlockRecordFileTag{blockchain.TagFromText(blockchain.TagFolder, "folder"), blockchain.TagFromText(blockchain.TagDescription, "description")}}
+	file := blockchain.BlockRecordFile{Hash: make([]byte, protocol.HashSize), ID: uuid.New(), Tags: []blockchain.BlockRecordFileTag{blockchain.TagFromText(blockchain.TagFolder, "folder"), blockchain.TagFromText(blockchain.TagDescription, "description")}}
 	if _, _, status := backend.UserBlockchain.AddFiles([]blockchain.BlockRecordFile{file}); status != blockchain.StatusOK {
 		t.Fatalf("adding file: status %d", status)
 	}

@@ -14,7 +14,6 @@ import (
 
 	"github.com/PeernetOfficial/core"
 	"github.com/PeernetOfficial/core/blockchain"
-	"github.com/PeernetOfficial/core/merkle"
 	"github.com/PeernetOfficial/core/protocol"
 	"github.com/PeernetOfficial/core/warehouse"
 )
@@ -154,15 +153,7 @@ func (api *WebapiInstance) apiBlockchainFileAdd(w http.ResponseWriter, r *http.R
 			file.Size = 0
 		}
 
-		blockRecord := blockRecordFileFromAPI(file)
-
-		// Set the merkle tree info as appropriate.
-		if !setFileMerkleInfo(api.backend, &blockRecord) {
-			EncodeJSON(api.backend, w, r, apiBlockchainBlockStatus{Status: blockchain.StatusNotInWarehouse})
-			return
-		}
-
-		filesAdd = append(filesAdd, blockRecord)
+		filesAdd = append(filesAdd, blockRecordFileFromAPI(file))
 	}
 
 	newHeight, newVersion, status := api.backend.UserBlockchain.AddFiles(filesAdd)
@@ -263,15 +254,7 @@ func (api *WebapiInstance) apiBlockchainFileUpdate(w http.ResponseWriter, r *htt
 			file.Size = 0
 		}
 
-		blockRecord := blockRecordFileFromAPI(file)
-
-		// Set the merkle tree info as appropriate.
-		if !setFileMerkleInfo(api.backend, &blockRecord) {
-			EncodeJSON(api.backend, w, r, apiBlockchainBlockStatus{Status: blockchain.StatusNotInWarehouse})
-			return
-		}
-
-		filesAdd = append(filesAdd, blockRecord)
+		filesAdd = append(filesAdd, blockRecordFileFromAPI(file))
 	}
 
 	newHeight, newVersion, status := api.backend.UserBlockchain.ReplaceFiles(filesAdd)
@@ -293,24 +276,4 @@ func (api *WebapiInstance) setSharedBy(file *apiFile, peer *core.PeerInfo) {
 // IsVirtualFolder returns true if the file is a virtual folder
 func (file *apiFile) IsVirtualFolder() bool {
 	return file.Type == core.TypeFolder && file.Format == core.FormatFolder
-}
-
-// setFileMerkleInfo sets the merkle fields in the BlockRecordFile
-func setFileMerkleInfo(backend *core.Backend, file *blockchain.BlockRecordFile) (valid bool) {
-	if file.Size <= merkle.MinimumFragmentSize {
-		// If smaller or equal than the minimum fragment size, the merkle tree is not used.
-		file.MerkleRootHash = file.Hash
-		file.FragmentSize = merkle.MinimumFragmentSize
-	} else {
-		// Get the information from the Warehouse .merkle companion file.
-		tree, status, _ := backend.UserWarehouse.ReadMerkleTree(file.Hash, true)
-		if status != warehouse.StatusOK {
-			return false
-		}
-
-		file.MerkleRootHash = tree.RootHash
-		file.FragmentSize = tree.FragmentSize
-	}
-
-	return true
 }

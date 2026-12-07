@@ -24,8 +24,8 @@ Rules for AI agents working in this repository.
 | `protocol/` | Wire format: packet and message encoding, commands, hashes, sequences. |
 | `dht/` | Kademlia routing table, node search client, information requests. |
 | `blockchain/` | Per-user blockchain: blocks, records (files, profile, tags). |
-| `warehouse/` | Local storage of shared file data, merkle hashing. |
-| `merkle/` | Merkle tree and fragments. |
+| `warehouse/` | Local storage of shared file data and of the hash trees of the files. |
+| `hashtree/` | Hash tree of a file: fragments, the encoded tree, checking nodes and fragments against the file hash. |
 | `search/` | Local search index, term normalization, text-to-hash. |
 | `store/` | Key-value store backends (memory, pogreb, pebble). |
 | `pdt/` | Peernet Data Transfer protocol: data packet and acknowledgment packet, receiver, sender with loss detection and congestion control. |

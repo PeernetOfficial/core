@@ -7,13 +7,13 @@ Author:     Peter Kleissner
 package warehouse
 
 import (
+	"encoding/hex"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/PeernetOfficial/core/merkle"
 	"lukechampine.com/blake3"
 )
 
@@ -32,16 +32,16 @@ const (
 	StatusErrorSeekFile       = 12 // Error seeking to position in file.
 	StatusErrorTargetExists   = 13 // Target file already exists.
 	StatusErrorCreateTarget   = 14 // Error creating target file.
-	StatusErrorCreateMerkle   = 15 // Error creating merkle tree.
-	StatusErrorMerkleTreeFile = 16 // Invalid merkle tree companion file.
+	StatusErrorCreateHashTree = 15 // Error creating the hash tree of the file.
+	StatusErrorHashTree       = 16 // The hash tree of the file is not stored whole, or the nodes stored are not valid.
 	StatusErrorWriteFile      = 17 // Error writing file.
-	StatusErrorPartRange      = 18 // The part is not within the file, the size of the file differs from the one of the parts stored, or the data to read is not stored.
-	StatusErrorHashMismatch   = 19 // The data of the file does not match its hash.
+	StatusErrorPartRange      = 18 // The data is not a fragment of the file or not the nodes that follow in its hash tree, or the data to read is not stored.
+	StatusErrorHashMismatch   = 19 // The fragment or the node of the hash tree is not valid.
+	StatusErrorFileSize       = 20 // The size of the file differs from the size that the warehouse stores for the file.
 )
 
-// CreateFile creates a new file in the warehouse
-// If fileSize is provided, creating the merkle tree is significantly faster as it will be created on the fly. If the file size is unknown, set the size to 0.
-func (wh *Warehouse) CreateFile(data io.Reader, fileSize uint64) (hash []byte, status int, err error) {
+// CreateFile creates a new file in the warehouse. The hash tree of a file above the size of a fragment is stored with it.
+func (wh *Warehouse) CreateFile(data io.Reader) (hash []byte, status int, err error) {
 	// create a temporary file to hold the body content
 	tmpFile, err := wh.tempFile()
 	if err != nil {
@@ -50,11 +50,6 @@ func (wh *Warehouse) CreateFile(data io.Reader, fileSize uint64) (hash []byte, s
 
 	tmpFileName := tmpFile.Name()
 
-	// create merkle tree in parallel if the file size is known (which means the fragment size can be calculated)
-	if fileSize > 0 {
-		// TODO
-	}
-
 	// create the hash-writer
 	hashWriter := blake3.New(hashSize, nil)
 
@@ -62,7 +57,8 @@ func (wh *Warehouse) CreateFile(data io.Reader, fileSize uint64) (hash []byte, s
 	mw := io.MultiWriter(tmpFile, hashWriter)
 
 	// copy into the multiwriter
-	if _, err = io.Copy(mw, data); err != nil {
+	fileSize, err := io.Copy(mw, data)
+	if err != nil {
 		tmpFile.Close()
 		os.Remove(tmpFileName)
 		return nil, StatusErrorWriteTempFile, err
@@ -96,6 +92,12 @@ func (wh *Warehouse) CreateFile(data io.Reader, fileSize uint64) (hash []byte, s
 		// file exists already, temp file not needed
 		os.Remove(tmpFileName)
 	} else {
+		// The hash tree is stored before the file: a file that is stored has its hash tree.
+		if status, err = wh.createHashTree(hash, tmpFileName, uint64(fileSize)); status != StatusOK {
+			os.Remove(tmpFileName)
+			return nil, status, err
+		}
+
 		// rename temp file to final one with proper path
 		if err := os.Rename(tmpFileName, pathFull); err != nil {
 			os.Remove(tmpFileName)
@@ -103,13 +105,6 @@ func (wh *Warehouse) CreateFile(data io.Reader, fileSize uint64) (hash []byte, s
 			// A race condition may exist where the file exists here. If it does, continue successfully.
 			if _, err = os.Stat(pathFull); err != nil {
 				return nil, StatusErrorRenameTempFile, err
-			}
-		}
-
-		// create the merkle tree companion file
-		if fileSize == 0 || fileSize > merkle.MinimumFragmentSize {
-			if status, err = wh.createMerkleCompanionFile(pathFull); status != StatusOK {
-				return hash, status, err
 			}
 		}
 	}
@@ -129,13 +124,8 @@ func (wh *Warehouse) CreateFileFromPath(file string) (hash []byte, status int, e
 	}
 	defer fileHandle.Close()
 
-	var fileSize uint64
-	if stat, err := fileHandle.Stat(); err == nil {
-		fileSize = uint64(stat.Size())
-	}
-
 	// create the file using the opened file
-	return wh.CreateFile(fileHandle, fileSize)
+	return wh.CreateFile(fileHandle)
 }
 
 // ReadFile reads a file from the warehouse and outputs it to the writer
@@ -198,15 +188,26 @@ retryOpenFile:
 	return StatusOK, bytesRead, nil
 }
 
-// DeleteFile deletes a file from the warehouse
+// DeleteFile deletes a file from the warehouse, with its hash tree and with fragments of the file that are stored next to it.
 func (wh *Warehouse) DeleteFile(hash []byte) (status int, err error) {
 	path, _, status, err := wh.FileExists(hash)
 	if status != StatusOK {
 		return status, err
 	}
 
+	wh.fragmentsMutex.Lock()
+	defer wh.fragmentsMutex.Unlock()
+
 	if err := os.Remove(path); err != nil {
 		return StatusErrorDeleteFile, err
+	}
+
+	if err := os.Remove(path + hashTreeExt); err != nil && !os.IsNotExist(err) {
+		return StatusErrorDeleteFile, err
+	}
+
+	if status, err := wh.deleteFragments(hash, hex.EncodeToString(hash)); status != StatusOK && status != StatusFileNotFound {
+		return status, err
 	}
 
 	return StatusOK, nil
@@ -230,13 +231,9 @@ func (wh *Warehouse) FileExists(hash []byte) (path string, fileSize uint64, stat
 	return "", 0, StatusFileNotFound, os.ErrNotExist
 }
 
-// DeleteWarehouse deletes all files in the warehouse, and all parts of files.
+// DeleteWarehouse deletes all files in the warehouse, all fragments of files and all hash trees.
 func (wh *Warehouse) DeleteWarehouse() (err error) {
-	wh.partsMutex.Lock()
-	err = os.RemoveAll(filepath.Join(wh.Directory, partsDirectory))
-	wh.partsMutex.Unlock()
-
-	if err != nil {
+	if err = wh.deleteAllFragments(); err != nil {
 		return err
 	}
 

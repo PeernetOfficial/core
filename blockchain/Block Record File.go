@@ -7,13 +7,11 @@ File records:
 Offset  Size    Info
 0       32      Hash blake3 of the file content
 32      16      File ID
-48      32      Merkle Root Hash
-80      8       Fragment Size
-88      1       File Type
-89      2       File Format
-91      8       File Size
-99      2       Count of Tags
-101     ?       Tags
+48      1       File Type
+49      2       File Format
+51      8       File Size
+59      2       Count of Tags
+61      ?       Tags
 
 Each file tag provides additional optional information. A tag type occurs at most once in a file record.
 Offset  Size    Info
@@ -40,8 +38,6 @@ import (
 type BlockRecordFile struct {
 	Hash           []byte               // Hash of the file data
 	ID             uuid.UUID            // ID of the file
-	MerkleRootHash []byte               // Merkle Root Hash
-	FragmentSize   uint64               // Fragment Size
 	Type           uint8                // File Type
 	Format         uint16               // File Format
 	Size           uint64               // Size of the file data
@@ -56,7 +52,7 @@ type BlockRecordFileTag struct {
 	Data []byte // Data
 }
 
-const blockRecordFileMinSize = 101
+const blockRecordFileMinSize = 61
 
 // fileTagHeaderSize is the size of the type and the size field of a file tag.
 const fileTagHeaderSize = 4
@@ -75,15 +71,11 @@ func decodeBlockRecordFiles(recordsRaw []BlockRecordRaw, ownerPublicKey ed25519.
 			copy(file.Hash, record.Data[0:0+protocol.HashSize])
 			copy(file.ID[:], record.Data[32:32+16])
 
-			file.MerkleRootHash = make([]byte, protocol.HashSize)
-			copy(file.MerkleRootHash, record.Data[48:48+protocol.HashSize])
-			file.FragmentSize = binary.LittleEndian.Uint64(record.Data[80 : 80+8])
+			file.Type = record.Data[48]
+			file.Format = binary.LittleEndian.Uint16(record.Data[49 : 49+2])
+			file.Size = binary.LittleEndian.Uint64(record.Data[51 : 51+8])
 
-			file.Type = record.Data[88]
-			file.Format = binary.LittleEndian.Uint16(record.Data[89 : 89+2])
-			file.Size = binary.LittleEndian.Uint64(record.Data[91 : 91+8])
-
-			countTags := binary.LittleEndian.Uint16(record.Data[99 : 99+2])
+			countTags := binary.LittleEndian.Uint16(record.Data[59 : 59+2])
 
 			index := blockRecordFileMinSize
 
@@ -125,18 +117,14 @@ func encodeBlockRecordFiles(files []BlockRecordFile) (recordsRaw []BlockRecordRa
 
 		if len(files[n].Hash) != protocol.HashSize {
 			return nil, errors.New("encodeBlockRecords invalid file hash")
-		} else if len(files[n].MerkleRootHash) != protocol.HashSize {
-			return nil, errors.New("encodeBlockRecords invalid merkle root hash")
 		}
 
 		copy(data[0:32], files[n].Hash[0:32])
 		copy(data[32:32+16], files[n].ID[:])
-		copy(data[48:48+32], files[n].MerkleRootHash[0:32])
-		binary.LittleEndian.PutUint64(data[80:80+8], files[n].FragmentSize)
 
-		data[88] = files[n].Type
-		binary.LittleEndian.PutUint16(data[89:89+2], files[n].Format)
-		binary.LittleEndian.PutUint64(data[91:91+8], files[n].Size)
+		data[48] = files[n].Type
+		binary.LittleEndian.PutUint16(data[49:49+2], files[n].Format)
+		binary.LittleEndian.PutUint64(data[51:51+8], files[n].Size)
 
 		if len(files[n].Tags) > math.MaxUint16 {
 			return nil, errors.New("encodeBlockRecords count of file tags exceeds the limit")
@@ -162,7 +150,7 @@ func encodeBlockRecordFiles(files []BlockRecordFile) (recordsRaw []BlockRecordRa
 			data = append(data, tag.Data...)
 		}
 
-		binary.LittleEndian.PutUint16(data[99:99+2], uint16(len(files[n].Tags)))
+		binary.LittleEndian.PutUint16(data[59:59+2], uint16(len(files[n].Tags)))
 
 		recordsRaw = append(recordsRaw, BlockRecordRaw{Type: RecordTypeFile, Data: data})
 	}

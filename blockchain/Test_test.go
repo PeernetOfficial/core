@@ -1,7 +1,6 @@
 package blockchain
 
 import (
-	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
@@ -9,7 +8,6 @@ import (
 	"testing"
 	"uuid"
 
-	"github.com/PeernetOfficial/core/merkle"
 	"github.com/PeernetOfficial/core/protocol"
 )
 
@@ -73,13 +71,6 @@ func createBlockRecordFile(data []byte, name, folder string) (file BlockRecordFi
 	file = BlockRecordFile{Hash: protocol.HashData(data), Type: testTypeText, Format: testFormatText, Size: uint64(len(data)), ID: uuid.New()}
 	file.Tags = append(file.Tags, TagFromText(TagName, name))
 	file.Tags = append(file.Tags, TagFromText(TagFolder, folder))
-
-	file.FragmentSize = merkle.CalculateFragmentSize(file.Size)
-	tree, err := merkle.NewMerkleTree(file.Size, file.FragmentSize, bytes.NewBuffer(data))
-	if err != nil {
-		return file, err
-	}
-	file.MerkleRootHash = tree.RootHash
 
 	return file, nil
 }
@@ -162,8 +153,6 @@ func printFile(file BlockRecordFile) {
 	fmt.Printf("  Type                %d\n", file.Type)
 	fmt.Printf("  Format              %d\n", file.Format)
 	fmt.Printf("  Hash                %s\n", hex.EncodeToString(file.Hash))
-	fmt.Printf("  Merkle Root Hash    %s\n", hex.EncodeToString(file.MerkleRootHash))
-	fmt.Printf("  Fragment Size       %d\n", file.FragmentSize)
 
 	for _, tag := range file.Tags {
 		switch tag.Type {

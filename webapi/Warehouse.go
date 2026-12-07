@@ -26,7 +26,7 @@ Request:    POST /warehouse/create with raw data to create as new file
 Response:   200 with JSON structure WarehouseResult
 */
 func (api *WebapiInstance) apiWarehouseCreateFile(w http.ResponseWriter, r *http.Request) {
-	hash, status, err := api.backend.UserWarehouse.CreateFile(r.Body, 0)
+	hash, status, err := api.backend.UserWarehouse.CreateFile(r.Body)
 
 	if err != nil {
 		api.backend.LogError("warehouse.CreateFile", "status %d error: %v", status, err)

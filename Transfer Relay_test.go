@@ -190,7 +190,7 @@ func TestRelayFileTransfer(t *testing.T) {
 
 	file := make([]byte, 300*1024+123)
 	rand.Read(file)
-	hash, _, err := net.backendB.UserWarehouse.CreateFile(bytes.NewReader(file), uint64(len(file)))
+	hash, _, err := net.backendB.UserWarehouse.CreateFile(bytes.NewReader(file))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -443,7 +443,7 @@ func TestRelaySwarmStored(t *testing.T) {
 	var err error
 
 	testWait(t, "blocks and file", 30*time.Second, func() {
-		version, blocksStored, filesStored, err = net.peerB.SwarmRequestStored(net.backendB.peerPublicKey, blocks, [][]byte{file})
+		version, blocksStored, filesStored, err = net.peerB.SwarmRequestStored(net.backendB.peerPublicKey, blocks, testWholeFiles(file))
 	})
 	if err != nil {
 		t.Fatalf("blocks and file: %v", err)

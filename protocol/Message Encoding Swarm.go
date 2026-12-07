@@ -22,18 +22,18 @@ Control = 1: Leave
 Control = 2: Request stored data
 33      2       Count of block ranges that follow
 35      16 * n  Block ranges. Each is a block number and a count of blocks, 8 bytes each.
-?       32 * m  File hashes. Their number follows from the size of the message.
+?       48 * m  File ranges. Each is a file hash, 32 bytes, and a byte range of the file: an offset and a size, 8 bytes each. Their number follows from the size of the message.
 
 Control = 3: Stored data
 33      8       Blockchain version stored
 41      1       Flags. Bit 0: MORE. Bits 1-7 are 0 and are ignored by the receiver.
 42      2       Count of block ranges that follow
 44      16 * n  Block ranges stored
-?       ?       File entries, one per file hash of the request
+?       ?       File entries, one per file range of the request
 
 File entry:
 0       2       Count of byte ranges that follow
-2       16 * n  Byte ranges of the file that the peer stores. Each is an offset and a size, 8 bytes each.
+2       16 * n  Byte ranges that the peer stores within the requested byte range, in ascending order. Each is an offset and a size, 8 bytes each.
 
 Control = 4: Not available. No data.
 */
@@ -55,16 +55,17 @@ const (
 	SwarmControlNotAvailable  = 4 // Not available: the answer to a request by a peer that stores no data of the blockchain.
 )
 
-// Sizes of a Swarm message: up to the data, of a Leave, of a request up to the block ranges, of an answer up to the block ranges, and of a block range or byte range.
+// Sizes of a Swarm message: up to the data, of a Leave, of a request up to the block ranges, of an answer up to the block ranges, of a block range or byte range, and of a file range.
 const (
 	swarmPayloadHeaderSize = 1 + ed25519.PublicKeySize
 	swarmLeaveSize         = swarmPayloadHeaderSize + 4
 	swarmRequestHeaderSize = swarmPayloadHeaderSize + 2
 	swarmStoredHeaderSize  = swarmPayloadHeaderSize + 8 + 1 + 2
 	swarmRangeSize         = 16
+	swarmFileRangeSize     = HashSize + swarmRangeSize
 )
 
-// swarmStoredFlagMore is the flag MORE of an answer: the answer ended early. It is complete up to the last block or file it lists.
+// swarmStoredFlagMore is the flag MORE of an answer: the answer ended early. It is complete up to the last block it lists and, in its last file entry, up to the end of the last byte range.
 const swarmStoredFlagMore = 1 << 0
 
 // SwarmPayloadMax is the max size of the payload of a Swarm message whose packet does not exceed 1232 bytes.
@@ -79,12 +80,22 @@ type ByteRange struct {
 	Size   uint64 // Size in bytes
 }
 
+// FileRange is a byte range of a file: the hash of the file, an offset and a size in bytes.
+type FileRange struct {
+	Hash   []byte // Hash of the file
+	Offset uint64 // Offset in the file
+	Size   uint64 // Size in bytes
+}
+
 // SwarmStored is the answer to a request for stored data: what the peer stores of the request, in the order of the request.
 type SwarmStored struct {
-	Version uint64        // Blockchain version stored
-	More    bool          // MORE: the answer ended early. It is complete up to the last block or file it lists.
-	Blocks  []BlockRange  // The blocks of the requested block ranges that the peer stores in that version
-	Files   [][]ByteRange // One entry for each file hash of the request: the byte ranges of the file that the peer stores. No byte range is a file the peer stores no data of.
+	Version uint64       // Blockchain version stored
+	More    bool         // MORE: the answer ended early. It is complete up to the last block it lists and, in its last file entry, up to the end of the last byte range. A last file entry without byte ranges is complete.
+	Blocks  []BlockRange // The blocks of the requested block ranges that the peer stores in that version
+
+	// One entry for each file range of the request: the byte ranges that the peer stores within the requested byte range, in ascending order.
+	// No byte range is a file the peer stores no data of within the requested byte range.
+	Files [][]ByteRange
 }
 
 // MessageSwarm is the decoded Swarm message.
@@ -96,7 +107,7 @@ type MessageSwarm struct {
 	Record        BlockchainRecord // SwarmControlJoin: The blockchain record. It is not verified.
 	LeaveTime     uint32           // SwarmControlLeave: Time of the Leave, Unix time in seconds, UTC
 	RequestBlocks []BlockRange     // SwarmControlRequestStored: Block ranges requested
-	RequestFiles  [][]byte         // SwarmControlRequestStored: File hashes requested
+	RequestFiles  []FileRange      // SwarmControlRequestStored: File ranges requested
 	Stored        SwarmStored      // SwarmControlStored: The answer
 }
 
@@ -138,14 +149,14 @@ func DecodeSwarm(msg *MessageRaw) (result *MessageSwarm, err error) {
 
 		if result.RequestBlocks, data, err = decodeBlockRanges(data); err != nil {
 			return nil, err
-		} else if len(data)%HashSize != 0 {
-			return nil, errors.New("swarm: request with an incomplete file hash")
+		} else if len(data)%swarmFileRangeSize != 0 {
+			return nil, errors.New("swarm: request with an incomplete file range")
 		}
 
-		for ; len(data) > 0; data = data[HashSize:] {
-			hash := make([]byte, HashSize)
-			copy(hash, data[:HashSize])
-			result.RequestFiles = append(result.RequestFiles, hash)
+		for ; len(data) > 0; data = data[swarmFileRangeSize:] {
+			file := FileRange{Hash: make([]byte, HashSize), Offset: binary.LittleEndian.Uint64(data[HashSize : HashSize+8]), Size: binary.LittleEndian.Uint64(data[HashSize+8 : HashSize+16])}
+			copy(file.Hash, data[:HashSize])
+			result.RequestFiles = append(result.RequestFiles, file)
 		}
 
 	case SwarmControlStored:
@@ -239,7 +250,7 @@ func EncodeSwarmNotAvailable(blockchainPublicKey ed25519.PublicKey) (packetRaw [
 	return encodeSwarmHeader(SwarmControlNotAvailable, blockchainPublicKey, swarmPayloadHeaderSize)
 }
 
-// swarmPayloadSpace returns the space for ranges, file hashes and file entries in a Swarm message whose payload does not exceed payloadMax, after a header of the given size.
+// swarmPayloadSpace returns the space for ranges, file ranges and file entries in a Swarm message whose payload does not exceed payloadMax, after a header of the given size.
 func swarmPayloadSpace(payloadMax, headerSize int) (space int, err error) {
 	if payloadMax = min(payloadMax, messagePayloadMax); payloadMax < headerSize {
 		return 0, errors.New("swarm encode: max payload size below the size of the message")
@@ -248,24 +259,24 @@ func swarmPayloadSpace(payloadMax, headerSize int) (space int, err error) {
 	return payloadMax - headerSize, nil
 }
 
-// EncodeSwarmRequestStored encodes a request for stored data whose payload does not exceed payloadMax bytes: as many of the block ranges as fit, then as many of the file hashes as fit.
-// It returns the count of block ranges and of file hashes that the request names. The caller sends a further request for the others.
-func EncodeSwarmRequestStored(blockchainPublicKey ed25519.PublicKey, blocks []BlockRange, files [][]byte, payloadMax int) (packetRaw []byte, countBlocks, countFiles int, err error) {
+// EncodeSwarmRequestStored encodes a request for stored data whose payload does not exceed payloadMax bytes: as many of the block ranges as fit, then as many of the file ranges as fit.
+// It returns the count of block ranges and of file ranges that the request names. The caller sends a further request for the others.
+func EncodeSwarmRequestStored(blockchainPublicKey ed25519.PublicKey, blocks []BlockRange, files []FileRange, payloadMax int) (packetRaw []byte, countBlocks, countFiles int, err error) {
 	space, err := swarmPayloadSpace(payloadMax, swarmRequestHeaderSize)
 	if err != nil {
 		return nil, 0, 0, err
 	}
 
-	for _, hash := range files {
-		if len(hash) != HashSize {
+	for _, file := range files {
+		if len(file.Hash) != HashSize {
 			return nil, 0, 0, errors.New("swarm encode: invalid file hash")
 		}
 	}
 
 	countBlocks = min(len(blocks), space/swarmRangeSize)
-	countFiles = min(len(files), (space-countBlocks*swarmRangeSize)/HashSize)
+	countFiles = min(len(files), (space-countBlocks*swarmRangeSize)/swarmFileRangeSize)
 
-	raw, err := encodeSwarmHeader(SwarmControlRequestStored, blockchainPublicKey, swarmRequestHeaderSize+countBlocks*swarmRangeSize+countFiles*HashSize)
+	raw, err := encodeSwarmHeader(SwarmControlRequestStored, blockchainPublicKey, swarmRequestHeaderSize+countBlocks*swarmRangeSize+countFiles*swarmFileRangeSize)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -275,8 +286,10 @@ func EncodeSwarmRequestStored(blockchainPublicKey ed25519.PublicKey, blocks []Bl
 		raw = binary.LittleEndian.AppendUint64(raw, target.Offset)
 		raw = binary.LittleEndian.AppendUint64(raw, target.Limit)
 	}
-	for _, hash := range files[:countFiles] {
-		raw = append(raw, hash...)
+	for _, file := range files[:countFiles] {
+		raw = append(raw, file.Hash...)
+		raw = binary.LittleEndian.AppendUint64(raw, file.Offset)
+		raw = binary.LittleEndian.AppendUint64(raw, file.Size)
 	}
 
 	return raw, countBlocks, countFiles, nil
@@ -284,7 +297,7 @@ func EncodeSwarmRequestStored(blockchainPublicKey ed25519.PublicKey, blocks []Bl
 
 // EncodeSwarmStored encodes an answer to a request for stored data whose payload does not exceed payloadMax bytes: as many of the block ranges as fit, then as many of the file entries as fit.
 // It returns the count of block ranges and of file entries that the answer lists. MORE is set if the answer does not list all of them, and if stored.More is set.
-// A file entry that does not fit into an answer that lists nothing else is cut to the byte ranges that fit, at least one: it is the last one listed, and MORE is set.
+// A file entry that does not fit is cut to the byte ranges that fit, at least one: it is the last one listed, and MORE is set. The answer is then complete up to the end of its last byte range.
 func EncodeSwarmStored(blockchainPublicKey ed25519.PublicKey, stored *SwarmStored, payloadMax int) (packetRaw []byte, countBlocks, countFiles int, err error) {
 	space, err := swarmPayloadSpace(payloadMax, swarmStoredHeaderSize)
 	if err != nil {
@@ -302,7 +315,7 @@ func EncodeSwarmStored(blockchainPublicKey ed25519.PublicKey, stored *SwarmStore
 		for _, ranges := range stored.Files {
 			if size := 2 + len(ranges)*swarmRangeSize; size > space {
 				more = true
-				if countBlocks > 0 || len(files) > 0 || space < 2+swarmRangeSize {
+				if space < 2+swarmRangeSize {
 					break
 				}
 
