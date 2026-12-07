@@ -214,7 +214,6 @@ func testKeywordAnnounceBackend(t *testing.T, peers int) (backend *Backend, out 
 	backend, out = testAnnounceBackend(t, 0, peers)
 	silent = make(map[string]bool)
 
-	backend.nodesDHT.TimeoutSearch, backend.nodesDHT.TimeoutIR = time.Second, 50*time.Millisecond
 	backend.nodesDHT.SendRequest = func(request *dht.InformationRequest) {
 		var ignored [][]byte
 		for id := range silent {

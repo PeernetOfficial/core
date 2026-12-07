@@ -4,7 +4,8 @@ Copyright:  2026 Kleissner Ventures Ltd
 Author:     Peter Kleissner
 
 Joining and leaving the swarm of a blockchain (whitepaper § Protocol, § Swarm). A peer that stores data of a blockchain joins its swarm with a Join
-to the gamma peers closest to the Peer ID of the blockchain, repeated every 12 hours, and leaves it with a Leave to the peers it sent the Join to.
+to the gamma peers closest to the Peer ID of the blockchain and to the beta closest peers of the second path of the lookup for them, repeated every 12 hours,
+and leaves it with a Leave to the peers it sent the Join to.
 
 The swarm of the own blockchain is joined once the blockchain has a block. The swarm of another blockchain is joined on request of the client, see SwarmJoin:
 for data of it that the user requested. For a copy that the blockchain cache keeps without such a request, the swarm is joined only if the setting CacheJoinSwarm is on.
@@ -170,7 +171,7 @@ func (backend *Backend) swarmLeave(blockchainPublicKey ed25519.PublicKey, now ti
 	return sent
 }
 
-// swarmOwnDue joins the swarm of the own blockchain if a Join is due at the time now, see swarmJoinDue. The Join goes to the gamma closest peers to the own Peer ID in the routing table.
+// swarmOwnDue joins the swarm of the own blockchain if a Join is due at the time now, see swarmJoinDue. The Join goes to the peers that a lookup for the own Peer ID finds, see swarmClosest.
 // The count of blocks of the blockchain record is the height, with COMPLETE_BLOCKS. It leaves the swarm if the blockchain has no block.
 func (backend *Backend) swarmOwnDue(now time.Time) {
 	_, height, version := backend.UserBlockchain.Header()
@@ -184,17 +185,13 @@ func (backend *Backend) swarmOwnDue(now time.Time) {
 		return
 	}
 
-	var peers []*PeerInfo
-	for _, node := range backend.nodesDHT.GetClosestContacts(gamma, backend.peerPublicKey) {
-		peers = append(peers, node.Info.(*PeerInfo))
-	}
-
-	backend.swarmJoin(backend.peerPublicKey, version, height, protocol.BlockchainFlagCompleteBlocks, peers, now)
+	backend.swarmJoin(backend.peerPublicKey, version, height, protocol.BlockchainFlagCompleteBlocks, backend.swarmClosest(backend.peerPublicKey), now)
 }
 
 // SwarmJoin joins the swarm of a blockchain other than the own one. The client calls it when this peer stores data of the blockchain that the user requested:
 // blocks of it in the blockchain cache, or files of its file records in the warehouse. participants are peers that data of the blockchain was received from.
-// The Join is sent to the gamma peers closest to the Peer ID of the blockchain that answer a lookup for it, and to the participants that are in the peer list.
+// The Join is sent to the gamma peers closest to the Peer ID of the blockchain that answer a lookup for it, to the beta closest peers that answer on the second path of the lookup,
+// and to the participants that are in the peer list.
 // It is repeated every 12 hours, and after a change of the blocks stored once the last Join is 10 minutes ago, until SwarmLeave is called. Non-blocking: the first Join is sent at once by autoSwarmJoin.
 // The blockchain record states the version and the count of the blocks that the blockchain cache stores of the blockchain, with COMPLETE_BLOCKS if they are the blocks 0 to count-1;
 // without a block of the blockchain it states the version 0 and the count 0. A further call adds participants; the Join is sent to them at once.
@@ -263,7 +260,8 @@ func (backend *Backend) swarmCacheJoins(blockchainPublicKey ed25519.PublicKey) b
 	return found
 }
 
-// swarmClosest returns the gamma peers closest to the Peer ID of the blockchain that answered a lookup for it and are in the peer list. It returns when the lookup ends.
+// swarmClosest returns the peers that a Join for the blockchain goes to: the gamma peers closest to the Peer ID of the blockchain that answered a lookup for it,
+// and the beta closest peers that answered on the second path of the lookup, each peer once. They are peers of the peer list. It returns when the lookup ends.
 func (backend *Backend) swarmClosest(blockchainPublicKey ed25519.PublicKey) (peers []*PeerInfo) {
 	search, err := backend.nodesDHT.FindBlockchain(blockchainPublicKey)
 	if err != nil {
@@ -280,17 +278,11 @@ func (backend *Backend) swarmClosest(blockchainPublicKey ed25519.PublicKey) (pee
 		}
 	}
 
-	for _, node := range search.ClosestAnswered(gamma) {
-		if peer := backend.PeerlistLookup(node.ID); peer != nil {
-			peers = append(peers, peer)
-		}
-	}
-
-	return peers
+	return backend.lookupClosest(search, gamma)
 }
 
-// swarmOtherDue joins the swarm of a blockchain other than the own one if a Join is due at the time now, see swarmJoinDue. The Join goes to the gamma closest peers to the Peer ID of the blockchain
-// that answer a lookup for it, and to the participants. If no Join is due, it is sent to the participants that are not among the peers a Join was sent to.
+// swarmOtherDue joins the swarm of a blockchain other than the own one if a Join is due at the time now, see swarmJoinDue. The Join goes to the peers that a lookup for the Peer ID of the blockchain finds,
+// see swarmClosest, and to the participants. If no Join is due, it is sent to the participants that are not among the peers a Join was sent to.
 // The blockchain record states the version and the count of the blocks that the blockchain cache stores of the blockchain, with COMPLETE_BLOCKS if they are the blocks 0 to count-1;
 // without a block of the blockchain the version 0 and the count 0.
 func (backend *Backend) swarmOtherDue(blockchainPublicKey ed25519.PublicKey, participants []*PeerInfo, now time.Time) {
@@ -406,7 +398,7 @@ func (backend *Backend) swarmsWait(interval time.Duration) (isRequested bool) {
 
 // autoSwarmJoin sends the Joins and Leaves that are due, see swarmsDue: the Join for a blockchain every 12 hours, and after a change of its version or count of blocks.
 // Whether a Join or a Leave is due is checked every minute, and at once when the client requests a swarm with SwarmJoin:
-// the first Join for the own blockchain is sent once it has a block and the routing table holds a peer.
+// the first Join for the own blockchain is sent once it has a block and a peer answers the lookup for the own Peer ID.
 func (backend *Backend) autoSwarmJoin() {
 	for {
 		backend.swarmsDue(time.Now())
