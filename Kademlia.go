@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"errors"
+	"math/rand"
 	"time"
 
 	"github.com/PeernetOfficial/core/dht"
@@ -56,6 +57,8 @@ func (backend *Backend) initKademlia() {
 
 	backend.nodesDHT.NewNodeAddresses = newNodeAddresses
 
+	backend.nodesDHT.TrustNode = backend.trustNode
+
 	backend.nodesDHT.FilterSearchStatus = backend.Filters.DHTSearchStatus
 }
 
@@ -94,6 +97,46 @@ addressLoop:
 	peer.targetAddresses = addresses
 
 	return reported
+}
+
+// trustNode returns the peer of the trust list that a lookup for the peers that store a blockchain and a lookup for the peers that announced a keyword also ask (whitepaper § Protocol):
+// a root peer of the peer list, picked at random. The trust list is the root peers of the seed list. Without a root peer in the peer list it returns nil, and the lookup has one path.
+func (backend *Backend) trustNode() (node *dht.Node) {
+	var peers []*PeerInfo
+
+	for publicKey := range rootPeers {
+		if peer := backend.PeerlistLookup(publicKey[:]); peer != nil {
+			peers = append(peers, peer)
+		}
+	}
+
+	if len(peers) == 0 {
+		return nil
+	}
+
+	peer := peers[rand.Intn(len(peers))]
+
+	return &dht.Node{ID: peer.PublicKey, Info: peer}
+}
+
+// lookupClosest returns the peers that a record is stored at after a lookup for its key: the count closest peers that answered on the first path of the lookup
+// and the beta closest peers that answered on its second path, each peer once. A peer that is not in the peer list is left out. It is called when the lookup has ended.
+func (backend *Backend) lookupClosest(search *dht.SearchClient, count int) (peers []*PeerInfo) {
+	seen := make(map[[ed25519.PublicKeySize]byte]struct{})
+
+	for _, node := range append(search.ClosestAnswered(count), search.ClosestAnsweredSecond(beta)...) {
+		peerKey := publicKey2Array(node.ID)
+		if _, ok := seen[peerKey]; ok {
+			continue
+		}
+		seen[peerKey] = struct{}{}
+
+		if peer := backend.PeerlistLookup(node.ID); peer != nil {
+			peers = append(peers, peer)
+		}
+	}
+
+	return peers
 }
 
 // refreshBuckets runs one refresh of the routing table: a lookup for the own Peer ID, and a lookup for a random ID in every bucket that holds fewer peers than the bucket size,
@@ -207,6 +250,8 @@ type BlockchainStoring struct {
 // Each storing peer that a peer reports is handed over on the Storing channel of the search, the Info of its StoringNode is a *BlockchainStoring. A peer may be reported by several peers.
 // The caller reads the channel until TerminateSignal of the search is closed. The lookup ends when the gamma closest peers known have all answered, or when no peer is left to ask;
 // the caller may end it earlier by terminating the search.
+// The lookup also asks one peer of the trust list, see trustNode. The peers that it reports, and the peers that they report in turn, are a second path: the lookup ends when
+// the beta closest peers known on the second path have all answered as well, or when no peer is left to ask on it. The storing peers reported on the second path are handed over like those of the first.
 func (backend *Backend) FindBlockchain(publicKey ed25519.PublicKey) (search *dht.SearchClient, err error) {
 	return backend.nodesDHT.FindBlockchain(publicKey)
 }
@@ -225,6 +270,7 @@ type KeywordAnnouncing struct {
 // Each announcing peer that a peer reports is handed over on the Announcing channel of the search, the Info of its AnnouncingNode is a *KeywordAnnouncing. A peer may be reported by several peers.
 // The caller reads the channel until TerminateSignal of the search is closed. The lookup ends when the delta closest peers known have all answered, or when no peer is left to ask;
 // the caller may end it earlier by terminating the search.
+// The lookup also asks one peer of the trust list and follows a second path, as FindBlockchain describes it. The announcing peers reported on the second path are handed over like those of the first.
 func (backend *Backend) FindKeyword(keyword string, limit uint8) (search *dht.SearchClient, err error) {
 	if limit == 0 {
 		return nil, errors.New("invalid limit")

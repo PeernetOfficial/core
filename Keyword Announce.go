@@ -3,8 +3,8 @@ File Name:  Keyword Announce.go
 Copyright:  2026 Kleissner Ventures Ltd
 Author:     Peter Kleissner
 
-Announcing keywords of the own blockchain in DHT C (whitepaper § Protocol, § File Discovery): a C_STORE_KEYWORD request to the delta peers closest to the key of the keyword,
-repeated every 12 hours, and sent after a change of the keyword record. The keywords are those of the names of the file records of the own blockchain.
+Announcing keywords of the own blockchain in DHT C (whitepaper § Protocol, § File Discovery): a C_STORE_KEYWORD request to the delta peers closest to the key of the keyword
+and to the beta closest peers of the second path of the lookup for them, repeated every 12 hours, and sent after a change of the keyword record. The keywords are those of the names of the file records of the own blockchain.
 */
 
 package core
@@ -197,6 +197,7 @@ func (backend *Backend) keywordSelfAnnouncing(key []byte, now time.Time) (result
 
 // announceKeyword announces a keyword of the own blockchain in the given version: it looks up the delta closest peers to the key of the keyword in DHT A
 // and sends a C_STORE_KEYWORD request with the keyword record, signed at the current time, to those that answered and are in the peer list.
+// The request is also sent to the beta closest peers that answered on the second path of the lookup, to each peer once.
 // It returns the count of peers the request was sent to. Blocking until the lookup ended.
 func (backend *Backend) announceKeyword(own *keywordOwn, version uint64) (sent int) {
 	search, err := backend.nodesDHT.FindKeyword(own.key[:], 0)
@@ -213,11 +214,9 @@ func (backend *Backend) announceKeyword(own *keywordOwn, version uint64) (sent i
 		return 0
 	}
 
-	for _, node := range search.ClosestAnswered(delta) {
-		if peer := backend.PeerlistLookup(node.ID); peer != nil {
-			peer.sendAnnouncement(false, &protocol.Requests{StoreKeyword: []protocol.KeywordRecord{record}}, nil)
-			sent++
-		}
+	for _, peer := range backend.lookupClosest(search, delta) {
+		peer.sendAnnouncement(false, &protocol.Requests{StoreKeyword: []protocol.KeywordRecord{record}}, nil)
+		sent++
 	}
 
 	return sent

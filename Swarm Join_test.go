@@ -27,7 +27,7 @@ type testAnnounceOut struct {
 }
 
 // testAnnounceBackend returns a backend with a blockchain of the given height and the count of peers in the peer list and the routing table.
-// Each Announcement that is sent is appended to out.
+// Each peer answers a lookup at once and reports the 20 closest peers of the routing table to the key. Each Announcement that is sent is appended to out.
 func testAnnounceBackend(t *testing.T, height, peers int) (backend *Backend, out *[]testAnnounceOut) {
 	backend, network := testBackendLoopback(t)
 	backend.UserBlockchain = testBlockchain(t, backend.peerPrivateKey, height)
@@ -38,6 +38,14 @@ func testAnnounceBackend(t *testing.T, height, peers int) (backend *Backend, out
 	}
 	if count := backend.nodesDHT.NumNodes(); count != peers {
 		t.Fatalf("the routing table holds %d peers, expected %d", count, peers)
+	}
+
+	backend.nodesDHT.TimeoutSearch, backend.nodesDHT.TimeoutIR = time.Second, 50*time.Millisecond
+	backend.nodesDHT.SendRequest = func(request *dht.InformationRequest) {
+		for _, node := range request.Nodes {
+			request.QueueResult(&dht.NodeMessage{SenderID: node.ID, Closest: backend.nodesDHT.GetClosestContacts(20, request.Key)})
+			request.Done()
+		}
 	}
 
 	out = &[]testAnnounceOut{}
@@ -85,7 +93,7 @@ func testSwarmJoined(backend *Backend, blockchainPublicKey ed25519.PublicKey) *s
 }
 
 // TestSwarmJoinOwn checks the Join for the own blockchain: one Join with a valid blockchain record of the own blockchain
-// to each of the 20 closest peers to the own Peer ID in the routing table, to all peers if there are fewer. The swarm of a blockchain of height 0 is not joined.
+// to each of the 20 closest peers to the own Peer ID that answer a lookup for it, to all peers if there are fewer. The swarm of a blockchain of height 0 is not joined.
 func TestSwarmJoinOwn(t *testing.T) {
 	for _, test := range []struct {
 		height, peers, expected int
@@ -101,10 +109,23 @@ func TestSwarmJoinOwn(t *testing.T) {
 		self := backend.peerPublicKey
 		now := time.Now()
 
+		// lookups counts the peers that are sent a request of a lookup, which is for the peers that store the own blockchain.
+		lookups, send := 0, backend.nodesDHT.SendRequest
+		backend.nodesDHT.SendRequest = func(request *dht.InformationRequest) {
+			if request.Action != dht.ActionFindBlockchain || !bytes.Equal(request.Key, self) {
+				t.Errorf("height %d, %d peers: request of a lookup with the action %d for the key %x", test.height, test.peers, request.Action, request.Key)
+			}
+			lookups += len(request.Nodes)
+			send(request)
+		}
+
 		backend.swarmOwnDue(now)
 
 		if len(*out) != test.expected || len(*announcements) != 0 {
 			t.Fatalf("height %d, %d peers: %d Swarm messages and %d Announcements, expected %d and none", test.height, test.peers, len(*out), len(*announcements), test.expected)
+		}
+		if expected := min(test.height, 1) * min(test.peers, 20); lookups != expected {
+			t.Fatalf("height %d, %d peers: %d peers were sent a request of the lookup, expected %d", test.height, test.peers, lookups, expected)
 		}
 		if joined := testSwarmJoined(backend, self); (joined != nil) != (test.expected > 0) || joined != nil && len(joined.peers) != test.expected {
 			t.Fatalf("height %d, %d peers: swarm joined %t, expected %t", test.height, test.peers, joined != nil, test.expected > 0)
@@ -1029,13 +1050,63 @@ func TestSwarmJoinOtherLive(t *testing.T) {
 	}
 }
 
+// TestSwarmJoinSecondPath checks the Join with a lookup that has a second path, see testSecondPath, for the own blockchain and for another one: one Join to each of the 20 closest peers
+// that answered on the first path and to each of the 5 closest peers that answered on the second path, to a peer on both paths once. The Leave goes to the same peers.
+func TestSwarmJoinSecondPath(t *testing.T) {
+	other, _, _ := ed25519.GenerateKey(rand.Reader)
+
+	for _, test := range []string{"own blockchain", "other blockchain"} {
+		backend, _ := testAnnounceBackend(t, 2, 25)
+		backend.swarms.wake = make(chan struct{}, 1)
+		out := testSwarmCollect(t, backend)
+		now := time.Now()
+
+		key := backend.peerPublicKey
+		if test == "other blockchain" {
+			key = other
+			if err := backend.SwarmJoin(key); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		expected, trust := testSecondPath(t, backend, key)
+
+		backend.swarmsDue(now)
+
+		var sent []testSwarmOut
+		for _, message := range *out {
+			if message.msg.BlockchainPublicKey.Equal(key) {
+				sent = append(sent, message)
+			}
+		}
+
+		if len(sent) != 24 || len(expected) != 24 {
+			t.Fatalf("%s: %d Joins sent, expected 24", test, len(sent))
+		}
+		for n, message := range sent {
+			if !bytes.Equal(message.receiver, expected[n]) || message.receiver.Equal(trust.PublicKey) || message.msg.Control != protocol.SwarmControlJoin {
+				t.Fatalf("%s: message %d with the control %d is sent to peer %x, expected a Join to %x", test, n, message.msg.Control, message.receiver, expected[n])
+			}
+			if !protocol.BlockchainRecordValid(backend.peerPublicKey, &message.msg.Record, now) {
+				t.Fatalf("%s: the blockchain record of Join %d is not valid", test, n)
+			}
+		}
+
+		*out = nil
+		if left := backend.swarmLeave(key, now.Add(time.Minute)); left != 24 {
+			t.Fatalf("%s: %d Leaves sent, expected 24", test, left)
+		}
+		testSwarmSent(t, test+", Leave", out, protocol.SwarmControlLeave, key, expected...)
+	}
+}
+
 // TestSwarmClosest checks the peers that a Join for another blockchain goes to when more than 20 peers answer the lookup: the 20 closest of them.
 // The routing table holds the 5 peers that are farthest from the Peer ID of the blockchain; the lookup starts with them and they report the 20 closer ones.
 func TestSwarmClosest(t *testing.T) {
 	backend, _, _ := testKeywordAnnounceBackend(t, 25)
 	key, _, _ := ed25519.GenerateKey(rand.Reader)
 
-	sorted, all := testSwarmSorted(backend, key), backend.nodesDHT.Nodes()
+	sorted, closest := testSwarmSorted(backend, key), backend.nodesDHT.GetClosestContacts(20, key)
 	for _, peerKey := range sorted[:20] {
 		backend.nodesDHT.RemoveNode(peerKey)
 	}
@@ -1047,7 +1118,7 @@ func TestSwarmClosest(t *testing.T) {
 	backend.nodesDHT.SendRequest = func(request *dht.InformationRequest) {
 		for _, node := range request.Nodes {
 			answered[string(node.ID)] = true
-			request.QueueResult(&dht.NodeMessage{SenderID: node.ID, Closest: all})
+			request.QueueResult(&dht.NodeMessage{SenderID: node.ID, Closest: closest})
 			request.Done()
 		}
 	}

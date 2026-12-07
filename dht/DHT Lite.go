@@ -22,7 +22,7 @@ type DHT struct {
 	// The alpha amount of nodes will be contacted in parallel for finding the target.
 	alpha int
 
-	// A lookup for a node ends when the beta closest nodes known have all answered.
+	// A lookup for a node ends when the beta closest nodes known have all answered. The second path of a lookup ends when the beta closest nodes known on it have all answered.
 	beta int
 
 	// A lookup for the nodes that store a blockchain ends when the gamma closest nodes known have all answered.
@@ -39,6 +39,10 @@ type DHT struct {
 	// NewNodeAddresses is called when a result of a search for a node reports the node searched for and it is known already.
 	// It returns the reported node with the addresses that are not among those of the known nodes, or nil if it has none. The node returned is sent the request.
 	NewNodeAddresses func(known []*Node, reported *Node) (node *Node)
+
+	// TrustNode returns a node of the trust list, or nil if there is none. A search for the nodes that store a blockchain and a search for the nodes that announced a keyword
+	// send it the request with their first requests. The nodes that it reports, and the nodes that they report in turn, are the second path of the search.
+	TrustNode func() (node *Node)
 
 	// FilterSearchStatus is called with updates of searches in the DHT
 	FilterSearchStatus func(client *SearchClient, function, format string, v ...interface{})
@@ -59,6 +63,7 @@ func NewDHT(self *Node, bits, bucketSize, alpha, beta, gamma, delta int) *DHT {
 		gamma:              gamma,
 		delta:              delta,
 		NewNodeAddresses:   func(known []*Node, reported *Node) (node *Node) { return nil },
+		TrustNode:          func() (node *Node) { return nil },
 		FilterSearchStatus: func(client *SearchClient, function, format string, v ...interface{}) {},
 		TimeoutSearch:      10 * time.Second,
 		TimeoutIR:          6 * time.Second,
@@ -151,12 +156,14 @@ func (dht *DHT) FindNode(key []byte) (node *Node, err error) {
 // Each storing node that a node reports is handed over on the Storing channel of the search; the caller reads it until TerminateSignal is closed.
 // Each node is asked for the gamma closest nodes to the key and for the nodes that store the blockchain.
 // The search ends when the gamma closest nodes known have all answered, or when no node is left to ask. The caller may end it earlier with Terminate.
+// With a node of the trust list, see TrustNode, the search has a second path: it ends when the beta closest nodes known on the second path have all answered as well, or when no node is left to ask on it.
 func (dht *DHT) FindBlockchain(key []byte) (search *SearchClient, err error) {
 	if len(key)*8 != dht.ht.bBits {
 		return nil, errors.New("invalid key size")
 	}
 
 	search = dht.NewSearch(ActionFindBlockchain, key, dht.TimeoutSearch, dht.TimeoutIR, dht.alpha)
+	search.second = dht.TrustNode()
 	search.LogStatus = func(function, format string, v ...interface{}) {
 		dht.FilterSearchStatus(search, function, format, v...)
 	}
@@ -171,6 +178,7 @@ func (dht *DHT) FindBlockchain(key []byte) (search *SearchClient, err error) {
 // Each announcing node that a node reports is handed over on the Announcing channel of the search; the caller reads it until TerminateSignal is closed.
 // With the limit 0 no announcing nodes are requested and none are handed over: the search finds the nodes closest to the key, see ClosestAnswered.
 // The search ends when the delta closest nodes known have all answered, or when no node is left to ask. The caller may end it earlier with Terminate.
+// With a node of the trust list, see TrustNode, the search has a second path: it ends when the beta closest nodes known on the second path have all answered as well, or when no node is left to ask on it.
 func (dht *DHT) FindKeyword(key []byte, limit uint8) (search *SearchClient, err error) {
 	if len(key)*8 != dht.ht.bBits {
 		return nil, errors.New("invalid key size")
@@ -178,6 +186,7 @@ func (dht *DHT) FindKeyword(key []byte, limit uint8) (search *SearchClient, err 
 
 	search = dht.NewSearch(ActionFindKeyword, key, dht.TimeoutSearch, dht.TimeoutIR, dht.alpha)
 	search.limit = limit
+	search.second = dht.TrustNode()
 	search.LogStatus = func(function, format string, v ...interface{}) {
 		dht.FilterSearchStatus(search, function, format, v...)
 	}

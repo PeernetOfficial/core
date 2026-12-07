@@ -8,6 +8,7 @@ package dht
 
 import (
 	"bytes"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -30,12 +31,20 @@ func testCollectStoring(search *SearchClient) (storing []*SearchResult) {
 // TestLookupBlockchain searches for the nodes that store a blockchain in a simulated network of 2000 nodes, with nodes that answer at once and nodes that answer delayed, one at a time in random order.
 // One of the gamma closest nodes to the key reports two storing nodes: the closest one, the 6th, the 13th or the 20th. In every 8th search the key is the ID of a node, which reports itself as storing node.
 // The search must end when the gamma closest nodes have all answered and hand over every storing node, without waiting for a timeout: it runs in a synctest bubble and the clock of the bubble does not advance.
+// The searches are run with one path, and with a second path through a node of the trust list, which is a node of the network that reports the closest nodes of the whole network.
+// The nodes of the second path that answered, the closest first, start with the beta closest nodes of the network.
 func TestLookupBlockchain(t *testing.T) {
 	network := testNetwork2000(t)
-	defer func() { network.storing = nil }()
+	defer func() { network.storing, network.trust = nil, nil }()
 	random := testRandom(2)
 
-	for _, delayed := range []bool{false, true} {
+	for _, test := range []struct{ second, delayed bool }{{false, false}, {false, true}, {true, false}, {true, true}} {
+		delayed, paths := test.delayed, "one path"
+		network.trust = nil
+		if test.second {
+			network.trust, paths = network.ids[1000], "a second path"
+		}
+
 		lookups, requests, activeMax := 200, 0, 0
 		newID := func() []byte { return testID(t) }
 		if delayed {
@@ -89,6 +98,12 @@ func TestLookupBlockchain(t *testing.T) {
 					}
 				}
 
+				if second := lookup.search.ClosestAnsweredSecond(20); test.second {
+					testCompareNodes(t, fmt.Sprintf("lookup %d: second path", n), second[:min(5, len(second))], closest[:5])
+				} else if len(second) != 0 {
+					t.Fatalf("lookup %d: %d nodes answered on a second path, the search has one path", n, len(second))
+				}
+
 				if len(storing) != len(expected) {
 					t.Fatalf("lookup %d: %d storing nodes handed over, expected %d", n, len(storing), len(expected))
 				}
@@ -100,7 +115,7 @@ func TestLookupBlockchain(t *testing.T) {
 					delete(expected, string(result.StoringNode.ID))
 				}
 
-				if max := MaxRequests; lookup.requests > max {
+				if max := len(lookup.search.paths) * MaxRequests; lookup.requests > max {
 					t.Fatalf("lookup %d: %d requests sent, expected at most %d", n, lookup.requests, max)
 				}
 
@@ -114,9 +129,9 @@ func TestLookupBlockchain(t *testing.T) {
 		synctest.Test(t, run)
 
 		if delayed {
-			t.Logf("%d lookups with delayed answers, %.1f requests per lookup, at most %d requests under way at once", lookups, float64(requests)/float64(lookups), activeMax)
+			t.Logf("%s: %d lookups with delayed answers, %.1f requests per lookup, at most %d requests under way at once", paths, lookups, float64(requests)/float64(lookups), activeMax)
 		} else {
-			t.Logf("%d lookups, %.1f requests per lookup", lookups, float64(requests)/float64(lookups))
+			t.Logf("%s: %d lookups, %.1f requests per lookup", paths, lookups, float64(requests)/float64(lookups))
 		}
 	}
 }
@@ -416,8 +431,8 @@ func TestLookupBlockchainClosest(t *testing.T) {
 	testCollectStoring(search)
 
 	// The nodes of the first two results are accepted and sent the request, the nodes of the third result are left out.
-	if len(requests) != 21 || len(search.list.Nodes) != 21 {
-		t.Fatalf("%d nodes were sent the request and %d nodes are in the search list, expected 21", len(requests), len(search.list.Nodes))
+	if len(requests) != 21 || len(search.paths[0].list.Nodes) != 21 {
+		t.Fatalf("%d nodes were sent the request and %d nodes are in the search list, expected 21", len(requests), len(search.paths[0].list.Nodes))
 	}
 	for number, node := range reported {
 		if count := requests[string(node.ID)]; (count == 1) != (number >= 10) {
@@ -587,6 +602,7 @@ func testLookupBlockchainMore(t *testing.T) {
 }
 
 // TestLookupNodeClosest checks the count of closest nodes that a search for a node accepts from one node: MaxClosest in total, the limit of its request.
+// They are the first nodes that the node reports, whether the search knows them already or not.
 func TestLookupNodeClosest(t *testing.T) {
 	key := testID(t)
 	nodeA := &Node{ID: testIDDistance(key, 1000)}
@@ -622,12 +638,43 @@ func TestLookupNodeClosest(t *testing.T) {
 	<-search.TerminateSignal
 
 	// The 4 nodes of the first result and the first node of the second result are accepted and sent the request, the other nodes are left out.
-	if MaxClosest != 5 || len(requests) != 6 || len(search.list.Nodes) != 6 {
-		t.Fatalf("%d nodes were sent the request and %d nodes are in the search list, expected 6", len(requests), len(search.list.Nodes))
+	if MaxClosest != 5 || len(requests) != 6 || len(search.paths[0].list.Nodes) != 6 {
+		t.Fatalf("%d nodes were sent the request and %d nodes are in the search list, expected 6", len(requests), len(search.paths[0].list.Nodes))
 	}
 	for number, node := range reported {
 		if count := requests[string(node.ID)]; (count == 1) != (number >= 8 || number == 4) {
 			t.Errorf("reported node %d was sent %d requests", number+1, count)
 		}
+	}
+
+	// The routing table holds nodes B, C, D and E as well. Node A reports them and two nodes that are closer to the key: its first 5 nodes are accepted, B to E and the first of the two.
+	dht = NewDHT(&Node{ID: testID(t)}, 256, 20, 5, 5, 20, 20)
+	dht.AddNode(nodeA)
+	table := []*Node{{ID: testIDDistance(key, 1001)}, {ID: testIDDistance(key, 1002)}, {ID: testIDDistance(key, 1003)}, {ID: testIDDistance(key, 1004)}}
+	for _, node := range table {
+		dht.AddNode(node)
+	}
+
+	requests = make(map[string]int)
+
+	dht.SendRequest = func(request *InformationRequest) {
+		for _, node := range request.Nodes {
+			requests[string(node.ID)]++
+
+			message := &NodeMessage{SenderID: node.ID}
+			if bytes.Equal(node.ID, nodeA.ID) {
+				message.Closest = append(append([]*Node{}, table...), reported[0], reported[1])
+			}
+			request.QueueResult(message)
+			request.Done()
+		}
+	}
+
+	search = dht.NewSearch(ActionFindNode, key, 2*time.Second, time.Second, 5)
+	search.SearchAway()
+	<-search.TerminateSignal
+
+	if len(requests) != 6 || requests[string(reported[0].ID)] != 1 || requests[string(reported[1].ID)] != 0 {
+		t.Fatalf("known nodes reported first: %d nodes were sent the request, the first new node %d times and the second %d times, expected 6 nodes and the first new node only", len(requests), requests[string(reported[0].ID)], requests[string(reported[1].ID)])
 	}
 }

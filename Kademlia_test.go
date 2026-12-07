@@ -12,6 +12,7 @@ import (
 	"crypto/rand"
 	"net"
 	"slices"
+	"sort"
 	"testing"
 	"time"
 
@@ -123,6 +124,185 @@ func TestFindBlockchainRequest(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("the lookup did not end")
 	}
+}
+
+// TestTrustNode checks the peer of the trust list that a lookup asks: a root peer of the peer list, picked at random. Without a root peer in the peer list there is none.
+func TestTrustNode(t *testing.T) {
+	testRootPeers(t)
+
+	backend, network := testBackendLoopback(t)
+	backend.initKademlia()
+
+	testPeerSocket(t, backend, network)
+
+	if node := backend.nodesDHT.TrustNode(); node != nil {
+		t.Fatalf("no root peer: peer %x returned", node.ID)
+	}
+
+	// Three root peers. Two of them are in the peer list, one of the two is not in the routing table.
+	root1, _, _ := testPeerSocket(t, backend, network)
+	root2, _, _ := testPeerSocket(t, backend, network)
+	root3, _, _ := ed25519.GenerateKey(rand.Reader)
+	for _, publicKey := range []ed25519.PublicKey{root1.PublicKey, root2.PublicKey, root3} {
+		rootPeers[publicKey2Array(publicKey)] = &rootPeer{publicKey: publicKey, backend: backend}
+	}
+	backend.nodesDHT.RemoveNode(root2.PublicKey)
+
+	picked := make(map[*PeerInfo]int)
+	for n := 0; n < 200; n++ {
+		node := backend.nodesDHT.TrustNode()
+		if node == nil {
+			t.Fatalf("two root peers in the peer list: no peer returned")
+		}
+
+		peer, ok := node.Info.(*PeerInfo)
+		if !ok || !bytes.Equal(node.ID, peer.PublicKey) {
+			t.Fatalf("two root peers in the peer list: node %x returned without its peer", node.ID)
+		}
+		picked[peer]++
+	}
+	if len(picked) != 2 || picked[root1] == 0 || picked[root2] == 0 {
+		t.Fatalf("two root peers in the peer list: %d peers were picked in 200 calls, the first root peer %d times and the second %d times", len(picked), picked[root1], picked[root2])
+	}
+
+	backend.PeerlistRemove(root1)
+	backend.PeerlistRemove(root2)
+
+	if node := backend.nodesDHT.TrustNode(); node != nil {
+		t.Fatalf("root peers removed from the peer list: peer %x returned", node.ID)
+	}
+}
+
+// TestLookupTrustPeer checks that a lookup for a blockchain and a lookup for a keyword send their request to the peer of the trust list as well: a root peer of the peer list that is not in the routing table.
+// A lookup for a peer sends its request to the peers of the routing table.
+func TestLookupTrustPeer(t *testing.T) {
+	testRootPeers(t)
+
+	backend, network := testBackendLoopback(t)
+	backend.initKademlia()
+	backend.nodesDHT.TimeoutSearch, backend.nodesDHT.TimeoutIR = time.Second, 100*time.Millisecond
+
+	peer, _, _ := testPeerSocket(t, backend, network)
+	root, _, _ := testPeerSocket(t, backend, network)
+	rootPeers[publicKey2Array(root.PublicKey)] = &rootPeer{publicKey: root.PublicKey, backend: backend}
+	backend.nodesDHT.RemoveNode(root.PublicKey)
+
+	type sent struct {
+		receiver ed25519.PublicKey
+		requests *protocol.Requests
+	}
+	out := make(chan sent, 10)
+	backend.Filters.MessageOutAnnouncement = func(receiverPublicKey ed25519.PublicKey, peer *PeerInfo, packet *protocol.PacketRaw, requests *protocol.Requests) {
+		out <- sent{receiverPublicKey, requests}
+	}
+
+	// check fails the test unless one Announcement was sent to each of the receivers, each with an A_FIND_PEER request for the key with the limit.
+	check := func(name string, key []byte, limit uint8, receivers ...*PeerInfo) (requests *protocol.Requests) {
+		t.Helper()
+
+		expected := make(map[string]int)
+		for _, receiver := range receivers {
+			expected[string(receiver.PublicKey)]++
+		}
+
+		for count := len(out); count > 0; count-- {
+			message := <-out
+			requests = message.requests
+			if requests == nil || len(requests.FindPeer) != 1 || !bytes.Equal(requests.FindPeer[0].Key, key) || requests.FindPeer[0].Limit != limit || requests.FindSelf != 0 || len(requests.StoreKeyword) != 0 {
+				t.Fatalf("%s: unexpected Announcement: %+v", name, requests)
+			}
+			expected[string(message.receiver)]--
+		}
+		for receiver, count := range expected {
+			if count != 0 {
+				t.Fatalf("%s: the count of Announcements to peer %x is off by %d", name, receiver, -count)
+			}
+		}
+
+		return requests
+	}
+
+	// The peers do not answer: each lookup ends when its requests timed out.
+	key, _, _ := ed25519.GenerateKey(rand.Reader)
+
+	search, err := backend.FindBlockchain(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-search.TerminateSignal
+
+	if requests := check("lookup for a blockchain", key, gamma, peer, root); len(requests.FindBlockchain) != 1 || !bytes.Equal(requests.FindBlockchain[0].Key, key) || len(requests.FindKeyword) != 0 {
+		t.Fatalf("lookup for a blockchain: unexpected Announcement: %+v", requests)
+	}
+
+	if search, err = backend.FindKeyword("bitcoin", 30); err != nil {
+		t.Fatal(err)
+	}
+	<-search.TerminateSignal
+
+	if requests := check("lookup for a keyword", protocol.KeywordKey("bitcoin"), delta, peer, root); len(requests.FindKeyword) != 1 || requests.FindKeyword[0].Limit != 30 || len(requests.FindBlockchain) != 0 {
+		t.Fatalf("lookup for a keyword: unexpected Announcement: %+v", requests)
+	}
+
+	if _, found, err := backend.FindNode(key, time.Second); err != nil || found != nil {
+		t.Fatalf("lookup for a peer: unexpected result: %v", err)
+	}
+
+	if requests := check("lookup for a peer", key, dht.MaxClosest, peer); len(requests.FindBlockchain) != 0 || len(requests.FindKeyword) != 0 {
+		t.Fatalf("lookup for a peer: unexpected Announcement: %+v", requests)
+	}
+}
+
+// testSecondPath sets up the lookups of a backend for the key with a second path. The routing table of the backend holds more than 20 peers: each one answers a lookup without reporting a peer.
+// A further peer of the peer list is the peer of the trust list. It reports the closest peer of the routing table and 6 further peers of the peer list that are farther from the key than that peer.
+// They answer without reporting a peer. It returns the Peer IDs of the peers that a record for the key is stored at after a lookup, in the order of lookupClosest: the 20 closest peers of the routing table,
+// then the 4 closest of the 6 further peers, which are with the closest peer of the routing table the 5 closest peers of the second path. It returns the peer of the trust list as well.
+func testSecondPath(t *testing.T, backend *Backend, key []byte) (expected [][]byte, trust *PeerInfo) {
+	network := backend.networks.networks4[0]
+	sorted := testSwarmSorted(backend, key)
+	if len(sorted) <= 20 {
+		t.Fatalf("the routing table holds %d peers, expected more than 20", len(sorted))
+	}
+
+	// further adds a peer to the peer list that is not in the routing table.
+	further := func() (peer *PeerInfo) {
+		peer, _, _ = testPeerSocket(t, backend, network)
+		backend.nodesDHT.RemoveNode(peer.PublicKey)
+		return peer
+	}
+
+	trust = further()
+
+	reported := []*dht.Node{{ID: sorted[0], Info: backend.PeerlistLookup(sorted[0])}}
+	for len(reported) < 7 {
+		if peer := further(); isCloser(sorted[0], peer.PublicKey, key) {
+			reported = append(reported, &dht.Node{ID: peer.PublicKey, Info: peer})
+		}
+	}
+
+	backend.nodesDHT.TrustNode = func() *dht.Node { return &dht.Node{ID: trust.PublicKey, Info: trust} }
+	backend.nodesDHT.SendRequest = func(request *dht.InformationRequest) {
+		for _, node := range request.Nodes {
+			message := &dht.NodeMessage{SenderID: node.ID}
+			if bytes.Equal(node.ID, trust.PublicKey) {
+				message.Closest = reported
+			}
+
+			request.QueueResult(message)
+			request.Done()
+		}
+	}
+
+	// The peers of the second path, the closest to the key first: the closest peer of the routing table, then the further peers.
+	second := append([]*dht.Node{}, reported...)
+	sort.Slice(second, func(i, j int) bool { return isCloser(second[i].ID, second[j].ID, key) })
+
+	expected = append(expected, sorted[:20]...)
+	for _, node := range second[1:5] {
+		expected = append(expected, node.ID)
+	}
+
+	return expected, trust
 }
 
 // TestFindPeerLimit checks the limit of the requests that a lookup for a peer sends: the count of closest peers that the lookup accepts from a peer.

@@ -207,17 +207,22 @@ func TestKeywordsOwnRefresh(t *testing.T) {
 	refresh("file record deleted", "pokemon:3 bitcoin:3 whitepaper:2 pdf:2")
 }
 
-// testKeywordAnnounceBackend returns a backend with the count of peers in the peer list and the routing table. Each peer answers a lookup at once and reports the peers of the routing table, except the silent ones.
+// testKeywordAnnounceBackend returns a backend with the count of peers in the peer list and the routing table. Each peer answers a lookup at once, except the silent ones,
+// and reports the 20 closest peers of the routing table to the key that are not silent.
 // Each Announcement that is sent is appended to out.
 func testKeywordAnnounceBackend(t *testing.T, peers int) (backend *Backend, out *[]testAnnounceOut, silent map[string]bool) {
 	backend, out = testAnnounceBackend(t, 0, peers)
 	silent = make(map[string]bool)
 
-	backend.nodesDHT.TimeoutSearch, backend.nodesDHT.TimeoutIR = time.Second, 50*time.Millisecond
 	backend.nodesDHT.SendRequest = func(request *dht.InformationRequest) {
+		var ignored [][]byte
+		for id := range silent {
+			ignored = append(ignored, []byte(id))
+		}
+
 		for _, node := range request.Nodes {
 			if !silent[string(node.ID)] {
-				request.QueueResult(&dht.NodeMessage{SenderID: node.ID, Closest: backend.nodesDHT.GetClosestContacts(100, request.Key)})
+				request.QueueResult(&dht.NodeMessage{SenderID: node.ID, Closest: backend.nodesDHT.GetClosestContacts(20, request.Key, ignored...)})
 				request.Done()
 			}
 		}
@@ -321,6 +326,50 @@ func TestAnnounceKeyword(t *testing.T) {
 			if age := now.Unix() - int64(record.Time); age < 0 || age > 60 {
 				t.Fatalf("%s: keyword record is %d seconds old", name, age)
 			}
+		}
+	}
+}
+
+// TestAnnounceKeywordSecondPath checks the announce of a keyword with a lookup that has a second path, see testSecondPath: one C_STORE_KEYWORD request to each of the 20 closest peers
+// that answered on the first path and to each of the 5 closest peers that answered on the second path, to a peer on both paths once.
+func TestAnnounceKeywordSecondPath(t *testing.T) {
+	key := protocol.KeywordKey("bitcoin")
+
+	backend, out, _ := testKeywordAnnounceBackend(t, 25)
+
+	testBlockchainAppend(t, backend, 1)
+	testAddFiles(t, backend, "Bitcoin.pdf")
+	if err := backend.keywordsOwnRefresh(); err != nil {
+		t.Fatal(err)
+	}
+
+	var keywordKey [protocol.HashSize]byte
+	copy(keywordKey[:], key)
+	own := backend.keywordsOwn.keywords[keywordKey]
+	if own == nil {
+		t.Fatalf("the keyword is not among the keywords to announce: %s", testKeywordsOwn(backend))
+	}
+
+	expected, trust := testSecondPath(t, backend, key)
+
+	*out = nil
+	if sent := backend.announceKeyword(own, 7); sent != 24 || len(*out) != 24 || len(expected) != 24 {
+		t.Fatalf("%d sent and %d Announcements, expected 24", sent, len(*out))
+	}
+
+	now := time.Now()
+
+	for n, message := range *out {
+		if !bytes.Equal(message.receiver, expected[n]) || message.receiver.Equal(trust.PublicKey) {
+			t.Fatalf("Announcement %d is sent to peer %x, expected %x", n, message.receiver, expected[n])
+		}
+
+		requests := message.requests
+		if requests == nil || len(requests.StoreKeyword) != 1 || requests.FindSelf != 0 || len(requests.FindPeer) != 0 || len(requests.FindBlockchain) != 0 || len(requests.FindKeyword) != 0 {
+			t.Fatalf("unexpected requests in Announcement %d: %+v", n, requests)
+		}
+		if record := requests.StoreKeyword[0]; !bytes.Equal(record.Key[:], key) || record.Version != 7 || !protocol.KeywordRecordValid(backend.peerPublicKey, &record, now) {
+			t.Fatalf("Announcement %d: the keyword record is not the one of the keyword in version 7, or it is not valid", n)
 		}
 	}
 }
