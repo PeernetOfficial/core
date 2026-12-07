@@ -1,0 +1,98 @@
+/*
+File Name:  Transfer Hash Tree.go
+Copyright:  2026 Kleissner Ventures Ltd
+Author:     Peter Kleissner
+
+Transfer of the hash tree of a file (whitepaper § Transfer, Request hash tree; § Blockchain, Hash Tree).
+*/
+
+package core
+
+import (
+	"errors"
+	"io"
+
+	"github.com/PeernetOfficial/core/hashtree"
+	"github.com/PeernetOfficial/core/protocol"
+	"github.com/PeernetOfficial/core/warehouse"
+)
+
+// hashTreeWriteSize is the count of bytes of a hash tree that is received which are checked and stored in one step. It is a count of whole nodes.
+var hashTreeWriteSize = 1024 * hashtree.NodeSize
+
+// Errors of a download of a hash tree.
+var (
+	ErrHashTreeInvalid    = errors.New("hash tree: a node that the peer sent is not valid")     // The nodes before it are stored. The transfer is ended.
+	ErrHashTreeIncomplete = errors.New("hash tree: the peer sent a part of the hash tree only") // The nodes that the peer sent are stored.
+	ErrHashTreeFileSize   = errors.New("hash tree: the size of the file differs from the size that the warehouse stores for the file")
+)
+
+// storedHashTree returns the size of the file, and the size of the encoded hash tree of the file that the peer stores from the offset on.
+// It is 0 if the peer does not store the whole hash tree of the file, and at the end of the hash tree. A file of at most one fragment has no hash tree.
+func (backend *Backend) storedHashTree(hash []byte, offset uint64) (fileSize, size uint64) {
+	if backend.UserWarehouse == nil {
+		return 0, 0
+	}
+
+	fileSize, treeSize, complete := backend.UserWarehouse.HashTreeStored(hash)
+	if !complete || offset >= treeSize {
+		return fileSize, 0
+	}
+
+	return fileSize, treeSize - offset
+}
+
+// HashTreeDownload requests the hash tree of a file from the remote peer and stores it in the warehouse. The hash and the size of the file are those of its file record.
+// It requests the bytes that follow the ones of the hash tree that the warehouse stores, and checks each node against the file hash as it arrives.
+// It returns nil once the warehouse stores the whole hash tree: fragments of the file are written from then on, see warehouse.WriteFragment. A file of at most one fragment has no hash tree.
+// With a node that is not valid it ends the transfer and returns ErrHashTreeInvalid. If the peer sends a part of the hash tree only, it returns ErrHashTreeIncomplete.
+// In both cases the valid nodes received are stored, and a further call continues after them, with this peer or another one. A peer that does not store the hash tree answers Not available.
+func (peer *PeerInfo) HashTreeDownload(hash []byte, fileSize uint64) (err error) {
+	wh := peer.Backend.UserWarehouse
+	if wh == nil {
+		return errors.New("hash tree: no warehouse")
+	}
+
+	treeSize := hashtree.Size(fileSize)
+	if treeSize == 0 {
+		return nil
+	}
+
+	// The size of the file is 0 here if the warehouse stores nothing of the file.
+	fileSizeStored, offset, complete := wh.HashTreeStored(hash)
+	if fileSizeStored != 0 && fileSizeStored != fileSize {
+		return ErrHashTreeFileSize
+	} else if complete {
+		return nil
+	}
+
+	reader, _, transferSize, _, err := peer.transferRequest(protocol.TransferControlRequestHashTree, hash, offset, treeSize-offset)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+
+	buffer := make([]byte, hashTreeWriteSize)
+
+	// A part of a node at the end of what the peer sends is not read.
+	for remaining := transferSize / hashtree.NodeSize * hashtree.NodeSize; remaining > 0; {
+		nodes := buffer[:min(uint64(len(buffer)), remaining)]
+		if _, err = io.ReadFull(reader, nodes); err != nil {
+			return err
+		}
+
+		complete, status, err := wh.WriteHashTree(hash, fileSize, offset, nodes)
+		if status == warehouse.StatusErrorHashMismatch {
+			return ErrHashTreeInvalid
+		} else if status != warehouse.StatusOK {
+			return err
+		} else if complete {
+			return nil
+		}
+
+		offset += uint64(len(nodes))
+		remaining -= uint64(len(nodes))
+	}
+
+	return ErrHashTreeIncomplete
+}

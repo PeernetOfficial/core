@@ -34,11 +34,12 @@ func (peer *PeerInfo) transferMaxPacketSize() uint {
 
 // startFileTransfer starts a file transfer from the local warehouse to the remote peer. fileSize is the size of the file.
 // It sends the header, followed by the file data of the transfer size from the offset on. The warehouse stores that data, as the whole file or as fragments of it.
+// With hashTree it is the transfer of the hash tree of the file: the encoded hash tree is sent in place of the file data, and the offset and the transfer size count its bytes.
 // It returns when all data is acknowledged, or when the transfer ended before.
-func (peer *PeerInfo) startFileTransfer(hash []byte, fileSize uint64, offset, transferSize uint64, liteID protocol.LiteID) (err error) {
+func (peer *PeerInfo) startFileTransfer(hash []byte, hashTree bool, fileSize uint64, offset, transferSize uint64, liteID protocol.LiteID) (err error) {
 	virtualConn := newVirtualPacketConn(peer, true)
 	virtualConn.fileHash = hash
-	virtualConn.Stats = &FileTransferStats{Hash: hash, Direction: DirectionOut, FileSize: fileSize, Offset: offset, Limit: transferSize}
+	virtualConn.Stats = &FileTransferStats{Hash: hash, HashTree: hashTree, Direction: DirectionOut, FileSize: fileSize, Offset: offset, Limit: transferSize}
 	virtualConn.setFileDataSize(transferSize)
 
 	if virtualConn.sender, err = pdt.NewSender(int(peer.transferMaxPacketSize()), virtualConn.sendLite); err != nil {
@@ -53,10 +54,16 @@ func (peer *PeerInfo) startFileTransfer(hash []byte, fileSize uint64, offset, tr
 		return errors.New("lite ID in use")
 	}
 
-	// First send the header (Total File Size, Offset, Transfer Size) and then the file data.
+	// First send the header (Total File Size, Offset, Transfer Size) and then the file data, or the hash tree.
 	if err = protocol.FileTransferWriteHeader(virtualConn.sender, fileSize, offset, transferSize); err == nil && transferSize > 0 {
 		var bytesRead int64
-		if _, bytesRead, err = peer.Backend.UserWarehouse.ReadStored(hash, offset, transferSize, virtualConn.sender); err == nil && uint64(bytesRead) != transferSize {
+		if hashTree {
+			_, bytesRead, err = peer.Backend.UserWarehouse.ReadHashTree(hash, offset, transferSize, virtualConn.sender)
+		} else {
+			_, bytesRead, err = peer.Backend.UserWarehouse.ReadStored(hash, offset, transferSize, virtualConn.sender)
+		}
+
+		if err == nil && uint64(bytesRead) != transferSize {
 			err = errors.New("file ended before the size of the file data")
 		}
 	}
@@ -70,6 +77,12 @@ func (peer *PeerInfo) startFileTransfer(hash []byte, fileSize uint64, offset, tr
 // The caller must close the reader. Closing it before all file data was read ends the transfer.
 // A peer that is reached via a relay is requested via that relay. It fails if the relay does not set RELAY_FILE in its feature bit array.
 func (peer *PeerInfo) FileTransferRequest(hash []byte, offset, limit uint64) (reader io.ReadCloser, fileSize, transferSize uint64, virtualConn *VirtualPacketConn, err error) {
+	return peer.transferRequest(protocol.TransferControlRequestStart, hash, offset, limit)
+}
+
+// transferRequest sends a request with the control to the remote peer: for file data as FileTransferRequest describes it, or for the hash tree of the file.
+// The answer to a request for the hash tree is the encoded hash tree in place of the file data: the offset, the limit and the transfer size count its bytes.
+func (peer *PeerInfo) transferRequest(control uint8, hash []byte, offset, limit uint64) (reader io.ReadCloser, fileSize, transferSize uint64, virtualConn *VirtualPacketConn, err error) {
 	if peer.relayPeer != nil && peer.relayPeer.Features&(1<<protocol.FeatureRelayFile) == 0 {
 		return nil, 0, 0, nil, errors.New("relay does not forward file transfers")
 	}
@@ -85,11 +98,11 @@ func (peer *PeerInfo) FileTransferRequest(hash []byte, offset, limit uint64) (re
 		return nil, 0, 0, nil, err
 	}
 	virtualConn.liteID = liteID.ID
-	stats := &FileTransferStats{Hash: hash, Direction: DirectionIn, Offset: offset, Limit: limit}
+	stats := &FileTransferStats{Hash: hash, HashTree: control == protocol.TransferControlRequestHashTree, Direction: DirectionIn, Offset: offset, Limit: limit}
 	virtualConn.Stats = stats
 
 	// request file transfer
-	err = peer.sendTransfer(protocol.TransferControlRequestStart, protocol.TransferProtocolPDT, hash, virtualConn.liteID, offset, limit, atomic.AddUint32(&peer.messageSequence, 1))
+	err = peer.sendTransfer(control, protocol.TransferProtocolPDT, hash, virtualConn.liteID, offset, limit, atomic.AddUint32(&peer.messageSequence, 1))
 	if err != nil {
 		virtualConn.terminate(TransferEndLocal, err)
 		return nil, 0, 0, nil, err
@@ -171,6 +184,7 @@ func (reader *fileTransferReader) Close() (err error) {
 
 type FileTransferStats struct {
 	Hash      []byte // Hash of the file to transfer
+	HashTree  bool   // Whether the encoded hash tree of the file is transferred in place of file data. The offset and the limit then count its bytes.
 	Direction int    // Direction of the data transfer
 	FileSize  uint64 // File size if known
 	Offset    uint64 // Offset to start the transfer

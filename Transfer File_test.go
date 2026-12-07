@@ -634,7 +634,7 @@ func TestFileTransferReadError(t *testing.T) {
 
 		done := make(chan error, 1)
 		go func() {
-			done <- network.peerA.startFileTransfer(test.hash, test.fileSize, 0, size, transferA.liteID)
+			done <- network.peerA.startFileTransfer(test.hash, false, test.fileSize, 0, size, transferA.liteID)
 		}()
 
 		var reader *fileTransferReader
@@ -908,7 +908,7 @@ func TestTransferLiteIDInUse(t *testing.T) {
 		start func() error
 	}{
 		{"file transfer", func() error {
-			return network.peerA.startFileTransfer(network.hash, 1000, 0, 1000, inUse.liteID)
+			return network.peerA.startFileTransfer(network.hash, false, 1000, 0, 1000, inUse.liteID)
 		}},
 		{"block transfer", func() error {
 			return network.peerA.startBlockTransfer(key, testRanges(0, 1), read, testRanges(0, 1), inUse.liteID)
@@ -1123,7 +1123,9 @@ func TestTransferInvalidData(t *testing.T) {
 		rand.Read(liteID[:])
 
 		done := make(chan error, 1)
-		go func() { done <- server.peer.startFileTransfer(hash, uint64(len(file)), 0, uint64(len(file)), liteID) }()
+		go func() {
+			done <- server.peer.startFileTransfer(hash, false, uint64(len(file)), 0, uint64(len(file)), liteID)
+		}()
 
 		transfer = testTransferOf(t, test.name, server.backend, liteID)
 

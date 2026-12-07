@@ -381,7 +381,23 @@ func (peer *PeerInfo) cmdTransfer(msg *protocol.MessageTransfer, connection *Con
 		}
 
 		// Serve the file data that is stored from the offset on without a gap, at most the limit!
-		go peer.startFileTransfer(msg.Hash, fileSize, msg.Offset, min(msg.Limit, size), msg.LiteID)
+		go peer.startFileTransfer(msg.Hash, false, fileSize, msg.Offset, min(msg.Limit, size), msg.LiteID)
+
+	case protocol.TransferControlRequestHashTree:
+		// A request with a Lite ID that is in use is ignored.
+		if peer.Backend.networks.LiteRouter.LookupLiteID(msg.LiteID) != nil {
+			return
+		}
+
+		// Not available is the answer if the peer does not store the hash tree at the offset of the request.
+		fileSize, size := peer.Backend.storedHashTree(msg.Hash, msg.Offset)
+		if size == 0 {
+			peer.sendTransfer(protocol.TransferControlNotAvailable, msg.TransferProtocol, msg.Hash, msg.LiteID, 0, 0, msg.Sequence)
+			return
+		}
+
+		// Serve the encoded hash tree from the offset on, at most the limit!
+		go peer.startFileTransfer(msg.Hash, true, fileSize, msg.Offset, min(msg.Limit, size), msg.LiteID)
 
 	case protocol.TransferControlNotAvailable:
 		// The transfer with the Lite ID is terminated if the sender is the other peer of that transfer.

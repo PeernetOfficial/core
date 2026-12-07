@@ -14,7 +14,11 @@ Control = 0: Request Start
 42      8      Offset to start reading in the file
 50      8      Limit of bytes to read at the offset
 
-The file data is sent in lite packets.
+Control = 3: Request hash tree
+42      8      Offset to start reading in the encoded hash tree of the file
+50      8      Limit of bytes to read at the offset
+
+The file data and the hash tree are sent in lite packets.
 
 */
 
@@ -26,22 +30,30 @@ import (
 )
 
 // MessageTransfer is the decoded transfer message.
-// It is sent to initiate a file transfer. The file data is sent in lite packets.
+// It is sent to initiate the transfer of file data or of the hash tree of a file. The file data and the hash tree are sent in lite packets.
 type MessageTransfer struct {
 	*MessageRaw             // Underlying raw message.
 	Control          uint8  // Control. See TransferControlX.
 	TransferProtocol uint8  // Transfer protocol: 0 = PDT
 	Hash             []byte // Hash of the file to transfer.
 	LiteID           LiteID // Lite ID of the transfer. It identifies the lite packets of the transfer.
-	Offset           uint64 // Offset to start reading at. Only TransferControlRequestStart.
-	Limit            uint64 // Limit (count of bytes) to read starting at the offset. Only TransferControlRequestStart.
+	Offset           uint64 // Offset to start reading at. Only TransferControlRequestStart and TransferControlRequestHashTree.
+	Limit            uint64 // Limit (count of bytes) to read starting at the offset. Only TransferControlRequestStart and TransferControlRequestHashTree.
 }
 
 const (
 	TransferControlRequestStart = 0 // Request start transfer of file. Data at byte 42 is the offset and the limit to read, each 8 bytes.
 	TransferControlNotAvailable = 1 // Requested file not available
 	TransferControlTerminate    = 2 // Terminate
+
+	// Request the hash tree of the file. Data at byte 42 is the offset and the limit to read, each 8 bytes. They count bytes of the encoded hash tree.
+	TransferControlRequestHashTree = 3
 )
+
+// transferIsRequest returns whether a Transfer message with the control is a request, which has the offset and the limit.
+func transferIsRequest(control uint8) bool {
+	return control == TransferControlRequestStart || control == TransferControlRequestHashTree
+}
 
 const (
 	TransferProtocolPDT = 0 // PDT in lite packets.
@@ -67,7 +79,7 @@ func DecodeTransfer(msg *MessageRaw) (result *MessageTransfer, err error) {
 	copy(result.Hash, msg.Payload[2:2+HashSize])
 	copy(result.LiteID[:], msg.Payload[34:34+LiteIDSize])
 
-	if result.Control == TransferControlRequestStart {
+	if transferIsRequest(result.Control) {
 		// Offset and Limit must be provided after the header.
 		if len(msg.Payload) < transferRequestSize {
 			return nil, errors.New("transfer: invalid minimum length")
@@ -88,10 +100,10 @@ const TransferMaxEmbedSizeLite = internetSafeMTU - PacketLiteLengthMin
 // TransferMaxEmbedSizeLiteRelay is the max size of the data of the transfer protocol in a lite packet that is embedded in a Relay message.
 const TransferMaxEmbedSizeLiteRelay = internetSafeMTU - PacketLengthMin - relayPayloadHeaderSize - PacketLiteLengthMin
 
-// EncodeTransfer encodes a transfer message. Offset and limit are used for TransferControlRequestStart.
+// EncodeTransfer encodes a transfer message. Offset and limit are used for TransferControlRequestStart and TransferControlRequestHashTree.
 func EncodeTransfer(control, transferProtocol uint8, hash []byte, liteID LiteID, offset, limit uint64) (packetRaw []byte, err error) {
 	packetSize := transferPayloadHeaderSize
-	if control == TransferControlRequestStart {
+	if transferIsRequest(control) {
 		packetSize = transferRequestSize
 	}
 
@@ -102,7 +114,7 @@ func EncodeTransfer(control, transferProtocol uint8, hash []byte, liteID LiteID,
 	copy(raw[2:2+HashSize], hash)
 	copy(raw[34:34+LiteIDSize], liteID[:])
 
-	if control == TransferControlRequestStart {
+	if transferIsRequest(control) {
 		binary.LittleEndian.PutUint64(raw[42:42+8], offset)
 		binary.LittleEndian.PutUint64(raw[50:50+8], limit)
 	}

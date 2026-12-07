@@ -17,7 +17,7 @@ import (
 )
 
 // TestTransferMessage checks the bytes of the Transfer messages and that decoding returns their fields.
-// Every message carries the control, the transfer protocol, the file hash and the Lite ID. The request carries the offset and the limit after them.
+// Every message carries the control, the transfer protocol, the file hash and the Lite ID. The request for file data and the request for the hash tree carry the offset and the limit after them.
 // A message that ends before its last field is not decoded.
 func TestTransferMessage(t *testing.T) {
 	hash := make([]byte, HashSize)
@@ -37,6 +37,9 @@ func TestTransferMessage(t *testing.T) {
 	request := binary.LittleEndian.AppendUint64(header(0), offset)
 	request = binary.LittleEndian.AppendUint64(request, limit)
 
+	requestHashTree := binary.LittleEndian.AppendUint64(header(3), offset)
+	requestHashTree = binary.LittleEndian.AppendUint64(requestHashTree, limit)
+
 	for _, test := range []struct {
 		name         string
 		control      uint8
@@ -47,6 +50,8 @@ func TestTransferMessage(t *testing.T) {
 		{"request", TransferControlRequestStart, request, offset, limit},
 		{"not available", TransferControlNotAvailable, header(1), 0, 0},
 		{"terminate", TransferControlTerminate, header(2), 0, 0},
+		{"request for the hash tree", TransferControlRequestHashTree, requestHashTree, offset, limit},
+		{"control that is not defined", 4, header(4), 0, 0},
 	} {
 		raw, err := EncodeTransfer(test.control, transferProtocol, hash, liteID, offset, limit)
 		if err != nil {
@@ -71,8 +76,8 @@ func TestTransferMessage(t *testing.T) {
 		}
 	}
 
-	if len(request) != 58 || len(header(1)) != 42 {
-		t.Errorf("request of %d bytes, expected 58; message without data of %d bytes, expected 42", len(request), len(header(1)))
+	if len(request) != 58 || len(requestHashTree) != 58 || len(header(1)) != 42 {
+		t.Errorf("requests of %d and %d bytes, expected 58; message without data of %d bytes, expected 42", len(request), len(requestHashTree), len(header(1)))
 	}
 }
 
