@@ -1,7 +1,7 @@
 # Locations of important files and folders
 LogFile:          "data/log backend.txt"        # Log file for the backend. It contains informational and error messages.
 BlockchainMain:   "data/blockchain main/"       # Directory of the blockchain file of the user. It contains meta data of shared files, profile data, and social interactions.
-BlockchainGlobal: "data/blockchain global/"     # Blockchain global caches blockchain data from global users. Empty to disable.
+BlockchainGlobal: "data/blockchain global/"     # Directory of the blockchain files of the blockchain cache: blockchain data of other users. Empty to disable.
 WarehouseMain:    "data/warehouse main/"        # Warehouse main stores the actual data of files shared by the end-user.
 SearchIndex:      "data/search index/"          # Local search index of blockchain records. Empty to disable.
 GeoIPDatabase:    "data/GeoLite2-City.mmdb"     # GeoLite2 City database to provide GeoIP information.
@@ -39,8 +39,8 @@ PortForward: 0          # Default not set.
 RelayFile: false
 
 # Global blockchain cache limits
-CacheMaxBlockchainSize: 8388608       # Max size of one cached blockchain in bytes.
-CacheMaxSize:           1073741824    # Max size of all cached blockchains in bytes. 0 = unlimited.
+CacheMaxBlockchainSize: 8388608       # Max size of the blockchain file of one cached blockchain in bytes.
+CacheMaxSize:           1073741824    # Max size of the blockchain files of all cached blockchains in bytes. 0 = unlimited.
 CacheMaxDownloads:      4             # Max count of blockchains downloaded at the same time.
 
 # CacheJoinSwarm enables joining the swarm of each blockchain that the blockchain cache keeps a copy of. The swarms that the client joins with SwarmJoin are joined without it.

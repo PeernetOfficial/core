@@ -807,9 +807,6 @@ func TestSwarmJoinCache(t *testing.T) {
 
 	// A reason asks for the copy of the one without a block.
 	emptyKey, _, _ := ed25519.GenerateKey(rand.Reader)
-	if err := cache.Store.WriteBlockchainHeader(blockchain.NewBlockchainHeader(emptyKey, 4)); err != nil {
-		t.Fatal(err)
-	}
 	testCacheKeep(t, cache, emptyKey)
 
 	// joins fails the test unless the Joins sent are one to each peer with a record of the copy.
@@ -915,7 +912,9 @@ func TestSwarmJoinCache(t *testing.T) {
 	backend.swarmsDue(start.Add(5 * time.Minute))
 	joins("reason set again", start)
 
-	cache.Store.DeleteBlockchain(header)
+	if err := cache.Store.DeleteBlocks(ownerKey); err != nil {
+		t.Fatal(err)
+	}
 	backend.swarmsDue(start.Add(5 * time.Minute))
 	testSwarmSent(t, "copy deleted", out, protocol.SwarmControlLeave, ownerKey, peers...)
 

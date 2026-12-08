@@ -25,7 +25,7 @@ type Config struct {
 	// Locations of important files and folders
 	LogFile          string `yaml:"LogFile"`          // Log file. It contains informational and error messages.
 	BlockchainMain   string `yaml:"BlockchainMain"`   // Directory of the blockchain file of the user. It contains meta data of shared files, profile data, and social interactions.
-	BlockchainGlobal string `yaml:"BlockchainGlobal"` // Blockchain global caches blockchain data from global users. Empty to disable.
+	BlockchainGlobal string `yaml:"BlockchainGlobal"` // Directory of the blockchain files of the blockchain cache: blockchain data of other users. Empty to disable.
 	WarehouseMain    string `yaml:"WarehouseMain"`    // Warehouse main stores the actual data of files shared by the end-user.
 	SearchIndex      string `yaml:"SearchIndex"`      // Local search index of blockchain records. Empty to disable.
 	GeoIPDatabase    string `yaml:"GeoIPDatabase"`    // GeoLite2 City database to provide GeoIP information.
@@ -58,8 +58,8 @@ type Config struct {
 	RelayFile bool `yaml:"RelayFile"`
 
 	// Global blockchain cache limits
-	CacheMaxBlockchainSize uint64 `yaml:"CacheMaxBlockchainSize"` // Max size of one cached blockchain in bytes.
-	CacheMaxSize           uint64 `yaml:"CacheMaxSize"`           // Max size of all cached blockchains in bytes. 0 = unlimited.
+	CacheMaxBlockchainSize uint64 `yaml:"CacheMaxBlockchainSize"` // Max size of the blockchain file of one cached blockchain in bytes.
+	CacheMaxSize           uint64 `yaml:"CacheMaxSize"`           // Max size of the blockchain files of all cached blockchains in bytes. 0 = unlimited.
 	CacheMaxDownloads      uint16 `yaml:"CacheMaxDownloads"`      // Max count of blockchains downloaded at the same time.
 
 	// CacheJoinSwarm enables joining the swarm of each blockchain that the blockchain cache keeps a copy of. The swarms that the client joins with SwarmJoin are joined without it.

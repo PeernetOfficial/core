@@ -17,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/PeernetOfficial/core/blockchain"
 	"github.com/PeernetOfficial/core/dht"
 	"github.com/PeernetOfficial/core/protocol"
 )
@@ -372,7 +371,7 @@ func TestAnnouncementResponseCached(t *testing.T) {
 	self := backend.peerPublicKey
 	now := time.Now()
 
-	other, _, _ := ed25519.GenerateKey(rand.Reader)
+	other, otherPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
 
 	peer1 := testStoringPeerNew(t, backend, "203.0.113.1")
 	peer2 := testStoringPeerNew(t, backend, "203.0.113.2")
@@ -441,38 +440,35 @@ func TestAnnouncementResponseCached(t *testing.T) {
 	height := version + 1 + uint64(mathrand.Intn(100))
 	t.Logf("copy of version %d, height %d", version, height)
 
-	header := &blockchain.MultiBlockchainHeader{PublicKey: other, Version: version, Blocks: testRanges(0, height)}
-	if err := cache.Store.WriteBlockchainHeader(header); err != nil {
-		t.Fatal(err)
+	// store deletes the blocks stored of the blockchain and stores the block ranges of the version.
+	store := func(version uint64, ranges ...protocol.BlockRange) {
+		t.Helper()
+
+		if err := cache.Store.DeleteBlocks(other); err != nil {
+			t.Fatal(err)
+		}
+		testCacheStore(t, cache, otherPrivateKey, version, ranges...)
 	}
+
+	store(version, testRanges(0, height)...)
 	expect("copy", true, version, height, protocol.BlockchainFlagCompleteBlocks)
 
 	// Blocks that are not the blocks 0 to count-1 are reported with their count and without COMPLETE_BLOCKS.
-	header.Blocks = testRanges(0, 2, height, 3)
-	if err := cache.Store.WriteBlockchainHeader(header); err != nil {
-		t.Fatal(err)
-	}
+	store(version, testRanges(0, 2, height, 3)...)
 	expect("blocks with a gap", true, version, 5, 0)
 
-	header.Blocks = testRanges(height, 1)
-	if err := cache.Store.WriteBlockchainHeader(header); err != nil {
-		t.Fatal(err)
-	}
+	store(version, testRanges(height, 1)...)
 	expect("single block", true, version, 1, 0)
 
-	header.Version, header.Blocks = version+1, nil
-	if err := cache.Store.WriteBlockchainHeader(header); err != nil {
-		t.Fatal(err)
-	}
+	store(version + 1)
 	expect("copy without a block", false, 0, 0, 0)
 
-	header.Blocks = testRanges(0, 2)
-	if err := cache.Store.WriteBlockchainHeader(header); err != nil {
-		t.Fatal(err)
-	}
+	store(version+1, testRanges(0, 2)...)
 	expect("copy of a new version", true, version+1, 2, protocol.BlockchainFlagCompleteBlocks)
 
-	cache.Store.DeleteBlockchain(header)
+	if err := cache.Store.DeleteBlocks(other); err != nil {
+		t.Fatal(err)
+	}
 	expect("copy deleted", false, 0, 0, 0)
 }
 
