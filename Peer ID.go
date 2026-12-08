@@ -113,7 +113,7 @@ type PeerInfo struct {
 	blockchainCacheChanged bool       // Whether the peer reported a change of the blockchain version or height that no update was started for yet.
 	blockchainCacheLast    time.Time  // Start of the last update of the copy.
 
-	// Time the blockchain of the peer was last reported to the client.
+	// Time the reasons for which the blockchain of the peer is kept were last set, see BlockchainCache.reported.
 	blockchainCacheReported time.Time
 
 	// statistics

@@ -26,7 +26,7 @@ A reason:
 Offset  Size   Info
 0       1      Reason
 1       8      Date the reason was set
-9       8      Date the reason ends
+9       8      Date the reason was last set
 17      1      Flags of the reason
 
 A block range lists blocks that follow each other in number and in the file:
@@ -86,7 +86,7 @@ type Local struct {
 type Reason struct {
 	Number uint8     // The reason. Its meaning is the one of the software that sets it.
 	Since  time.Time // Date the reason was set
-	Until  time.Time // Date the reason ends
+	Last   time.Time // Date the reason was last set
 	Flags  uint8     // Flags of the reason. Their meaning is the one of the software that sets them.
 }
 
@@ -96,7 +96,7 @@ func (local Local) clone() Local {
 
 	for n := range local.Reasons {
 		local.Reasons[n].Since = time.Unix(local.Reasons[n].Since.Unix(), 0)
-		local.Reasons[n].Until = time.Unix(local.Reasons[n].Until.Unix(), 0)
+		local.Reasons[n].Last = time.Unix(local.Reasons[n].Last.Unix(), 0)
 	}
 
 	return local
@@ -140,7 +140,7 @@ func encodeHeader(fields *headerFields) (raw []byte) {
 		entry := raw[88+n*reasonSize:]
 		entry[0] = reason.Number
 		binary.LittleEndian.PutUint64(entry[1:9], uint64(reason.Since.Unix()))
-		binary.LittleEndian.PutUint64(entry[9:17], uint64(reason.Until.Unix()))
+		binary.LittleEndian.PutUint64(entry[9:17], uint64(reason.Last.Unix()))
 		entry[17] = reason.Flags
 	}
 
@@ -185,7 +185,7 @@ func decodeHeader(raw []byte) (fields *headerFields, err error) {
 		fields.local.Reasons = append(fields.local.Reasons, Reason{
 			Number: entry[0],
 			Since:  time.Unix(int64(binary.LittleEndian.Uint64(entry[1:9])), 0),
-			Until:  time.Unix(int64(binary.LittleEndian.Uint64(entry[9:17])), 0),
+			Last:   time.Unix(int64(binary.LittleEndian.Uint64(entry[9:17])), 0),
 			Flags:  entry[17],
 		})
 	}

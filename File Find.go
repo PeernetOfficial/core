@@ -50,7 +50,7 @@ var (
 // and reads the blocks that it needs: the ones that the peer stores itself, and the others with Get Block from a peer that stores them. A peer that does not send a block that it stores is not requested again.
 // If no peer sends a block of that version, the search runs in the version below it.
 // Each block is checked: it is signed by the publisher, and it is of the version and has the block number that the search reads.
-// A block that is requested is stored in the blockchain cache, see BlockchainCache.StoreBlock, if the client set a reason to keep blocks of the blockchain.
+// A block that is requested is stored in the blockchain cache, which keeps it for the time of the setting CacheURIHours if the setting CacheURI is on.
 //
 // A URI with a File ID of UUID version 7 is searched for by the time of the File ID: the File IDs of a blockchain are in the order of their time, so the block is found by a binary search over the blocks that are stored.
 // A URI with a File ID of another version is searched for in each block that is stored, from block 0 upwards.
@@ -417,7 +417,7 @@ func (find *fileFind) readSource(source *blockSource, first, limit uint64, visit
 
 		// A block that was requested is stored in the blockchain cache. Without a reason to keep blocks of the blockchain, and without room, it is not stored: it is then read for this search only.
 		if cache := find.backend.GlobalBlockchainCache; cache != nil && source.peer != nil {
-			cache.StoreBlock(find.publicKey, raw)
+			cache.storeBlock(find.publicKey, raw, cacheReasonURI)
 		}
 
 		find.proven = true

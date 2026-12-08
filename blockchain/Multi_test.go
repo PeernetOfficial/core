@@ -430,7 +430,7 @@ func TestInitMultiStore(t *testing.T) {
 			}
 		}
 
-		if err := multi.WriteReasons(publicKey, map[uint8]MultiReason{7: {Since: time.Unix(1000, 0), Until: time.Unix(2000, 0), Copy: true}}); err != nil {
+		if err := multi.WriteReasons(publicKey, map[uint8]MultiReason{7: {Since: time.Unix(1000, 0), Last: time.Unix(2000, 0), Copy: true}}); err != nil {
 			t.Fatal(err)
 		}
 
@@ -507,7 +507,7 @@ func TestInitMultiStore(t *testing.T) {
 			}
 		}
 
-		if reasons, permanent, err := multi.ReadReasons(publicKey); err != nil || permanent || len(reasons) != 1 || !reasons[7].Copy || !reasons[7].Until.Equal(time.Unix(2000, 0)) {
+		if reasons, permanent, err := multi.ReadReasons(publicKey); err != nil || permanent || len(reasons) != 1 || !reasons[7].Copy || !reasons[7].Last.Equal(time.Unix(2000, 0)) {
 			t.Fatalf("blockchain %d: reasons %v, permanent %t (%v)", n, reasons, permanent, err)
 		}
 
@@ -555,7 +555,7 @@ func TestInitMultiStore(t *testing.T) {
 	// The file in the sub directory is gone, and its blockchain is written: the new file is created in the directory.
 	if err := os.Remove(paths[1]); err != nil {
 		t.Fatal(err)
-	} else if err = multi.WriteReasons(publicKeys[1], map[uint8]MultiReason{9: {Since: time.Unix(1, 0), Until: time.Unix(2, 0)}}); err != nil {
+	} else if err = multi.WriteReasons(publicKeys[1], map[uint8]MultiReason{9: {Since: time.Unix(1, 0), Last: time.Unix(2, 0)}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -563,7 +563,7 @@ func TestInitMultiStore(t *testing.T) {
 		t.Fatalf("file in the sub directory that is gone: it exists after its blockchain was written (%v)", err)
 	} else if size := testMultiFileSize(t, multi, publicKeys[1]); size != blockchainfile.HeaderSize {
 		t.Fatalf("file in the sub directory that is gone: new file of %d bytes in the directory, expected a header", size)
-	} else if reasons, _, err := multi.ReadReasons(publicKeys[1]); err != nil || len(reasons) != 1 || !reasons[9].Until.Equal(time.Unix(2, 0)) {
+	} else if reasons, _, err := multi.ReadReasons(publicKeys[1]); err != nil || len(reasons) != 1 || !reasons[9].Last.Equal(time.Unix(2, 0)) {
 		t.Fatalf("file in the sub directory that is gone: reasons %v (%v), expected the one written", reasons, err)
 	}
 
@@ -573,7 +573,7 @@ func TestInitMultiStore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reasons := map[uint8]MultiReason{9: {Since: time.Unix(1, 0), Until: time.Unix(2, 0)}}
+	reasons := map[uint8]MultiReason{9: {Since: time.Unix(1, 0), Last: time.Unix(2, 0)}}
 	if err := multi.WriteReasons(publicKeyOther, reasons); err == nil {
 		t.Fatal("directory that is gone: the reasons of a new blockchain were written")
 	} else if err = multi.WriteReasons(publicKeys[2], reasons); err == nil {
@@ -635,15 +635,15 @@ func TestReasons(t *testing.T) {
 	}
 
 	// 8 reasons with random numbers and times. Reason 0 asks for the copy of the blockchain, reason 1 keeps the blocks stored.
-	written := map[uint8]MultiReason{0: {Since: time.Unix(5, 0), Until: time.Unix(6, 0), Copy: true}, 1: {Since: time.Unix(7, 0), Until: time.Unix(8, 0)}}
+	written := map[uint8]MultiReason{0: {Since: time.Unix(5, 0), Last: time.Unix(6, 0), Copy: true}, 1: {Since: time.Unix(7, 0), Last: time.Unix(8, 0)}}
 	for len(written) < MaxReasons {
-		written[uint8(2+mathrand.Intn(254))] = MultiReason{Since: time.Unix(mathrand.Int63n(1<<40), 0), Until: time.Unix(mathrand.Int63n(1<<40), 0), Copy: mathrand.Intn(2) == 1}
+		written[uint8(2+mathrand.Intn(254))] = MultiReason{Since: time.Unix(mathrand.Int63n(1<<40), 0), Last: time.Unix(mathrand.Int63n(1<<40), 0), Copy: mathrand.Intn(2) == 1}
 	}
 	t.Logf("reasons %v", written)
 
 	if err := multi.WriteReasons(publicKey1, written); err != nil {
 		t.Fatal(err)
-	} else if err := multi.WriteReasons(publicKey2, map[uint8]MultiReason{0: {Since: time.Unix(1, 0), Until: time.Unix(2, 0)}}); err != nil {
+	} else if err := multi.WriteReasons(publicKey2, map[uint8]MultiReason{0: {Since: time.Unix(1, 0), Last: time.Unix(2, 0)}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -656,7 +656,7 @@ func TestReasons(t *testing.T) {
 			t.Fatalf("%s: %d reasons read, permanent %t (%v), expected %d", name, len(reasons), permanent, err, len(expected))
 		}
 		for number, reason := range expected {
-			if !reasons[number].Since.Equal(reason.Since) || !reasons[number].Until.Equal(reason.Until) || reasons[number].Copy != reason.Copy {
+			if !reasons[number].Since.Equal(reason.Since) || !reasons[number].Last.Equal(reason.Last) || reasons[number].Copy != reason.Copy {
 				t.Fatalf("%s: reason %d read as %v, expected %v", name, number, reasons[number], reason)
 			}
 		}
@@ -671,7 +671,7 @@ func TestReasons(t *testing.T) {
 	// A 9th reason is refused, for a blockchain with reasons and for one without a file, which gets none.
 	nine := maps.Clone(written)
 	for len(nine) <= MaxReasons {
-		nine[uint8(2+mathrand.Intn(254))] = MultiReason{Since: time.Unix(1, 0), Until: time.Unix(2, 0)}
+		nine[uint8(2+mathrand.Intn(254))] = MultiReason{Since: time.Unix(1, 0), Last: time.Unix(2, 0)}
 	}
 
 	publicKey3, _, _ := ed25519.GenerateKey(rand.Reader)
@@ -727,7 +727,7 @@ func TestReasons(t *testing.T) {
 	}
 
 	// The blockchain is deleted with its reasons.
-	if err := multi.WriteReasons(publicKey2, map[uint8]MultiReason{3: {Since: time.Unix(1, 0), Until: time.Unix(2, 0)}}); err != nil {
+	if err := multi.WriteReasons(publicKey2, map[uint8]MultiReason{3: {Since: time.Unix(1, 0), Last: time.Unix(2, 0)}}); err != nil {
 		t.Fatal(err)
 	} else if err = multi.DeleteBlockchain(publicKey2); err != nil {
 		t.Fatal(err)
@@ -813,7 +813,7 @@ func TestIngestBlockVersion(t *testing.T) {
 		testChainAppend(t, chains[version], 2, 20)
 	}
 
-	if err := multi.WriteReasons(publicKey, map[uint8]MultiReason{1: {Since: time.Unix(1, 0), Until: time.Unix(2, 0)}}); err != nil {
+	if err := multi.WriteReasons(publicKey, map[uint8]MultiReason{1: {Since: time.Unix(1, 0), Last: time.Unix(2, 0)}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -958,7 +958,7 @@ func TestMultiStoreStatistics(t *testing.T) {
 		t.Fatalf("blockchain deleted: callbacks %v, rebuilt %d, expected a second one with 1 block", record.deleted, len(record.rebuilt))
 	}
 
-	if err := multi.WriteReasons(publicKey, map[uint8]MultiReason{1: {Since: time.Unix(1, 0), Until: time.Unix(2, 0)}}); err != nil {
+	if err := multi.WriteReasons(publicKey, map[uint8]MultiReason{1: {Since: time.Unix(1, 0), Last: time.Unix(2, 0)}}); err != nil {
 		t.Fatal(err)
 	} else if err = multi.DeleteBlockchain(publicKey); err != nil {
 		t.Fatal(err)
@@ -984,7 +984,7 @@ func TestMultiStoreRebuilt(t *testing.T) {
 			}
 		}
 
-		reasons := map[uint8]MultiReason{4: {Since: time.Unix(1, 0), Until: time.Unix(2, 0), Copy: true}}
+		reasons := map[uint8]MultiReason{4: {Since: time.Unix(1, 0), Last: time.Unix(2, 0), Copy: true}}
 		if err := multi.WriteReasons(publicKey, reasons); err != nil {
 			t.Fatal(err)
 		}
@@ -1122,7 +1122,7 @@ func TestMultiStoreOpenFiles(t *testing.T) {
 
 	count := multiOpenFiles + 5 + mathrand.Intn(20)
 	publicKeys := make([]ed25519.PublicKey, count)
-	reasons := map[uint8]MultiReason{1: {Since: time.Unix(1, 0), Until: time.Unix(2, 0)}}
+	reasons := map[uint8]MultiReason{1: {Since: time.Unix(1, 0), Last: time.Unix(2, 0)}}
 
 	for n := range publicKeys {
 		publicKeys[n], _, _ = ed25519.GenerateKey(rand.Reader)
@@ -1211,7 +1211,7 @@ func TestMultiStoreOpenFiles(t *testing.T) {
 func TestMultiStoreWriteFailed(t *testing.T) {
 	multi := testMultiStore(t)
 	publicKey, _, _ := ed25519.GenerateKey(rand.Reader)
-	reasons := map[uint8]MultiReason{1: {Since: time.Unix(1, 0), Until: time.Unix(2, 0)}}
+	reasons := map[uint8]MultiReason{1: {Since: time.Unix(1, 0), Last: time.Unix(2, 0)}}
 
 	if err := multi.WriteReasons(publicKey, reasons); err != nil {
 		t.Fatal(err)
@@ -1225,7 +1225,7 @@ func TestMultiStoreWriteFailed(t *testing.T) {
 	entry.file.Close()
 	multi.release(publicKey, entry)
 
-	reasons[2] = MultiReason{Since: time.Unix(3, 0), Until: time.Unix(4, 0)}
+	reasons[2] = MultiReason{Since: time.Unix(3, 0), Last: time.Unix(4, 0)}
 	if err := multi.WriteReasons(publicKey, reasons); err == nil {
 		t.Fatal("the write to a closed file did not fail")
 	}
@@ -1310,7 +1310,7 @@ func TestMultiStoreFlush(t *testing.T) {
 	publicKey2, _, _ := ed25519.GenerateKey(rand.Reader)
 	publicKey3, _, _ := ed25519.GenerateKey(rand.Reader)
 	chain := testChain(t, privateKey1, 2, 20)
-	reasons := map[uint8]MultiReason{1: {Since: time.Unix(1, 0), Until: time.Unix(2, 0)}}
+	reasons := map[uint8]MultiReason{1: {Since: time.Unix(1, 0), Last: time.Unix(2, 0)}}
 
 	if err := multi.Flush(); err != nil || written() != 0 {
 		t.Fatalf("empty store: %v, %d blockchains written", err, written())
@@ -1418,7 +1418,7 @@ func TestMultiStoreConcurrent(t *testing.T) {
 						failures <- "block not found, or it differs from the block"
 					}
 
-					if err := multi.WriteReasons(chain.publicKey, map[uint8]MultiReason{uint8(number): {Since: time.Unix(1, 0), Until: time.Unix(2, 0)}}); err != nil {
+					if err := multi.WriteReasons(chain.publicKey, map[uint8]MultiReason{uint8(number): {Since: time.Unix(1, 0), Last: time.Unix(2, 0)}}); err != nil {
 						failures <- "writing the reasons: " + err.Error()
 					}
 				}
