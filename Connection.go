@@ -77,15 +77,15 @@ func (peer *PeerInfo) IsVirtual() bool {
 	return peer.isVirtual
 }
 
-// GetConnections returns the list of connections
+// GetConnections returns a copy of the list of active or inactive connections.
 func (peer *PeerInfo) GetConnections(active bool) (connections []*Connection) {
 	peer.RLock()
 	defer peer.RUnlock()
 
 	if active {
-		return peer.connectionActive
+		return slices.Clone(peer.connectionActive)
 	}
-	return peer.connectionInactive
+	return slices.Clone(peer.connectionInactive)
 }
 
 // IsConnectionActive checks if the peer has an active connection that can be used to send and receive messages

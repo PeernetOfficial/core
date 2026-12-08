@@ -113,6 +113,46 @@ func TestPingAllRemovePeer(t *testing.T) {
 	}
 }
 
+// TestPingAllEveryConnection checks that one pass handles every connection of a peer. The connections of a peer without incoming packets
+// become inactive in the same pass. Once they are expired they are removed in the same pass, and the peer with them.
+func TestPingAllEveryConnection(t *testing.T) {
+	backend, network := testBackendLoopback(t)
+
+	peer := testPeerLoopback(t, backend, network, 3)
+	connections := peer.GetConnections(true)
+
+	status := func(expected int) bool {
+		for _, connection := range connections {
+			if connection.Status != expected {
+				return false
+			}
+		}
+		return true
+	}
+
+	// No packet arrived on any connection for an hour.
+	for _, connection := range connections {
+		connection.LastPacketIn = time.Now().Add(-time.Hour)
+	}
+
+	backend.pingAll()
+
+	if !status(ConnectionInactive) || len(peer.connectionActive) != 0 || len(peer.connectionInactive) != len(connections) {
+		t.Fatalf("silent peer: all connections inactive %t, %d active and %d inactive connections", status(ConnectionInactive), len(peer.connectionActive), len(peer.connectionInactive))
+	}
+
+	// The inactive connections expire.
+	for _, connection := range connections {
+		connection.Expires = time.Now().Add(-time.Second)
+	}
+
+	backend.pingAll()
+
+	if !status(ConnectionRemoved) || len(peer.connectionInactive) != 0 || backend.PeerlistLookup(peer.PublicKey) != nil {
+		t.Fatalf("silent peer: all connections removed %t, %d inactive connections, in peer list %t", status(ConnectionRemoved), len(peer.connectionInactive), backend.PeerlistLookup(peer.PublicKey) != nil)
+	}
+}
+
 // testPeerFarBucket adds a peer to the peer list whose Peer ID falls into the bucket of the farthest peers. It has one active connection to a socket on the loopback address.
 func testPeerFarBucket(t *testing.T, backend *Backend, network *Network) (peer *PeerInfo, privateKey ed25519.PrivateKey) {
 	for {
