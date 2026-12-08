@@ -516,8 +516,8 @@ func TestFindFileID(t *testing.T) {
 	}
 }
 
-// TestFindFilePath searches for file records by folder and file name, from block 0 upwards. A path names a folder if a file record is in the folder of the path or in a folder below it,
-// and otherwise the first file record with the folder and the file name of the path. A path that ends in "/" names a folder only.
+// TestFindFilePath searches for file records by folder and file name, from block 0 upwards. The first file record that the path names decides: one with the folder and the file name of the path
+// is the file record, and one in the folder of the path or in a folder below it makes it the path of a folder. A path that ends in "/" names a folder only.
 // Folder and file name are compared without regard to case. The search ends at the first block that is not read.
 func TestFindFilePath(t *testing.T) {
 	chain := testFileChainNew(t)
@@ -538,6 +538,7 @@ func TestFindFilePath(t *testing.T) {
 	chain.add(record("", "photos"), record("Photos", "b.jpg"))                         // Block 7: File ID 8, 9
 	chain.add(record("straße/😂", "🚀 1.txt"), record("K", "ſ"), record("a/b", ""))      // Block 8: File ID 10, 11, 12
 	chain.add(record("Late", "late.txt"), record("", "late"), record("x/y/z", "deep")) // Block 9: File ID 13, 14, 15
+	chain.add(record("", "Same"), record("same/sub", "a.txt"))                         // Block 10: File ID 16, 17
 
 	_, blocks := chain.blocks()
 
@@ -575,10 +576,11 @@ func TestFindFilePath(t *testing.T) {
 		{"x", isFolder}, {"x/y", isFolder}, {"X/Y/Z/", isFolder}, {"x/y/z/deep", 15}, {"x/y/z/deep/", notFound}, {"y/z", notFound}, {"x/z", notFound},
 		{"Doc", notFound}, {"Docs/Ol", notFound}, {"Docs/Old/x", notFound}, {"Docs/Paper", notFound}, {"Docs/x.txt", notFound}, {"Old", notFound},
 
-		// A file and a folder of the same path: the path names the folder, also if the file record of the file comes first.
-		{"music", isFolder}, {"MUSIC", isFolder}, {"music/", isFolder},
+		// A file and a folder of the same path: the file record that comes first decides, in the blockchain and within a block. With "/" at the end the path names the folder.
+		{"music", 4}, {"MUSIC", 4}, {"music/", isFolder},
 		{"photos", isFolder}, {"photos/", isFolder}, {"Photos/a.jpg", 7}, {"photos/B.JPG", 9},
 		{"late", isFolder}, {"Late/late.txt", 13},
+		{"same", 16}, {"SAME/", isFolder}, {"same/sub", isFolder}, {"same/sub/a.txt", 17},
 
 		// Names are compared by character without regard to case, and stand as they are otherwise.
 		{"straße/😂/🚀 1.txt", 10}, {"STRAßE/😂/🚀 1.TXT", 10}, {"strasse/😂/🚀 1.txt", notFound}, {"straße/😂/🚀  1.txt", notFound}, {"straße/😂", isFolder}, {"straße", isFolder},
@@ -597,18 +599,12 @@ func TestFindFilePath(t *testing.T) {
 
 	// The blocks 0 to 5 are stored: the blockchain ends there as far as the source stores it.
 	check("blocks 0 to 5 stored", "Music/Rock/song.mp3", 5, testRanges(0, 6)...)
-	check("blocks 0 to 5 stored", "music", isFolder, testRanges(0, 6)...)
 	check("blocks 0 to 5 stored", "Photos/a.jpg", notFound, testRanges(0, 6)...)
 	check("blocks 0 to 5 stored", "photos", notFound, testRanges(0, 6)...)
 
-	// The blocks 0 to 4 are stored: no file record is in the folder "Music" yet, and the path names the file.
-	check("blocks 0 to 4 stored", "music", 4, testRanges(0, 5)...)
-	check("blocks 0 to 4 stored", "music/", notFound, testRanges(0, 5)...)
-
-	// Block 4 is not stored: the search ends there. A folder is found before it. A file record that is found before it is not returned: a block after it may hold a file record in a folder of the path.
-	check("block 4 not stored", "Docs/Paper.pdf", unavailable, testRanges(0, 4, 5, 5)...)
-	check("block 4 not stored", "Readme.txt", unavailable, testRanges(0, 4, 5, 5)...)
-	check("block 4 not stored", "Docs", isFolder, testRanges(0, 4, 5, 5)...)
+	// Block 4 is not stored: the search ends there. A file record before it is found.
+	check("block 4 not stored", "Docs/Paper.pdf", 1, testRanges(0, 4, 5, 5)...)
+	check("block 4 not stored", "Readme.txt", 0, testRanges(0, 4, 5, 5)...)
 	check("block 4 not stored", "Docs/Old/", isFolder, testRanges(0, 4, 5, 5)...)
 	check("block 4 not stored", "music", unavailable, testRanges(0, 4, 5, 5)...)
 	check("block 4 not stored", "Music/Rock/song.mp3", unavailable, testRanges(0, 4, 5, 5)...)
@@ -624,7 +620,7 @@ func TestFindFilePath(t *testing.T) {
 	for _, test := range []struct {
 		path     string
 		expected int
-	}{{"Readme.txt", 0}, {"Docs/Old/x.txt", 3}, {"music", isFolder}, {"Photos/b.jpg", 9}, {"x/y/z/deep", 15}, {"late", isFolder}, {"nothing", notFound}} {
+	}{{"Readme.txt", 0}, {"Docs/Old/x.txt", 3}, {"music", 4}, {"Photos/b.jpg", 9}, {"x/y/z/deep", 15}, {"late", isFolder}, {"nothing", notFound}} {
 		one, two := testFileSourceNew(0, blocks, testRanges(0, 3, 6, 4)...), testFileSourceNew(0, blocks, testRanges(2, 6)...)
 		file, folder, err := testFileFind(t, &URI{PeerID: chain.publicKey, Type: URIPath, Path: test.path}, one, two)
 
@@ -632,18 +628,19 @@ func TestFindFilePath(t *testing.T) {
 			t.Fatalf("two sources: path %q: found the File ID %s, folder %t, with %v", test.path, file.ID, folder, err)
 		}
 
-		// Each block is read once, from block 0 upwards: up to the block that makes the path the one of a folder, and each block otherwise.
-		// A source is read up to the last block that it stores without a gap.
+		// The search ends at the block with the first file record that the path names.
+		if count := map[string]int{"Readme.txt": 2, "Docs/Old/x.txt": 4, "music": 5, "Photos/b.jpg": 8, "x/y/z/deep": 10, "late": 10, "nothing": 10}[test.path]; len(one.reads)+len(two.reads) != count {
+			t.Fatalf("two sources: path %q: blocks read %v and %v, expected %d blocks", test.path, one.reads, two.reads, count)
+		}
+
+		// Each block is read once, from block 0 upwards. A source is read up to the last block that it stores without a gap.
 		reads := slices.Sorted(slices.Values(append(slices.Clone(one.reads), two.reads...)))
 		for number, read := range reads {
 			if read != uint64(number) {
 				t.Fatalf("two sources: path %q: blocks read %v and %v", test.path, one.reads, two.reads)
 			}
 		}
-		if test.expected != isFolder && (!slices.Equal(one.reads, []uint64{0, 1, 2, 8, 9}) || !slices.Equal(two.reads, []uint64{3, 4, 5, 6, 7})) {
-			t.Fatalf("two sources: path %q: blocks read %v and %v", test.path, one.reads, two.reads)
-		}
-		if test.path == "music" && len(reads) != 6 || test.path == "late" && len(reads) != 10 {
+		if len(reads) == 10 && (!slices.Equal(one.reads, []uint64{0, 1, 2, 8, 9}) || !slices.Equal(two.reads, []uint64{3, 4, 5, 6, 7})) {
 			t.Fatalf("two sources: path %q: blocks read %v and %v", test.path, one.reads, two.reads)
 		}
 	}
@@ -1153,7 +1150,7 @@ func TestFindFilePeers(t *testing.T) {
 	slices.Sort(numbers)
 	testCacheBlocks(t, "another File ID", cache, owner.backend, 0, testNumbersRanges(numbers)...)
 
-	// A path that names a file record: each block that is not stored is requested, from block 0 upwards. A request is for the blocks up to the next one stored.
+	// A path: the blocks from block 0 upwards that are not stored are requested, up to the block with the file record.
 	pathNumber := number + 3
 	uriPath := &URI{PeerID: key, Type: URIPath, Path: fmt.Sprintf("files/FILE %d", pathNumber)}
 
@@ -1163,15 +1160,25 @@ func TestFindFilePeers(t *testing.T) {
 
 	_, _, _, requested = packets.reset()
 	var missing []uint64
-	for block := uint64(0); block < height; block++ {
+	for block := uint64(0); block <= uint64(pathNumber+1); block++ {
 		if !slices.Contains(numbers, block) {
 			missing = append(missing, block)
 		}
 	}
-	if !slices.Equal(requested, testNumbersRanges(missing)) {
+	// A request is for the blocks up to the next one stored. The last request is for the blocks that the publisher stores from its first block on, and ends at the block with the file record.
+	for index, expected := range testNumbersRanges(missing) {
+		if index >= len(requested) || requested[index].Offset != expected.Offset || requested[index].Limit < expected.Limit || index < len(requested)-1 && requested[index].Limit != expected.Limit {
+			t.Fatalf("path: blocks requested %v, blocks that were not stored %v", requested, testNumbersRanges(missing))
+		}
+	}
+	if len(requested) != len(testNumbersRanges(missing)) {
 		t.Fatalf("path: blocks requested %v, blocks that were not stored %v", requested, testNumbersRanges(missing))
 	}
-	testCacheBlocks(t, "path", cache, owner.backend, 0, testRanges(0, height)...)
+
+	header, found, err := cache.Store.ReadBlockchainHeader(key)
+	if err != nil || !found || header.Height < uint64(pathNumber+2) {
+		t.Fatalf("path: blocks %v stored, found %t: %v", header.Blocks, found, err)
+	}
 
 	// The same path again, and the folder: found in the blocks stored, without a packet.
 	if file, _, err := testFindFile(t, backend, uriPath); err != nil || file.ID != owner.ids[pathNumber] {
@@ -1184,13 +1191,12 @@ func TestFindFilePeers(t *testing.T) {
 		t.Fatalf("same path again: %d Announcements, %d Get Block messages and %d Swarm messages sent", announcements, getBlocks, swarms)
 	}
 
-	// A File ID of UUID version 4, in the last block: found in the blocks stored, without a packet.
+	// A File ID of UUID version 4, in the last block: each block is read, and stored.
 	if file, _, err := testFindFile(t, backend, &URI{PeerID: key, Type: URIFileID, FileID: owner.other}); err != nil || file.ID != owner.other {
 		t.Fatalf("File ID of version 4: found the File ID %s: %v", file.ID, err)
 	}
-	if announcements, getBlocks, swarms, _ := packets.reset(); announcements != 0 || getBlocks != 0 || swarms != 0 {
-		t.Fatalf("File ID of version 4: %d Announcements, %d Get Block messages and %d Swarm messages sent", announcements, getBlocks, swarms)
-	}
+	testCacheBlocks(t, "File ID of version 4", cache, owner.backend, 0, testRanges(0, height)...)
+	packets.reset()
 
 	// File records that the blockchain does not have: the lookup runs, and no block is requested since each one is stored.
 	for _, uri := range []*URI{{Type: URIFileID, FileID: uuid.New()}, {Type: URIFileID, FileID: testFileIDTime(fileIDTime(owner.ids[3]))}, {Type: URIPath, Path: "Files/file"}, {Type: URIPath, Path: "File/"}} {

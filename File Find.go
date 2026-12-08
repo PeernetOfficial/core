@@ -55,10 +55,9 @@ var (
 // A URI with a File ID of UUID version 7 is searched for by the time of the File ID: the File IDs of a blockchain are in the order of their time, so the block is found by a binary search over the blocks that are stored.
 // A URI with a File ID of another version is searched for in each block that is stored, from block 0 upwards.
 //
-// A URI with folder and file name is searched for from block 0 upwards, in the blocks that follow each other without a gap. Folder and file name are compared without regard to case.
-// The path names a folder if a file record is in the folder of the path, or in a folder below it: the search ends at the first one. Otherwise it names the first file record with the folder
-// and the file name of the path. A path that ends in "/" has no file name and names a folder only. A path that names a file record is known to name no folder once each block is read:
-// the blocks up to the highest one that the peers store, or that the peer stores itself if the file record is found there.
+// A URI with folder and file name is searched for from block 0 upwards, in the blocks that follow each other without a gap. The search ends at the first file record that the path names:
+// one with the folder and the file name of the path is the file record that the URI names, and one in the folder of the path, or in a folder below it, makes it the URI of a folder.
+// A path that ends in "/" names a folder only. Folder and file name are compared without regard to case.
 //
 // It returns ErrFindFileNotFound if each block that the search needs was read and none has such a file record, and ErrFindFileUnavailable if a block that it needs was not read.
 // A URI of a peer, which names no file record, returns ErrFindFileURI.
@@ -127,8 +126,9 @@ type fileTarget struct {
 	id   uuid.UUID // File ID
 
 	folder     []string // Path: the folders of the path as the path of a folder.
+	isFile     bool     // Path: whether the path may name a file. A path that ends in "/" names a folder only.
 	fileFolder string   // Path: the folder of the path as the path of a file.
-	fileName   string   // Path: the file name of the path as the path of a file. A path that ends in "/" has none: a file record with its folder is in the folder of the path.
+	fileName   string   // Path: the file name of the path as the path of a file.
 }
 
 // newFileTarget returns what the URI names as the target of a search.
@@ -138,7 +138,7 @@ func newFileTarget(uri *URI) (target *fileTarget, err error) {
 		return &fileTarget{isID: true, id: uri.FileID}, nil
 
 	case URIPath:
-		target = &fileTarget{folder: strings.Split(strings.TrimSuffix(uri.Path, "/"), "/")}
+		target = &fileTarget{folder: strings.Split(strings.TrimSuffix(uri.Path, "/"), "/"), isFile: !strings.HasSuffix(uri.Path, "/")}
 
 		if index := strings.LastIndex(uri.Path, "/"); index >= 0 {
 			target.fileFolder, target.fileName = uri.Path[:index], uri.Path[index+1:]
@@ -162,9 +162,9 @@ func fileTagText(file *blockchain.BlockRecordFile, tagType uint16) string {
 	return ""
 }
 
-// match returns what the block holds of the target: the first file record of the block that the target names, and with a path whether a file record of the block is in the folder of the path
-// or in a folder below it.
-func (target *fileTarget) match(block *blockchain.BlockDecoded) (file blockchain.BlockRecordFile, found, folder bool) {
+// match returns the first file record of the block that the target names. With a path, folder is true if that file record is in the folder of the path or in a folder below it:
+// the path names a folder then, and no file record is returned.
+func (target *fileTarget) match(block *blockchain.BlockDecoded) (file blockchain.BlockRecordFile, folder, found bool) {
 	for _, record := range block.RecordsDecoded {
 		record, ok := record.(blockchain.BlockRecordFile)
 		if !ok {
@@ -173,24 +173,24 @@ func (target *fileTarget) match(block *blockchain.BlockDecoded) (file blockchain
 
 		if target.isID {
 			if record.ID == target.id {
-				return record, true, false
+				return record, false, true
 			}
 			continue
 		}
 
 		recordFolder := fileTagText(&record, blockchain.TagFolder)
 
-		if !found && strings.EqualFold(recordFolder, target.fileFolder) && strings.EqualFold(fileTagText(&record, blockchain.TagName), target.fileName) {
-			file, found = record, true
+		if target.isFile && strings.EqualFold(recordFolder, target.fileFolder) && strings.EqualFold(fileTagText(&record, blockchain.TagName), target.fileName) {
+			return record, false, true
 		}
 
 		// The folder of the file record is the folder of the path, or a folder below it: its first folders are those of the path.
 		if folders := strings.Split(recordFolder, "/"); len(folders) >= len(target.folder) && slices.EqualFunc(folders[:len(target.folder)], target.folder, strings.EqualFold) {
-			return file, found, true
+			return file, true, true
 		}
 	}
 
-	return file, found, false
+	return file, false, false
 }
 
 // blockSource stores blocks of a blockchain in one version: the peer itself, or another peer.
@@ -480,13 +480,12 @@ func (find *fileFind) search(target *fileTarget) (file blockchain.BlockRecordFil
 	return find.searchBlocks(target)
 }
 
-// searchBlocks searches for the file record that the target names from block 0 upwards.
-// A File ID is searched for in each block that a source stores, up to the block that holds it.
-// A path is searched for in the blocks that follow each other without a gap: the search ends at the first block that is not read. It names a folder with the first file record in the folder of the path
-// or in a folder below it. Otherwise it names the first file record with its folder and file name, once each block is read: a block after that file record may hold a file record in a folder of the path.
+// searchBlocks searches for the file record that the target names from block 0 upwards. It ends at the first file record that the target names.
+// A path is searched for in the blocks that follow each other without a gap: the search ends at the first block that is not read.
+// A File ID is searched for in each block that a source stores.
 // It returns ErrFindFileNotFound if each block up to the highest one that a source stores was read, and ErrFindFileUnavailable otherwise.
 func (find *fileFind) searchBlocks(target *fileTarget) (file blockchain.BlockRecordFile, folder bool, err error) {
-	found := false                        // Whether a file record that the target names was read. file is the first one.
+	found := false
 	number, total := uint64(0), uint64(0) // The block that is read next, and the count of blocks that were read.
 
 	for {
@@ -498,21 +497,14 @@ func (find *fileFind) searchBlocks(target *fileTarget) (file blockchain.BlockRec
 		}
 
 		count := find.read(number, math.MaxUint64, func(block *blockchain.BlockDecoded) (more bool) {
-			blockFile, blockFound, blockFolder := target.match(block)
-			if blockFound && !found {
-				file, found = blockFile, true
-			}
-			folder = blockFolder
-
-			return !folder && !(found && target.isID)
+			file, folder, found = target.match(block)
+			return !found
 		})
 
-		if folder {
-			return blockchain.BlockRecordFile{}, true, nil
-		} else if found && target.isID {
-			return file, false, nil
+		if found {
+			return file, folder, nil
 		} else if find.stopped() {
-			return blockchain.BlockRecordFile{}, false, ErrFindFileStopped
+			return file, false, ErrFindFileStopped
 		} else if count == 0 && !target.isID {
 			break
 		}
@@ -522,12 +514,10 @@ func (find *fileFind) searchBlocks(target *fileTarget) (file blockchain.BlockRec
 	}
 
 	if total != find.end {
-		return blockchain.BlockRecordFile{}, false, ErrFindFileUnavailable
-	} else if !found {
-		return file, false, ErrFindFileNotFound
+		return file, false, ErrFindFileUnavailable
 	}
 
-	return file, false, nil
+	return file, false, ErrFindFileNotFound
 }
 
 // blockTimes are the times of the File IDs of UUID version 7 of a block.
