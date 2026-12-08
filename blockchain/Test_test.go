@@ -75,19 +75,23 @@ func createBlockRecordFile(data []byte, name, folder string) (file BlockRecordFi
 	return file, nil
 }
 
-func initTestPrivateKey() (blockchain *Blockchain, err error) {
-	// use static test key, otherwise tests will be inconsistent (would otherwise fail to open blockchain database)
+func initTestPrivateKey(t *testing.T) (blockchain *Blockchain, err error) {
+	// use static test key
 	privateKeyTestA := "d65da474861d826edd29c1307f1250d79e9dbf84e3a2449022658445c8d8ed63"
 	privateKeyB, _ := hex.DecodeString(privateKeyTestA)
 	peerPrivateKey := ed25519.NewKeyFromSeed(privateKeyB)
 
 	fmt.Printf("Loaded public key: %s\n", hex.EncodeToString(peerPrivateKey.Public().(ed25519.PublicKey)))
 
-	return Init(peerPrivateKey, "test.blockchain")
+	if blockchain, err = Init(peerPrivateKey, t.TempDir()); err == nil {
+		t.Cleanup(func() { blockchain.Close() })
+	}
+
+	return blockchain, err
 }
 
 func TestBlockchainAdd(t *testing.T) {
-	blockchain, err := initTestPrivateKey()
+	blockchain, err := initTestPrivateKey(t)
 	if err != nil {
 		return
 	}
@@ -116,7 +120,7 @@ func TestBlockchainAdd(t *testing.T) {
 }
 
 func TestBlockchainRead(t *testing.T) {
-	blockchain, err := initTestPrivateKey()
+	blockchain, err := initTestPrivateKey(t)
 	if err != nil {
 		return
 	}
@@ -167,7 +171,7 @@ func printFile(file BlockRecordFile) {
 }
 
 func TestBlockchainDelete(t *testing.T) {
-	blockchain, err := initTestPrivateKey()
+	blockchain, err := initTestPrivateKey(t)
 	if err != nil {
 		return
 	}
@@ -198,7 +202,7 @@ func TestBlockchainDelete(t *testing.T) {
 }
 
 func TestBlockchainProfile(t *testing.T) {
-	blockchain, err := initTestPrivateKey()
+	blockchain, err := initTestPrivateKey(t)
 	if err != nil {
 		return
 	}

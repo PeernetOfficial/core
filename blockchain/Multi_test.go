@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"math"
 	mathrand "math/rand"
@@ -21,12 +22,13 @@ import (
 	"github.com/PeernetOfficial/core/store"
 )
 
-// testChain returns a new blockchain with the count of blocks, held in memory. Each block has a record of the given size with random data.
+// testChain returns a new blockchain with the count of blocks. Each block has a record of the given size with random data.
 func testChain(t *testing.T, privateKey ed25519.PrivateKey, height, recordSize int) (chain *Blockchain) {
-	chain, err := InitStore(privateKey, store.NewMemoryStore())
+	chain, err := Init(privateKey, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { chain.Close() })
 
 	testChainAppend(t, chain, height, recordSize)
 
@@ -75,6 +77,28 @@ func testBlockAlter(raw []byte, offset int, privateKey ed25519.PrivateKey) (alte
 	return altered
 }
 
+// testBlockAboveMaximum returns a block of one byte more than the maximum size, as block 0 of a blockchain, signed by the owner.
+// It is a block of the maximum size with one byte more in its record.
+func testBlockAboveMaximum(t *testing.T, privateKey ed25519.PrivateKey) (raw []byte) {
+	record := BlockRecordRaw{Type: RecordTypeProfile, Data: make([]byte, MaxBlockSize-blockHeaderSize-blockRecordHeaderSize)}
+
+	raw, err := encodeBlock(&Block{OwnerPublicKey: privateKey.Public().(ed25519.PublicKey), RecordsRaw: []BlockRecordRaw{record}}, privateKey)
+	if err != nil || len(raw) != MaxBlockSize {
+		t.Fatalf("block of the maximum size: %d bytes (%v)", len(raw), err)
+	}
+
+	raw = append(raw, 0)
+	binary.LittleEndian.PutUint32(raw[112:116], uint32(len(raw)))
+	binary.LittleEndian.PutUint32(raw[blockHeaderSize+9:blockHeaderSize+13], uint32(len(record.Data)+1))
+	copy(raw[0:64], ed25519.Sign(privateKey, raw[64:]))
+
+	if _, err := decodeBlock(raw, privateKey.Public().(ed25519.PublicKey)); err != nil {
+		t.Fatalf("block above the maximum size: %v", err)
+	}
+
+	return raw
+}
+
 // testStoredRanges returns the blocks stored as block ranges in ascending order.
 func testStoredRanges(stored []bool) (ranges []protocol.BlockRange) {
 	for n, isStored := range stored {
@@ -107,9 +131,6 @@ func TestIngestBlock(t *testing.T) {
 	chainVersion := testChain(t, privateKey, height, 20)
 	chainVersion.DeleteBlockchain()
 	testChainAppend(t, chainVersion, height, 20)
-
-	// A block above the maximum size, as block 0 of a blockchain.
-	chainLarge := testChain(t, privateKey, 1, MaxBlockSize)
 
 	multi := testMultiStore(t)
 	header := NewBlockchainHeader(publicKey, 0)
@@ -182,7 +203,7 @@ func TestIngestBlock(t *testing.T) {
 		expect(name)
 	}
 
-	reject("block above the maximum size", testChainBlock(t, chainLarge, 0))
+	reject("block above the maximum size", testBlockAboveMaximum(t, privateKey))
 
 	// A block with the highest number of 64 bits: the height of a blockchain with it would exceed 64 bits.
 	highest, err := encodeBlock(&Block{OwnerPublicKey: publicKey, LastBlockHash: make([]byte, protocol.HashSize), Number: math.MaxUint64, RecordsRaw: []BlockRecordRaw{{Type: RecordTypeProfile, Data: make([]byte, 20)}}}, privateKey)

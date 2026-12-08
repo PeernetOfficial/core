@@ -24,7 +24,7 @@ const Version = "Alpha 11/2026-12-07"
 type Config struct {
 	// Locations of important files and folders
 	LogFile          string `yaml:"LogFile"`          // Log file. It contains informational and error messages.
-	BlockchainMain   string `yaml:"BlockchainMain"`   // Blockchain main stores the end-users blockchain data. It contains meta data of shared files, profile data, and social interactions.
+	BlockchainMain   string `yaml:"BlockchainMain"`   // Directory of the blockchain file of the user. It contains meta data of shared files, profile data, and social interactions.
 	BlockchainGlobal string `yaml:"BlockchainGlobal"` // Blockchain global caches blockchain data from global users. Empty to disable.
 	WarehouseMain    string `yaml:"WarehouseMain"`    // Warehouse main stores the actual data of files shared by the end-user.
 	SearchIndex      string `yaml:"SearchIndex"`      // Local search index of blockchain records. Empty to disable.

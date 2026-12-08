@@ -143,6 +143,7 @@ Common status codes returned by various endpoints in the `blockchain` package:
 | 3      | StatusCorruptBlockRecord | Error block record encoding.                                    |
 | 4      | StatusDataNotFound       | Requested data not available in the blockchain.                 |
 | 5      | StatusNotInWarehouse     | File to be added to blockchain does not exist in the Warehouse. |
+| 6      | StatusWriteFailed        | Error writing the blockchain file. The blockchain is as it was. |
 
 ### Blockchain Header
 

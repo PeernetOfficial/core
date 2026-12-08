@@ -24,12 +24,13 @@ import (
 	"github.com/PeernetOfficial/core/store"
 )
 
-// testBlockchain returns a blockchain with the count of blocks, held in memory. Each block has one profile record.
+// testBlockchain returns a blockchain with the count of blocks. Each block has one profile record.
 func testBlockchain(t *testing.T, privateKey ed25519.PrivateKey, height int) (result *blockchain.Blockchain) {
-	result, err := blockchain.InitStore(privateKey, store.NewMemoryStore())
+	result, err := blockchain.Init(privateKey, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { result.Close() })
 
 	for n := 0; n < height; n++ {
 		if _, _, status := result.Append([]blockchain.BlockRecordRaw{{Type: blockchain.RecordTypeProfile, Data: []byte{0, 0, byte(n)}}}); status != blockchain.StatusOK {
