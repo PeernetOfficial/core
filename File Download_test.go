@@ -1406,3 +1406,138 @@ func TestByteRangesStore(t *testing.T) {
 		t.Errorf("bytes stored without a byte range")
 	}
 }
+
+// testJoins records the Joins of A that the backend receives.
+func testJoins(backend *Backend, sender ed25519.PublicKey) (joins chan *protocol.MessageSwarm) {
+	joins = make(chan *protocol.MessageSwarm, 10)
+
+	backend.Filters.MessageIn = func(peer *PeerInfo, raw *protocol.MessageRaw, message interface{}) {
+		if msg, isSwarm := message.(*protocol.MessageSwarm); isSwarm && msg.Control == protocol.SwarmControlJoin && peer.PublicKey.Equal(sender) {
+			joins <- msg
+		}
+	}
+
+	return joins
+}
+
+// participants returns the Peer IDs of the participants of the swarm of the blockchain that A requested, in ascending order. requested is false if A did not request the swarm.
+func (download *testDownload) participants(blockchainPublicKey ed25519.PublicKey) (keys []string, requested bool) {
+	download.backendA.swarms.Lock()
+	defer download.backendA.swarms.Unlock()
+
+	peers, requested := download.backendA.swarms.requested[publicKey2Array(blockchainPublicKey)]
+	for key := range peers {
+		keys = append(keys, string(key[:]))
+	}
+	slices.Sort(keys)
+
+	return keys, requested
+}
+
+// TestFileDownloadJoin checks that a download joins the swarm of the blockchain of the file record once a fragment is stored: the Join goes to the peers that answer the lookup for the blockchain,
+// and to the peers that sent a fragment that is stored. A download that stores no fragment joins no swarm, and a download of a file of the own blockchain requests none.
+func TestFileDownloadJoin(t *testing.T) {
+	download := testDownloadNew(t, 3*testFragment+5000)
+	keyA := download.backendA.peerPublicKey
+
+	// The first peer stores the file. The second peer stores no data of the file and answers the lookup. The third peer is not in the routing table of A: the lookup of A does not ask it.
+	backendFile, peerFile := download.storing(true)
+	backendClosest, _ := download.storing(false)
+	backendOther, peerOther := download.storing(false)
+	download.backendA.nodesDHT.RemoveNode(peerOther.PublicKey)
+
+	joinsFile, joinsClosest, joinsOther := testJoins(backendFile, keyA), testJoins(backendClosest, keyA), testJoins(backendOther, keyA)
+
+	if _, requested := download.participants(download.key); requested {
+		t.Fatalf("swarm requested before the download")
+	}
+
+	if err := download.run(download.size, []*PeerInfo{peerFile}, 3, nil); err != nil {
+		t.Fatalf("download: %v", err)
+	}
+	download.expectWhole("file downloaded")
+
+	if keys, requested := download.participants(download.key); !requested || !slices.Equal(keys, []string{string(peerFile.PublicKey)}) {
+		t.Fatalf("swarm requested %t with %d participants, expected the peer that sent the fragments", requested, len(keys))
+	}
+
+	// The request ends the wait for the next check of the swarms, which sends the Join.
+	now := time.Now()
+	if !download.backendA.swarmsWait(5 * time.Second) {
+		t.Fatalf("the download did not end the wait for the next check of the swarms")
+	}
+	download.backendA.swarmsDue(now)
+
+	for name, joins := range map[string]chan *protocol.MessageSwarm{"the peer that sent the fragments": joinsFile, "the peer that answers the lookup": joinsClosest} {
+		select {
+		case msg := <-joins:
+			if !msg.BlockchainPublicKey.Equal(download.key) || msg.Record.Count != 0 || msg.Record.Flags != 0 || !protocol.BlockchainRecordValid(keyA, &msg.Record, now) {
+				t.Fatalf("Join received by %s for blockchain %x, count %d, flags %#x", name, msg.BlockchainPublicKey, msg.Record.Count, msg.Record.Flags)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no Join received by %s", name)
+		}
+	}
+
+	select {
+	case <-joinsOther:
+		t.Fatalf("Join received by a peer that sent no fragment and does not answer the lookup")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	// A peer whose last fragment is not valid: no fragment is stored, and no swarm is joined.
+	download = testDownloadNew(t, 3*testFragment+5000)
+	backendBad, bad := download.storing(true)
+	testFlipByte(t, download.storedPath(backendBad), 3*testFragment+100)
+
+	if err := download.run(download.size, []*PeerInfo{bad}, 3, nil); err != ErrFileDownloadRecord {
+		t.Fatalf("download from a peer with a last fragment that is not valid: %v", err)
+	}
+	if _, requested := download.participants(download.key); requested || download.backendA.swarmsWait(100*time.Millisecond) {
+		t.Fatalf("swarm requested by a download that stored no fragment")
+	}
+
+	// A peer that stores the last fragment, and a peer that stores the first two: the download ends before the file is whole, and the swarm is joined with both as participants.
+	// A peer whose fragments are not valid is no participant.
+	download = testDownloadNew(t, 3*testFragment+5000)
+	_, last := download.storing(false, 3)
+	_, first := download.storing(false, 0, 1)
+	backendBad, bad = download.storing(true)
+	for number := int64(0); number < 4; number++ {
+		testFlipByte(t, download.storedPath(backendBad), number*testFragment+100)
+	}
+
+	if err := download.run(download.size, download.peers, 3, nil); err != ErrFileDownloadIncomplete {
+		t.Fatalf("download from peers that store three fragments: %v", err)
+	}
+	download.expectStored("download from peers that store three fragments", download.size, 0, 1, 3)
+
+	expected := []string{string(last.PublicKey), string(first.PublicKey)}
+	slices.Sort(expected)
+	if keys, requested := download.participants(download.key); !requested || !slices.Equal(keys, expected) {
+		t.Fatalf("swarm requested %t with %d participants, expected the two peers that sent the fragments", requested, len(keys))
+	}
+
+	// A file of one fragment: the peer that sent it is a participant.
+	download = testDownloadNew(t, 1000)
+	_, one := download.storing(true)
+
+	if err := download.run(download.size, download.peers, 3, nil); err != nil {
+		t.Fatalf("download of a file of one fragment: %v", err)
+	}
+	if keys, requested := download.participants(download.key); !requested || !slices.Equal(keys, []string{string(one.PublicKey)}) {
+		t.Fatalf("file of one fragment: swarm requested %t with %d participants", requested, len(keys))
+	}
+
+	// A file of the own blockchain: its swarm is joined without a request.
+	download = testDownloadNew(t, 3*testFragment+5000)
+	_, peer := download.storing(true)
+	download.key = download.backendA.peerPublicKey
+
+	if err := download.run(download.size, []*PeerInfo{peer}, 3, nil); err != nil {
+		t.Fatalf("download of a file of the own blockchain: %v", err)
+	}
+	if _, requested := download.participants(download.key); requested || download.backendA.swarmsWait(100*time.Millisecond) {
+		t.Fatalf("swarm of the own blockchain requested")
+	}
+}
