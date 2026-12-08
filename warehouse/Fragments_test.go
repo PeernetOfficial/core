@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -912,5 +913,20 @@ func TestReadFragmentsLock(t *testing.T) {
 
 	if status, _ := wh.readFragments(hex.EncodeToString(data[:32]), 0, piece); status != StatusFileNotFound {
 		t.Fatalf("file without fragments: status %d", status)
+	}
+}
+
+// TestReadFragmentsOpen checks the status of reading the data of fragments whose file is not opened: StatusFileNotFound if there is no such file, and StatusErrorOpenFile with the error for any other error.
+func TestReadFragmentsOpen(t *testing.T) {
+	wh := testWarehouse(t)
+	piece := make([]byte, 1)
+
+	if status, err := wh.readFragments(strings.Repeat("a", 64), 0, piece); status != StatusFileNotFound || !os.IsNotExist(err) {
+		t.Fatalf("file that does not exist: status %d: %v", status, err)
+	}
+
+	// A file name with a zero byte is not valid: the open returns an error other than not found.
+	if status, err := wh.readFragments(strings.Repeat("a", 63)+"\x00", 0, piece); status != StatusErrorOpenFile || err == nil || os.IsNotExist(err) {
+		t.Fatalf("file name that is not valid: status %d: %v", status, err)
 	}
 }
