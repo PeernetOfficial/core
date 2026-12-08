@@ -1541,3 +1541,63 @@ func TestFileDownloadJoin(t *testing.T) {
 		t.Fatalf("swarm of the own blockchain requested")
 	}
 }
+
+// TestFileDownloadDeleted deletes what the warehouse stores of the file while the download runs, and stores the hash tree again: the fragments that follow are stored, and the download returns
+// ErrFileDownloadIncomplete once it has requested each fragment, as the fragments stored do not cover the file. A further call requests the fragments that are missing.
+func TestFileDownloadDeleted(t *testing.T) {
+	download := testDownloadNew(t, 20*testFragment+5000)
+
+	// The first peer stores the first ten fragments and the last one. The second peer stores the file, and answers the request for stored data once the fragments of the first peer are deleted.
+	numbers := append(testNumbers(0, 9), 20)
+	_, first := download.storing(false, numbers...)
+	backendSecond, second := download.storing(true)
+	_, release := testHold(t, backendSecond, testIsSwarm)
+
+	result := download.start(download.size, download.peers, 3, nil)
+
+	download.wait("fragments of the first peer", func() bool {
+		_, ranges, _ := download.whA.StoredRanges(download.hash)
+		return slices.Equal(ranges, download.fragmentRanges(numbers...)) && atomic.LoadInt32(&first.transfers) == 0
+	})
+	time.Sleep(50 * time.Millisecond)
+
+	if status, err := download.whA.DeleteFragments(download.hash); status != warehouse.StatusOK {
+		t.Fatalf("deleting the fragments: status %d: %v", status, err)
+	}
+	if _, status, err := download.whA.WriteHashTree(download.hash, download.size, 0, download.tree); status != warehouse.StatusOK {
+		t.Fatalf("writing the hash tree: status %d: %v", status, err)
+	}
+	release()
+
+	select {
+	case err := <-result:
+		if err != ErrFileDownloadIncomplete {
+			t.Fatalf("download with fragments that were deleted: %v", err)
+		}
+	case <-time.After(time.Minute):
+		t.Fatalf("the download did not return")
+	}
+	download.expectStored("download with fragments that were deleted", download.size, testNumbers(10, 19)...)
+
+	if requests := download.sent(second); !slices.Equal(requests, []testDownloadRequest{{offset: 10 * testFragment, limit: 10 * testFragment}}) {
+		t.Fatalf("requests to the second peer: %v", requests)
+	}
+
+	// The further call starts from the fragments stored: it requests the last fragment and fragments of the first ten, and the hash tree from no peer.
+	before := len(download.sentAll())
+
+	if err := download.run(download.size, download.peers, 3, nil); err != nil {
+		t.Fatalf("further download: %v", err)
+	}
+	download.expectWhole("further download")
+
+	requests := download.sentAll()[before:]
+	if len(requests) < 2 || requests[0] != (testDownloadRequest{offset: 20 * testFragment, limit: 5000}) {
+		t.Fatalf("requests of the further download: %v, expected the last fragment first", requests)
+	}
+	for _, request := range requests[1:] {
+		if request.tree || request.offset+request.limit > 10*testFragment {
+			t.Fatalf("requests of the further download: %v, expected fragments of the first ten", requests)
+		}
+	}
+}
