@@ -64,7 +64,10 @@ type BlockchainCache struct {
 	sizeMutex    sync.Mutex // Mutex for sizeReserved.
 	sizeReserved uint64     // Size in bytes that running downloads have reserved in the cache.
 
-	reasonsMutex sync.Mutex // Mutex for reading and writing the reasons in the store, and for deleting a blockchain file.
+	reasonsMutex sync.Mutex // Mutex for reading and writing the reasons in the store, for deleting a blockchain file, and for requested.
+
+	// requested are the blockchains that the reason Requested is stored for: each one that it was set for since the start, and all of them once the reasons were checked at start, see expire.
+	requested map[[ed25519.PublicKeySize]byte]struct{}
 
 	backend *Backend
 }
@@ -138,6 +141,7 @@ func (cache *BlockchainCache) rebuilt(publicKey ed25519.PublicKey) {
 
 // Keep keeps the blockchain in the cache as one that the user asked for, for the time of the setting CacheRequestedHours from now on. It returns ErrCacheRequestedOff if the setting CacheRequested is off.
 // The cache downloads the blocks of the blockchain from block 0 on from its owner, while the copy and the cache have room. An owner that is not in the peer list is looked up.
+// The swarm of the blockchain is joined while it is kept so and a block of it is stored, see Backend.swarmCacheJoins.
 func (cache *BlockchainCache) Keep(publicKey ed25519.PublicKey) (err error) {
 	if publicKey.Equal(cache.backend.peerPublicKey) {
 		return errors.New("the own blockchain is not kept in the blockchain cache")
@@ -168,7 +172,52 @@ func (cache *BlockchainCache) Drop(publicKey ed25519.PublicKey) (err error) {
 	}
 	delete(reasons, cacheReasonRequested)
 
-	return cache.Store.WriteReasons(publicKey, reasons)
+	if err = cache.Store.WriteReasons(publicKey, reasons); err != nil {
+		return err
+	}
+	cache.noteRequested(publicKey, false)
+
+	return nil
+}
+
+// noteRequested notes whether the reason Requested is stored for the blockchain. The caller holds reasonsMutex.
+func (cache *BlockchainCache) noteRequested(publicKey ed25519.PublicKey, isStored bool) {
+	if !isStored {
+		delete(cache.requested, publicKey2Array(publicKey))
+		return
+	}
+
+	if cache.requested == nil {
+		cache.requested = make(map[[ed25519.PublicKeySize]byte]struct{})
+	}
+	cache.requested[publicKey2Array(publicKey)] = struct{}{}
+}
+
+// requestedBlockchains returns the blockchains that the reason Requested is stored for, see requested. The reason of a blockchain may have ended, see isRequested.
+func (cache *BlockchainCache) requestedBlockchains() (publicKeys []ed25519.PublicKey) {
+	cache.reasonsMutex.Lock()
+	defer cache.reasonsMutex.Unlock()
+
+	for blockchainKey := range cache.requested {
+		publicKeys = append(publicKeys, ed25519.PublicKey(blockchainKey[:]))
+	}
+
+	return publicKeys
+}
+
+// isRequested returns whether the blockchain is kept as one that the user asked for, see Keep: the reason Requested is set for it and has not ended.
+func (cache *BlockchainCache) isRequested(publicKey ed25519.PublicKey) bool {
+	cache.reasonsMutex.Lock()
+	defer cache.reasonsMutex.Unlock()
+
+	reasons, _, err := cache.Store.ReadReasons(publicKey)
+	if err != nil {
+		return false
+	}
+
+	reason, ok := reasons[cacheReasonRequested]
+
+	return ok && cache.reasonLive(cacheReasonRequested, reason, time.Now())
 }
 
 // reported sets the reasons for which the blockchain of a peer that reports it is kept: Neighbour if this peer is among the closest peers to the peer, out of the peers in the routing table,
@@ -212,7 +261,9 @@ func (cache *BlockchainCache) set(publicKey ed25519.PublicKey, number uint8, isC
 	}
 	reasons[number] = blockchain.MultiReason{Since: since, Last: now, Copy: isCopy}
 
-	err = cache.Store.WriteReasons(publicKey, reasons)
+	if err = cache.Store.WriteReasons(publicKey, reasons); err == nil && number == cacheReasonRequested {
+		cache.noteRequested(publicKey, true)
+	}
 	cache.reasonsMutex.Unlock()
 
 	if err != nil {
@@ -338,6 +389,9 @@ func (cache *BlockchainCache) expireBlockchain(publicKey ed25519.PublicKey, now 
 			ended = true
 		}
 	}
+
+	_, isRequested := reasons[cacheReasonRequested]
+	cache.noteRequested(publicKey, isRequested)
 
 	if len(reasons) == 0 && !permanent {
 		if err := cache.Store.DeleteBlockchain(publicKey); err != nil {

@@ -8,7 +8,7 @@ to the gamma peers closest to the Peer ID of the blockchain and to the beta clos
 and leaves it with a Leave to the peers it sent the Join to.
 
 The swarm of the own blockchain is joined once the blockchain has a block. The swarm of another blockchain is joined on request of the client, see SwarmJoin:
-for data of it that the user requested.
+for data of it that the user requested. The swarm of a blockchain that the user asked for, see BlockchainCache.Keep, is joined once the blockchain cache stores a block of it.
 */
 
 package core
@@ -228,6 +228,7 @@ func (backend *Backend) SwarmJoin(blockchainPublicKey ed25519.PublicKey, partici
 
 // SwarmLeave leaves the swarm of a blockchain that was joined with SwarmJoin. The client calls it when this peer no longer stores data of the blockchain that the user requested.
 // The Leave is sent to the peers that a Join was sent to in the last 24 hours and that are in the peer list. It returns the count of peers the Leave was sent to.
+// No Leave is sent if the swarm is joined for the blocks that the blockchain cache stores, see swarmCacheJoins: the swarm stays joined for them.
 func (backend *Backend) SwarmLeave(blockchainPublicKey ed25519.PublicKey) (sent int) {
 	if len(blockchainPublicKey) != ed25519.PublicKeySize || blockchainPublicKey.Equal(backend.peerPublicKey) {
 		return 0
@@ -237,7 +238,23 @@ func (backend *Backend) SwarmLeave(blockchainPublicKey ed25519.PublicKey) (sent 
 	delete(backend.swarms.requested, publicKey2Array(blockchainPublicKey))
 	backend.swarms.Unlock()
 
+	if backend.swarmCacheJoins(blockchainPublicKey) {
+		return 0
+	}
+
 	return backend.swarmLeave(blockchainPublicKey, time.Now())
+}
+
+// swarmCacheJoins returns whether the swarm of the blockchain is joined for the blocks that the blockchain cache stores of it:
+// the blockchain is kept as one that the user asked for, see BlockchainCache.Keep, and a block of it is stored.
+func (backend *Backend) swarmCacheJoins(blockchainPublicKey ed25519.PublicKey) bool {
+	cache := backend.GlobalBlockchainCache
+	if cache == nil || !cache.isRequested(blockchainPublicKey) {
+		return false
+	}
+
+	_, _, _, found := backend.storedBlockchain(blockchainPublicKey)
+	return found
 }
 
 // swarmClosest returns the peers that a Join for the blockchain goes to: the gamma peers closest to the Peer ID of the blockchain that answered a lookup for it,
@@ -294,8 +311,9 @@ func (backend *Backend) swarmOtherDue(blockchainPublicKey ed25519.PublicKey, par
 	}
 }
 
-// swarmsDue sends the Joins and Leaves that are due at the time now: for the own blockchain, see swarmOwnDue, and for each blockchain that the client requested with SwarmJoin.
-// A swarm of another blockchain that is joined and that is not requested is left.
+// swarmsDue sends the Joins and Leaves that are due at the time now: for the own blockchain, see swarmOwnDue, for each blockchain that the client requested with SwarmJoin,
+// and for each blockchain that the user asked for and that the blockchain cache stores a block of, see swarmCacheJoins. The owner of such a blockchain is a participant that the Join is sent to:
+// the blocks are received from it. A swarm of another blockchain that is joined and that is neither of them is left.
 func (backend *Backend) swarmsDue(now time.Time) {
 	backend.swarmOwnDue(now)
 
@@ -318,6 +336,18 @@ func (backend *Backend) swarmsDue(now time.Time) {
 		stays[blockchainKey] = struct{}{}
 	}
 	backend.swarms.Unlock()
+
+	// The blockchains that the user asked for.
+	if cache := backend.GlobalBlockchainCache; cache != nil {
+		for _, blockchainPublicKey := range cache.requestedBlockchains() {
+			if blockchainKey := publicKey2Array(blockchainPublicKey); backend.swarmCacheJoins(blockchainPublicKey) {
+				if _, ok := stays[blockchainKey]; !ok {
+					due = append(due, swarmDue{blockchain: blockchainPublicKey, participants: [][ed25519.PublicKeySize]byte{blockchainKey}})
+					stays[blockchainKey] = struct{}{}
+				}
+			}
+		}
+	}
 
 	for _, swarm := range due {
 		var participants []*PeerInfo
