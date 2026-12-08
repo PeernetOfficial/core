@@ -24,6 +24,7 @@ Rules for AI agents working in this repository.
 | `protocol/` | Wire format: packet and message encoding, commands, hashes, sequences. |
 | `dht/` | Kademlia routing table, node search client, information requests. |
 | `blockchain/` | Per-user blockchain: blocks, records (files, profile, tags). |
+| `blockchainfile/` | Blockchain file: one blockchain in one file, blocks and the headers that list them. Standard library only. |
 | `warehouse/` | Local storage of shared file data and of the hash trees of the files. |
 | `hashtree/` | Hash tree of a file: fragments, the encoded tree, checking nodes and fragments against the file hash. |
 | `search/` | Local search index, term normalization, text-to-hash. |
