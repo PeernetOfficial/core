@@ -321,6 +321,56 @@ func TestFileRecordRebuild(t *testing.T) {
 	testFileRecordsEqual(t, listed, files[1:])
 }
 
+// TestFileRecordID checks that a file added without a File ID gets a UUID version 7 that holds the time of the call, that the caller finds it in the files it passed, and that a File ID the caller sets is kept.
+func TestFileRecordID(t *testing.T) {
+	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	chain := testChain(t, privateKey, 1, 10)
+
+	files := []BlockRecordFile{testFileRecord(), testFileRecord(), testFileRecord()}
+	files[0].ID = uuid.Nil()
+	files[2].ID = uuid.Nil()
+	given := files[1].ID
+
+	before := time.Now().UnixMilli()
+
+	if _, _, status := chain.AddFiles(files); status != StatusOK {
+		t.Fatalf("adding files: status %d", status)
+	}
+
+	after := time.Now().UnixMilli()
+
+	for _, n := range []int{0, 2} {
+		id := files[n].ID
+
+		if version := id[6] >> 4; version != 7 {
+			t.Errorf("file %d: the File ID %s is a UUID version %d, expected 7", n, id, version)
+		}
+
+		if created := int64(binary.BigEndian.Uint64(id[:8]) >> 16); created < before || created > after {
+			t.Errorf("file %d: the File ID %s holds the time %d, expected %d to %d", n, id, created, before, after)
+		}
+	}
+
+	if files[0].ID.Compare(files[2].ID) >= 0 {
+		t.Errorf("the File ID %s of the first file does not sort before the File ID %s of the third", files[0].ID, files[2].ID)
+	}
+
+	if files[1].ID != given {
+		t.Errorf("the File ID %s set by the caller was changed to %s", given, files[1].ID)
+	}
+
+	listed, status := chain.ListFiles()
+	if status != StatusOK {
+		t.Fatalf("listing files: status %d", status)
+	}
+
+	testFileRecordsEqual(t, listed, files)
+}
+
 // TestRebuildRecords checks that the records that remain when a blockchain is rebuilt are the records as they were, with their dates and in their order.
 func TestRebuildRecords(t *testing.T) {
 	_, privateKey, err := ed25519.GenerateKey(rand.Reader)

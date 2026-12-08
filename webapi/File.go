@@ -133,9 +133,6 @@ func (api *WebapiInstance) apiBlockchainFileAdd(w http.ResponseWriter, r *http.R
 			http.Error(w, "", http.StatusBadRequest)
 			return
 		}
-		if file.ID == uuid.Nil() { // if the ID is not provided by the caller, set it
-			file.ID = uuid.NewV7()
-		}
 
 		// Verify that the file exists in the warehouse. Folders are exempt from this check as they are only virtual.
 		if !file.IsVirtualFolder() {

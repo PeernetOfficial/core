@@ -14,6 +14,7 @@ import (
 )
 
 // AddFiles adds files to the blockchain. Status is StatusX.
+// A file without a File ID gets a UUID version 7, which is set in files.
 func (blockchain *Blockchain) AddFiles(files []BlockRecordFile) (newHeight, newVersion uint64, status int) {
 	encodeFilesAppend := func(files []BlockRecordFile) (newHeight, newVersion uint64, status int) {
 		encoded, err := encodeBlockRecordFiles(files)
@@ -27,7 +28,12 @@ func (blockchain *Blockchain) AddFiles(files []BlockRecordFile) (newHeight, newV
 	blockSize := uint64(blockHeaderSize)
 	var recordFiles []BlockRecordFile
 
-	for _, file := range files {
+	for n := range files {
+		if files[n].ID == uuid.Nil() {
+			files[n].ID = uuid.NewV7()
+		}
+
+		file := files[n]
 		recordSize := file.SizeInBlock()
 
 		// need to create a new block due to target block size?
