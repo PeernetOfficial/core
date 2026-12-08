@@ -35,33 +35,26 @@ func (backend *Backend) autoPingAll() {
 // pingAll goes once through all connections of all peers. It invalidates active connections without incoming packets, sends the ping messages that are due
 // to active peers, and removes expired inactive connections. A peer without a connection is removed from the peer list.
 func (backend *Backend) pingAll() {
-	thresholdInvalidate1 := time.Now().Add(-connectionInvalidate * time.Second)
-	thresholdInvalidate2 := time.Now().Add(-connectionInvalidate * time.Second * 4)
-	thresholdPingOut1 := time.Now().Add(-pingTime * time.Second)
-	thresholdPingOut2 := time.Now().Add(-pingTime * time.Second * 4)
+	thresholdInvalidate := time.Now().Add(-connectionInvalidate * time.Second)
+	thresholdPingOut := time.Now().Add(-pingTime * time.Second)
 	thresholdBlockchainRefresh := time.Now().Add(-thresholdBlockchainRefresh)
 
 	for _, peer := range backend.PeerlistGet() {
 		// Only active peers are pinged, see IsActive.
 		isActive := peer.IsActive()
 
+		// The Announcement that refreshes the blockchain info is sent on the latest connection.
+		latest := peer.latestConnection()
+
 		// first handle active connections
 		for _, connection := range peer.GetConnections(true) {
-			thresholdPing := thresholdPingOut1
-			thresholdInv := thresholdInvalidate1
-
-			if connection.Status == ConnectionRedundant {
-				thresholdPing = thresholdPingOut2
-				thresholdInv = thresholdInvalidate2
-			}
-
-			if connection.LastPacketIn.Before(thresholdInv) {
+			if connection.LastPacketIn.Before(thresholdInvalidate) {
 				peer.invalidateActiveConnection(connection)
 				continue
 			}
 
-			if isActive && connection.LastPacketIn.Before(thresholdPing) && connection.LastPingOut.Before(thresholdPing) {
-				if connection.Status == ConnectionActive && peer.blockchainLastRefresh.Before(thresholdBlockchainRefresh) {
+			if isActive && connection.LastPacketIn.Before(thresholdPingOut) && connection.LastPingOut.Before(thresholdPingOut) {
+				if connection == latest && peer.blockchainLastRefresh.Before(thresholdBlockchainRefresh) {
 					peer.pingConnectionAnnouncement(connection)
 				} else {
 					// just a regular ping otherwise
@@ -80,7 +73,7 @@ func (backend *Backend) pingAll() {
 			}
 
 			// if no ping was sent recently, send one now
-			if isActive && connection.LastPingOut.Before(thresholdPingOut1) {
+			if isActive && connection.LastPingOut.Before(thresholdPingOut) {
 				peer.pingConnection(connection)
 			}
 		}

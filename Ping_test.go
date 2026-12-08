@@ -10,6 +10,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -69,7 +70,7 @@ func TestPingAllRemovePeer(t *testing.T) {
 	connectionSilent := peerSilent.connectionActive[0]
 	connectionSilent.LastPacketIn = silent
 	connectionTwo := peerTwo.connectionActive[0]
-	connectionTwo.LastPacketIn = silent.Add(-connectionInvalidate * time.Second * 4) // the first connection of two is a redundant one
+	connectionTwo.LastPacketIn = silent
 
 	backend.pingAll()
 
@@ -110,6 +111,149 @@ func TestPingAllRemovePeer(t *testing.T) {
 		t.Fatalf("silent peer: %d pings sent, expected 1", pings[peerSilent])
 	} else if backend.PeerlistCount() != 2 {
 		t.Fatalf("%d peers in the peer list, expected 2", backend.PeerlistCount())
+	}
+}
+
+// TestPingAllTwoConnections checks the timing of a peer with two connections. Each connection is pinged after 10 seconds without a packet and is inactive
+// after 22 seconds. The Announcement that refreshes the blockchain info of the peer is sent in place of the ping on the latest connection.
+// A packet on an inactive connection makes it active again. Both connections of a peer that goes silent become inactive in the same pass,
+// and the peer is removed from the peer list 120 seconds later.
+func TestPingAllTwoConnections(t *testing.T) {
+	backend, network := testBackendLoopback(t)
+
+	// sent holds the commands of the packets sent per connection since the last check.
+	sent := make(map[*Connection][]uint8)
+	backend.Filters.PacketOut = func(packet *protocol.PacketRaw, receiverPublicKey ed25519.PublicKey, connection *Connection) {
+		sent[connection] = append(sent[connection], packet.Command)
+	}
+
+	// The second connection is the latest one: it was registered last.
+	peer := testPeerLoopback(t, backend, network, 2)
+	first, second := peer.connectionActive[0], peer.connectionActive[1]
+
+	// silent sets the time since the last packet and since the last ping on both connections, in seconds.
+	silent := func(lastPacketIn, lastPingOut int) {
+		for _, connection := range []*Connection{first, second} {
+			connection.LastPacketIn = time.Now().Add(-time.Duration(lastPacketIn) * time.Second)
+			connection.LastPingOut = time.Now().Add(-time.Duration(lastPingOut) * time.Second)
+		}
+	}
+
+	// check runs one pass and compares the packets it sent on each connection, and the count of active connections after it.
+	check := func(name string, expectedFirst, expectedSecond []uint8, active int) {
+		t.Helper()
+		clear(sent)
+		backend.pingAll()
+
+		if !slices.Equal(sent[first], expectedFirst) || !slices.Equal(sent[second], expectedSecond) {
+			t.Fatalf("%s: commands sent on the first connection %v and on the second %v, expected %v and %v", name, sent[first], sent[second], expectedFirst, expectedSecond)
+		} else if len(peer.connectionActive) != active || len(peer.connectionInactive) != 2-active {
+			t.Fatalf("%s: %d active and %d inactive connections, expected %d active", name, len(peer.connectionActive), len(peer.connectionInactive), active)
+		}
+	}
+
+	ping, announcement := []uint8{protocol.CommandPing}, []uint8{protocol.CommandAnnouncement}
+
+	// Each connection is pinged once no packet arrived on it for longer than the ping time, and again once the ping time passed since that ping.
+	silent(pingTime-2, 2*pingTime)
+	check("packet within the ping time", nil, nil, 2)
+
+	silent(pingTime+1, 2*pingTime)
+	check("no packet for the ping time", ping, ping, 2)
+	check("ping just sent", nil, nil, 2)
+
+	silent(connectionInvalidate-2, pingTime+1)
+	check("no packet for less than the time to invalidate", ping, ping, 2)
+
+	// The blockchain info of the peer is due for a refresh. The Announcement is sent on the latest connection, the ping on the other one.
+	peer.blockchainLastRefresh = time.Now().Add(-thresholdBlockchainRefresh - time.Second)
+	silent(pingTime+1, 2*pingTime)
+	check("blockchain info refresh", ping, announcement, 2)
+
+	// A packet arrives on the first connection, which makes it the latest one.
+	if registered := peer.registerConnection(&Connection{backend: backend, Network: network, Address: first.Address, Status: ConnectionActive}); registered != first {
+		t.Fatalf("packet on the first connection: registered as another connection")
+	}
+	silent(pingTime+1, 2*pingTime)
+	check("blockchain info refresh, first connection is the latest", announcement, ping, 2)
+
+	// No packet arrives on the second connection any more. It becomes inactive, the first one stays active.
+	silent(connectionInvalidate+1, 2*pingTime)
+	first.LastPacketIn = time.Now()
+	check("second connection without packets", nil, ping, 1)
+
+	// A packet arrives on the second connection. It is active again and the latest one.
+	if registered := peer.registerConnection(&Connection{backend: backend, Network: network, Address: second.Address, Status: ConnectionActive}); registered != second || second.Status != ConnectionActive {
+		t.Fatalf("packet on the inactive second connection: registered as another connection %t, status %d", registered != second, second.Status)
+	}
+	silent(pingTime+1, 2*pingTime)
+	check("blockchain info refresh, second connection is active again", ping, announcement, 2)
+
+	// The peer goes silent. Both connections become inactive in the same pass and expire 120 seconds later. An inactive connection of an active peer is pinged.
+	peer.blockchainLastRefresh = time.Now()
+	silent(connectionInvalidate+1, 2*pingTime)
+	before := time.Now()
+	check("silent peer", ping, ping, 0)
+	after := time.Now()
+
+	for n, connection := range []*Connection{first, second} {
+		if connection.Status != ConnectionInactive {
+			t.Fatalf("silent peer: connection %d has the status %d", n, connection.Status)
+		} else if connection.Expires.Before(before.Add(connectionRemove*time.Second)) || connection.Expires.After(after.Add(connectionRemove*time.Second)) {
+			t.Fatalf("silent peer: connection %d expires in %s, expected %d seconds", n, connection.Expires.Sub(after), connectionRemove)
+		}
+	}
+	if peer.IsConnectionActive() || backend.PeerlistLookup(peer.PublicKey) != peer || backend.nodesDHT.IsNodeContact(peer.PublicKey) == nil {
+		t.Fatalf("silent peer: connection active %t, in peer list %t, in routing table %t", peer.IsConnectionActive(), backend.PeerlistLookup(peer.PublicKey) == peer, backend.nodesDHT.IsNodeContact(peer.PublicKey) != nil)
+	}
+
+	// Both connections expire. The peer is removed from the peer list and from the routing table.
+	first.Expires = time.Now().Add(-time.Second)
+	second.Expires = time.Now().Add(-time.Second)
+	backend.pingAll()
+
+	if first.Status != ConnectionRemoved || second.Status != ConnectionRemoved || backend.PeerlistLookup(peer.PublicKey) != nil || backend.nodesDHT.IsNodeContact(peer.PublicKey) != nil {
+		t.Fatalf("expired connections: status %d and %d, in peer list %t, in routing table %t", first.Status, second.Status, backend.PeerlistLookup(peer.PublicKey) != nil, backend.nodesDHT.IsNodeContact(peer.PublicKey) != nil)
+	}
+}
+
+// TestPingAllEveryConnection checks that one pass handles every connection of a peer. The connections of a peer without incoming packets
+// become inactive in the same pass. Once they are expired they are removed in the same pass, and the peer with them.
+func TestPingAllEveryConnection(t *testing.T) {
+	backend, network := testBackendLoopback(t)
+
+	peer := testPeerLoopback(t, backend, network, 3)
+	connections := peer.GetConnections(true)
+
+	status := func(expected int) bool {
+		for _, connection := range connections {
+			if connection.Status != expected {
+				return false
+			}
+		}
+		return true
+	}
+
+	// No packet arrived on any connection for an hour.
+	for _, connection := range connections {
+		connection.LastPacketIn = time.Now().Add(-time.Hour)
+	}
+
+	backend.pingAll()
+
+	if !status(ConnectionInactive) || len(peer.connectionActive) != 0 || len(peer.connectionInactive) != len(connections) {
+		t.Fatalf("silent peer: all connections inactive %t, %d active and %d inactive connections", status(ConnectionInactive), len(peer.connectionActive), len(peer.connectionInactive))
+	}
+
+	// The inactive connections expire.
+	for _, connection := range connections {
+		connection.Expires = time.Now().Add(-time.Second)
+	}
+
+	backend.pingAll()
+
+	if !status(ConnectionRemoved) || len(peer.connectionInactive) != 0 || backend.PeerlistLookup(peer.PublicKey) != nil {
+		t.Fatalf("silent peer: all connections removed %t, %d inactive connections, in peer list %t", status(ConnectionRemoved), len(peer.connectionInactive), backend.PeerlistLookup(peer.PublicKey) != nil)
 	}
 }
 
