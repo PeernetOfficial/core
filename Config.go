@@ -71,9 +71,6 @@ type Config struct {
 	CacheMetHours       uint16 `yaml:"CacheMetHours"`       // Time after the peer last reported its blockchain.
 	CacheURI            bool   `yaml:"CacheURI"`            // Keeps the blocks that are requested to find the file record that a URI names.
 	CacheURIHours       uint16 `yaml:"CacheURIHours"`       // Time after a block was last requested for a URI.
-
-	// CacheJoinSwarm enables joining the swarm of each blockchain that the blockchain cache keeps a copy of. The swarms that the client joins with SwarmJoin are joined without it.
-	CacheJoinSwarm bool `yaml:"CacheJoinSwarm"`
 }
 
 // peerSeed is a singl peer entry from the config's seed list

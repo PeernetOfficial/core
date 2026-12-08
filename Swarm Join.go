@@ -8,7 +8,7 @@ to the gamma peers closest to the Peer ID of the blockchain and to the beta clos
 and leaves it with a Leave to the peers it sent the Join to.
 
 The swarm of the own blockchain is joined once the blockchain has a block. The swarm of another blockchain is joined on request of the client, see SwarmJoin:
-for data of it that the user requested. For a copy that the blockchain cache keeps without such a request, the swarm is joined only if the setting CacheJoinSwarm is on.
+for data of it that the user requested.
 */
 
 package core
@@ -228,7 +228,6 @@ func (backend *Backend) SwarmJoin(blockchainPublicKey ed25519.PublicKey, partici
 
 // SwarmLeave leaves the swarm of a blockchain that was joined with SwarmJoin. The client calls it when this peer no longer stores data of the blockchain that the user requested.
 // The Leave is sent to the peers that a Join was sent to in the last 24 hours and that are in the peer list. It returns the count of peers the Leave was sent to.
-// No Leave is sent if the setting CacheJoinSwarm is on and the blockchain cache keeps a copy of the blockchain: the swarm stays joined for that copy.
 func (backend *Backend) SwarmLeave(blockchainPublicKey ed25519.PublicKey) (sent int) {
 	if len(blockchainPublicKey) != ed25519.PublicKeySize || blockchainPublicKey.Equal(backend.peerPublicKey) {
 		return 0
@@ -238,25 +237,7 @@ func (backend *Backend) SwarmLeave(blockchainPublicKey ed25519.PublicKey) (sent 
 	delete(backend.swarms.requested, publicKey2Array(blockchainPublicKey))
 	backend.swarms.Unlock()
 
-	if backend.swarmCacheJoins(blockchainPublicKey) {
-		return 0
-	}
-
 	return backend.swarmLeave(blockchainPublicKey, time.Now())
-}
-
-// swarmCacheJoins returns whether the swarm of the blockchain is joined for the copy that the blockchain cache keeps of it:
-// the setting CacheJoinSwarm is on, a reason asks for the copy, and a block of the blockchain is stored.
-func (backend *Backend) swarmCacheJoins(blockchainPublicKey ed25519.PublicKey) bool {
-	cache := backend.GlobalBlockchainCache
-	if cache == nil || !backend.Config.CacheJoinSwarm {
-		return false
-	} else if _, isCopy := cache.isKept(blockchainPublicKey); !isCopy {
-		return false
-	}
-
-	_, _, _, found := backend.storedBlockchain(blockchainPublicKey)
-	return found
 }
 
 // swarmClosest returns the peers that a Join for the blockchain goes to: the gamma peers closest to the Peer ID of the blockchain that answered a lookup for it,
@@ -313,9 +294,8 @@ func (backend *Backend) swarmOtherDue(blockchainPublicKey ed25519.PublicKey, par
 	}
 }
 
-// swarmsDue sends the Joins and Leaves that are due at the time now: for the own blockchain, see swarmOwnDue, for each blockchain that the client requested with SwarmJoin,
-// and, if the setting CacheJoinSwarm is on, for each copy with a block that the blockchain cache keeps, see swarmCacheJoins. The Join for such a copy goes to the closest peers only.
-// A swarm of another blockchain that is joined and that neither is requested nor has such a copy is left.
+// swarmsDue sends the Joins and Leaves that are due at the time now: for the own blockchain, see swarmOwnDue, and for each blockchain that the client requested with SwarmJoin.
+// A swarm of another blockchain that is joined and that is not requested is left.
 func (backend *Backend) swarmsDue(now time.Time) {
 	backend.swarmOwnDue(now)
 
@@ -338,18 +318,6 @@ func (backend *Backend) swarmsDue(now time.Time) {
 		stays[blockchainKey] = struct{}{}
 	}
 	backend.swarms.Unlock()
-
-	// The copies that the blockchain cache keeps. Each blockchain file is read once for it.
-	if cache := backend.GlobalBlockchainCache; cache != nil && backend.Config.CacheJoinSwarm {
-		for _, blockchainPublicKey := range cache.Store.PublicKeys() {
-			if blockchainKey := publicKey2Array(blockchainPublicKey); backend.swarmCacheJoins(blockchainPublicKey) {
-				if _, ok := stays[blockchainKey]; !ok {
-					due = append(due, swarmDue{blockchain: blockchainPublicKey})
-					stays[blockchainKey] = struct{}{}
-				}
-			}
-		}
-	}
 
 	for _, swarm := range due {
 		var participants []*PeerInfo

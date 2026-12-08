@@ -780,9 +780,8 @@ func TestSwarmJoinOther(t *testing.T) {
 	}
 }
 
-// TestSwarmJoinCache checks the swarm of a blockchain that the blockchain cache keeps a copy of. It is joined if the setting CacheJoinSwarm is on and a reason asks for the copy,
-// and if the client requests it. The blockchain record states the version and the count of the blocks stored, with COMPLETE_BLOCKS if they are the blocks 0 to count-1.
-// With the setting on, the swarm stays joined for the copy when the client leaves it, and it is left once the copy is deleted, no reason asks for it or the setting is off.
+// TestSwarmJoinCache checks the swarm of a blockchain that the blockchain cache stores blocks of: it is joined on request of the client, whatever reason the blocks are kept for.
+// The blockchain record states the version and the count of the blocks stored, with COMPLETE_BLOCKS if they are the blocks 0 to count-1.
 func TestSwarmJoinCache(t *testing.T) {
 	backend, _, _ := testKeywordAnnounceBackend(t, 5)
 	backend.swarms.wake = make(chan struct{}, 1)
@@ -822,105 +821,43 @@ func TestSwarmJoinCache(t *testing.T) {
 
 	start := time.Now()
 
+	// Without a request of the client the swarm is not joined: without a reason, and with reasons of both kinds.
 	backend.swarmsDue(start)
-	testSwarmSent(t, "setting off", out, protocol.SwarmControlJoin, ownerKey)
+	testSwarmSent(t, "no reason", out, protocol.SwarmControlJoin, ownerKey)
+
+	testCacheKeepBlocks(t, cache, ownerKey)
+	for _, number := range []uint8{cacheReasonNeighbour, cacheReasonMet} {
+		if err := cache.set(ownerKey, number, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	backend.swarmsDue(start)
+	testSwarmSent(t, "reasons set", out, protocol.SwarmControlJoin, ownerKey)
 
 	// The client requests the swarm and leaves it.
 	if err := backend.SwarmJoin(ownerKey); err != nil {
 		t.Fatal(err)
 	}
 	backend.swarmsDue(start)
-	joins("requested, setting off", start)
+	joins("requested", start)
 
-	if sent := backend.SwarmLeave(ownerKey); sent != 5 {
-		t.Fatalf("setting off: %d Leaves sent, expected 5", sent)
-	}
-	testSwarmSent(t, "left, setting off", out, protocol.SwarmControlLeave, ownerKey, peers...)
-
-	// The setting is on. Without a reason, and with a reason that keeps the blocks stored, the swarm is joined only on request of the client.
-	backend.Config.CacheJoinSwarm = true
-
-	backend.swarmsDue(start)
-	testSwarmSent(t, "setting on, no reason", out, protocol.SwarmControlJoin, ownerKey)
-
-	testCacheKeepBlocks(t, cache, ownerKey)
-	backend.swarmsDue(start)
-	testSwarmSent(t, "setting on, reason that keeps the blocks stored", out, protocol.SwarmControlJoin, ownerKey)
-
-	if err := backend.SwarmJoin(ownerKey); err != nil {
-		t.Fatal(err)
-	}
-	backend.swarmsDue(start)
-	joins("requested, reason that keeps the blocks stored", start)
-
-	if sent := backend.SwarmLeave(ownerKey); sent != 5 {
-		t.Fatalf("reason that keeps the blocks stored: %d Leaves sent, expected 5", sent)
-	}
-	testSwarmSent(t, "left, reason that keeps the blocks stored", out, protocol.SwarmControlLeave, ownerKey, peers...)
-
-	// A reason asks for the copy: the swarm is joined for the copy that has a block.
-	testCacheKeep(t, cache, ownerKey)
-
-	backend.swarmsDue(start)
-	joins("setting on", start)
-
-	if err := backend.SwarmJoin(ownerKey); err != nil {
-		t.Fatal(err)
-	}
 	backend.swarmsDue(start.Add(time.Minute))
-	if sent := backend.SwarmLeave(ownerKey); sent != 0 || len(*out) != 0 || testSwarmJoined(backend, ownerKey) == nil {
-		t.Fatalf("left by the client with the setting on: %d Leaves sent, %d messages", sent, len(*out))
+	if len(*out) != 0 || testSwarmJoined(backend, ownerKey) == nil {
+		t.Fatalf("requested: %d messages sent a minute after the Join", len(*out))
 	}
-	backend.swarmsDue(start.Add(2 * time.Minute))
-	testSwarmSent(t, "after the client left, setting on", out, protocol.SwarmControlJoin, ownerKey)
-
-	// The setting is off again: the swarm is left.
-	backend.Config.CacheJoinSwarm = false
-	backend.swarmsDue(start.Add(3 * time.Minute))
-	testSwarmSent(t, "setting off again", out, protocol.SwarmControlLeave, ownerKey, peers...)
-	if testSwarmJoined(backend, ownerKey) != nil {
-		t.Fatalf("the swarm is joined after the setting is off")
-	}
-
-	// With the setting off the client leaves the swarm of a blockchain that a reason asks for the copy of.
-	if err := backend.SwarmJoin(ownerKey); err != nil {
-		t.Fatal(err)
-	}
-	backend.swarmsDue(start.Add(3 * time.Minute))
-	joins("requested, setting off again", start)
 
 	if sent := backend.SwarmLeave(ownerKey); sent != 5 {
-		t.Fatalf("setting off again: %d Leaves sent, expected 5", sent)
+		t.Fatalf("left: %d Leaves sent, expected 5", sent)
 	}
-	testSwarmSent(t, "left, setting off again", out, protocol.SwarmControlLeave, ownerKey, peers...)
-
-	// On again, and the reason that asks for the copy ends: the swarm is left.
-	backend.Config.CacheJoinSwarm = true
-	backend.swarmsDue(start.Add(4 * time.Minute))
-	joins("setting on again", start)
-
-	if err := cache.Drop(ownerKey); err != nil {
-		t.Fatal(err)
-	}
-	backend.swarmsDue(start.Add(5 * time.Minute))
-	testSwarmSent(t, "reason ended", out, protocol.SwarmControlLeave, ownerKey, peers...)
-
-	// A reason asks for the copy again, and the copy is deleted: the swarm is left.
-	testCacheKeep(t, cache, ownerKey)
-	backend.swarmsDue(start.Add(5 * time.Minute))
-	joins("reason set again", start)
-
-	if err := cache.Store.DeleteBlocks(ownerKey); err != nil {
-		t.Fatal(err)
-	}
-	backend.swarmsDue(start.Add(5 * time.Minute))
-	testSwarmSent(t, "copy deleted", out, protocol.SwarmControlLeave, ownerKey, peers...)
+	testSwarmSent(t, "left", out, protocol.SwarmControlLeave, ownerKey, peers...)
 
 	backend.swarmsDue(start.Add(6 * time.Minute))
-	if len(*out) != 0 {
-		t.Fatalf("%d messages sent after the copy was deleted", len(*out))
+	if len(*out) != 0 || testSwarmJoined(backend, ownerKey) != nil {
+		t.Fatalf("left: %d messages sent after the Leave", len(*out))
 	}
 
+	// The client requests and leaves the swarm of the blockchain whose copy has no block: the record states the version 0 and the count 0.
 	// The client requests and leaves the swarm of the blockchain whose copy has no block, with the setting on: the Leave is sent.
 	if err := backend.SwarmJoin(emptyKey); err != nil {
 		t.Fatal(err)
@@ -937,8 +874,6 @@ func TestSwarmJoinCache(t *testing.T) {
 	testSwarmSent(t, "copy without a block, left", out, protocol.SwarmControlLeave, emptyKey, peers...)
 
 	// The client requests the swarm of a blockchain of which the blocks 0 and 2 are stored: the record states the count 2, without COMPLETE_BLOCKS.
-	backend.Config.CacheJoinSwarm = false
-
 	gapKey, gapPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
 	chainGap := testBlockchain(t, gapPrivateKey, 3)
 	headerGap := blockchain.NewBlockchainHeader(gapKey, 0)
