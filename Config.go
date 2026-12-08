@@ -62,6 +62,16 @@ type Config struct {
 	CacheMaxSize           uint64 `yaml:"CacheMaxSize"`           // Max size of the blockchain files of all cached blockchains in bytes. 0 = unlimited.
 	CacheMaxDownloads      uint16 `yaml:"CacheMaxDownloads"`      // Max count of blockchains downloaded at the same time.
 
+	// Global blockchain cache reasons: for each reason, whether blockchains are kept for it, and the time in hours for which it keeps a blockchain. A time of 0 keeps it without an end.
+	CacheRequested      bool   `yaml:"CacheRequested"`      // Keeps a blockchain that the user asked for.
+	CacheRequestedHours uint16 `yaml:"CacheRequestedHours"` // Time after the user asked for the blockchain.
+	CacheNeighbour      bool   `yaml:"CacheNeighbour"`      // Keeps the blockchains of the peers that this peer is among the 20 closest peers to.
+	CacheNeighbourHours uint16 `yaml:"CacheNeighbourHours"` // Max time after the peer last reported its blockchain: 24 hours, and 24 hours more for each 24 hours that the blockchain has been kept for the reason.
+	CacheMet            bool   `yaml:"CacheMet"`            // Keeps the blockchain of each peer that reports it in a message.
+	CacheMetHours       uint16 `yaml:"CacheMetHours"`       // Time after the peer last reported its blockchain.
+	CacheURI            bool   `yaml:"CacheURI"`            // Keeps the blocks that are requested to find the file record that a URI names.
+	CacheURIHours       uint16 `yaml:"CacheURIHours"`       // Time after a block was last requested for a URI.
+
 	// CacheJoinSwarm enables joining the swarm of each blockchain that the blockchain cache keeps a copy of. The swarms that the client joins with SwarmJoin are joined without it.
 	CacheJoinSwarm bool `yaml:"CacheJoinSwarm"`
 }

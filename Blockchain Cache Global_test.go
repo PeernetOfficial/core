@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"io/fs"
@@ -24,16 +25,19 @@ import (
 
 	"github.com/PeernetOfficial/core/blockchain"
 	"github.com/PeernetOfficial/core/blockchainfile"
+	"github.com/PeernetOfficial/core/dht"
 	"github.com/PeernetOfficial/core/protocol"
 	"github.com/PeernetOfficial/core/search"
 	"github.com/PeernetOfficial/core/store"
 	"github.com/enfipy/locker"
+	"gopkg.in/yaml.v3"
 )
 
 // testCacheMaxBlockchainSize is the max size of one cached blockchain in the tests, in bytes.
 const testCacheMaxBlockchainSize = 256 * blockchain.MaxBlockRoom
 
 // testBlockchainCache gives the backend an empty blockchain cache in a new directory. Up to 4 blockchains are downloaded at the same time.
+// The settings of the reasons are those of the configuration of the backend, which are off in a test backend: a test sets a reason with testCacheKeep and testCacheKeepBlocks.
 func testBlockchainCache(t *testing.T, backend *Backend) (cache *BlockchainCache) {
 	return testBlockchainCacheDirectory(t, backend, t.TempDir())
 }
@@ -49,6 +53,13 @@ func testBlockchainCacheDirectory(t *testing.T, backend *Backend, directory stri
 	cache = &BlockchainCache{backend: backend, BlockchainDirectory: directory, Store: multi, MaxBlockchainSize: testCacheMaxBlockchainSize, peerLock: locker.Initialize(), downloads: make(chan struct{}, 4)}
 	multi.FilterBlockchainRebuilt = cache.rebuilt
 	backend.GlobalBlockchainCache = cache
+
+	// A reason keeps a blockchain for an hour, unless the configuration of the backend states a time.
+	for _, hours := range []*uint16{&backend.Config.CacheRequestedHours, &backend.Config.CacheNeighbourHours, &backend.Config.CacheMetHours, &backend.Config.CacheURIHours} {
+		if *hours == 0 {
+			*hours = 1
+		}
+	}
 
 	return cache
 }
@@ -124,14 +135,20 @@ func testCacheStore(t *testing.T, cache *BlockchainCache, privateKey ed25519.Pri
 	}
 }
 
-// testReason is the reason for which the tests keep a blockchain in the cache.
-const testReason = 1
-
-// testCacheKeep sets a reason to keep the blockchain in the cache for an hour.
+// testCacheKeep sets a reason that asks for the copy of the blockchain: the one of a blockchain that the user asked for.
 func testCacheKeep(t *testing.T, cache *BlockchainCache, publicKey ed25519.PublicKey) {
 	t.Helper()
 
-	if err := cache.Keep(publicKey, testReason, time.Now().Add(time.Hour)); err != nil {
+	if err := cache.set(publicKey, cacheReasonRequested, true); err != nil {
+		t.Fatalf("setting the reason: %v", err)
+	}
+}
+
+// testCacheKeepBlocks sets a reason that keeps the blocks stored of the blockchain: the one of blocks that were requested for a URI.
+func testCacheKeepBlocks(t *testing.T, cache *BlockchainCache, publicKey ed25519.PublicKey) {
+	t.Helper()
+
+	if err := cache.set(publicKey, cacheReasonURI, false); err != nil {
 		t.Fatalf("setting the reason: %v", err)
 	}
 }
@@ -429,17 +446,21 @@ func TestBlockchainCacheUpdateRunning(t *testing.T) {
 	}
 }
 
-// testCacheReported sets a filter that counts the blockchains reported to the client. It returns the counter.
-func testCacheReported(backend *Backend) (count *int) {
-	count = new(int)
-	backend.Filters.BlockchainReported = func(peer *PeerInfo) { *count++ }
+// testCacheReasons returns the reasons that are stored for the blockchain.
+func testCacheReasons(t *testing.T, cache *BlockchainCache, publicKey ed25519.PublicKey) (reasons map[uint8]blockchain.MultiReason) {
+	t.Helper()
 
-	return count
+	reasons, _, err := cache.Store.ReadReasons(publicKey)
+	if err != nil {
+		t.Fatalf("reading the reasons: %v", err)
+	}
+
+	return reasons
 }
 
-// TestBlockchainCacheReasons checks that the blockchain cache keeps a copy of a blockchain while a reason is set for it:
-// a blockchain without a reason is reported to the client and not downloaded, a reason that is set starts the download,
-// and the copy is deleted and removed from the search index when the last reason has ended.
+// TestBlockchainCacheReasons checks that the blockchain cache keeps a copy of a blockchain while a reason is set for it that has not ended:
+// a blockchain without a reason is not downloaded, a blockchain that the user asked for is downloaded, and the copy is deleted and removed from the search index when the last reason has ended.
+// A reason ends the time of its setting after it was last set, whatever the setting was when it was set, and does not end while that time is 0.
 func TestBlockchainCacheReasons(t *testing.T) {
 	testRootPeers(t)
 
@@ -450,7 +471,6 @@ func TestBlockchainCacheReasons(t *testing.T) {
 	owner, networkOwner := testBackendLive(t, int(height-1))
 	cache := testBlockchainCache(t, backend)
 	backend.SearchIndex = &search.SearchIndexStore{Database: store.NewMemoryStore()}
-	reported := testCacheReported(backend)
 
 	deleted := 0
 	cache.Store.FilterBlockchainDelete = func(multi *blockchain.MultiStore, header *blockchain.MultiBlockchainHeader) { deleted++ }
@@ -465,130 +485,165 @@ func TestBlockchainCacheReasons(t *testing.T) {
 	peer := testConnect(backend, network, owner, networkOwner)
 	publicKey := owner.peerPublicKey
 
-	// report passes a message of the owner that reports its blockchain, waits for the update and checks the count of reports to the client and the copy.
-	report := func(name string, isUpdate bool, expectReported int, expectHeight uint64) {
+	// report passes a message of the owner that reports its blockchain, waits for the update and checks the copy.
+	report := func(name string, isUpdate bool, expectHeight uint64) {
 		t.Helper()
 
 		peer.BlockchainVersion, peer.BlockchainHeight = 0, height
 		peer.remoteBlockchainUpdate(isUpdate)
 		testCacheWait(t, name, peer, 10*time.Second)
-
-		if *reported != expectReported {
-			t.Fatalf("%s: %d reports to the client, expected %d", name, *reported, expectReported)
-		}
 		testCacheExpect(t, name, cache, owner, 0, expectHeight)
 	}
 
-	// Without a reason the blockchain is reported and not downloaded.
-	report("no reason, change", true, 1, 0)
-	report("no reason, no change", false, 1, 0)
+	// Without a reason the blockchain is not downloaded.
+	report("no reason, change", true, 0)
 
-	peer.blockchainCacheMutex.Lock()
-	peer.blockchainCacheReported = time.Now().Add(-blockchainCacheRetry)
-	peer.blockchainCacheMutex.Unlock()
+	// A blockchain that the user asks for is kept if the setting is on. The own blockchain is not one of the cache.
+	if err := cache.Keep(publicKey); err != ErrCacheRequestedOff {
+		t.Fatalf("setting off: %v, expected %v", err, ErrCacheRequestedOff)
+	} else if isKept, _ := cache.isKept(publicKey); isKept || len(cache.Store.PublicKeys()) != 0 {
+		t.Fatalf("setting off: the blockchain is kept")
+	}
 
-	report("no reason, last report long ago", false, 2, 0)
-	report("no reason, no change again", false, 2, 0)
+	backend.Config.CacheRequested, backend.Config.CacheRequestedHours = true, 2
 
-	// A reason is set while the owner is in the peer list: the copy is downloaded at once.
+	if err := cache.Keep(backend.peerPublicKey); err == nil {
+		t.Fatalf("the own blockchain is kept in the cache")
+	} else if err = cache.Keep(publicKey[:31]); err == nil {
+		t.Fatalf("a blockchain with a Peer ID of 31 bytes is kept in the cache")
+	} else if len(cache.Store.PublicKeys()) != 0 {
+		t.Fatalf("%d blockchains in the store, expected none", len(cache.Store.PublicKeys()))
+	}
+
+	// The owner is in the peer list: the copy is downloaded at once.
 	start := time.Now().Truncate(time.Second)
-	until1 := start.Add(time.Hour)
 
-	if err := cache.Keep(publicKey, 1, until1); err != nil {
+	if err := cache.Keep(publicKey); err != nil {
 		t.Fatal(err)
 	}
-	testCacheWait(t, "reason set", peer, 10*time.Second)
-	testCacheExpect(t, "reason set", cache, owner, 0, height)
+	testCacheWait(t, "blockchain asked for", peer, 10*time.Second)
+	testCacheExpect(t, "blockchain asked for", cache, owner, 0, height)
 
 	if count := searchCount(); count != 1 {
-		t.Fatalf("reason set: %d search results for the file, expected 1", count)
+		t.Fatalf("blockchain asked for: %d search results for the file, expected 1", count)
 	}
 
-	if since, until, found := cache.Reason(publicKey, 1); !found || !until.Equal(until1) || since.Before(start) || since.After(time.Now()) {
-		t.Fatalf("reason set: found %t, set %s, ends %s", found, since, until)
-	} else if _, _, found := cache.Reason(publicKey, 2); found {
-		t.Fatalf("reason set: another reason found")
+	reasons := testCacheReasons(t, cache, publicKey)
+	if reason := reasons[cacheReasonRequested]; len(reasons) != 1 || !reason.Copy || reason.Since.Before(start) || reason.Since.After(time.Now()) || !reason.Last.Equal(reason.Since) {
+		t.Fatalf("blockchain asked for: reasons %v", reasons)
 	}
 
-	// A reason that is set again keeps the time it was set and takes the new end.
-	since1 := start.Add(-time.Hour)
-	if err := cache.Store.WriteReasons(publicKey, map[uint8]blockchain.MultiReason{1: {Since: since1, Until: until1}}); err != nil {
+	// A reason that is set again keeps the time it was first set.
+	since := start.Add(-time.Hour)
+	if err := cache.Store.WriteReasons(publicKey, map[uint8]blockchain.MultiReason{cacheReasonRequested: {Since: since, Last: since, Copy: true}}); err != nil {
+		t.Fatal(err)
+	} else if err = cache.Keep(publicKey); err != nil {
 		t.Fatal(err)
 	}
 
-	until1 = start.Add(90 * time.Minute)
-	until2 := start.Add(2 * time.Hour)
-
-	if err := cache.Keep(publicKey, 1, until1); err != nil {
-		t.Fatal(err)
-	} else if err := cache.Keep(publicKey, 2, until2); err != nil {
-		t.Fatal(err)
+	last := testCacheReasons(t, cache, publicKey)[cacheReasonRequested].Last
+	if reason := testCacheReasons(t, cache, publicKey)[cacheReasonRequested]; !reason.Since.Equal(since) || last.Before(start) || last.After(time.Now()) {
+		t.Fatalf("blockchain asked for again: first set %s, last set %s, expected %s and now", reason.Since, last, since)
 	}
 
-	if since, until, found := cache.Reason(publicKey, 1); !found || !since.Equal(since1) || !until.Equal(until1) {
-		t.Fatalf("reason set again: found %t, set %s, ends %s", found, since, until)
-	} else if _, until, found := cache.Reason(publicKey, 2); !found || !until.Equal(until2) {
-		t.Fatalf("second reason: found %t, ends %s", found, until)
-	}
+	// The reason ends 2 hours after it was last set.
+	expectKept := func(name string, kept bool) {
+		t.Helper()
 
-	// One of two reasons is ended: the copy stays.
-	if err := cache.Drop(publicKey, 1); err != nil {
-		t.Fatal(err)
-	} else if _, _, found := cache.Reason(publicKey, 1); found {
-		t.Fatalf("reason ended: it is found")
-	}
+		if kept {
+			testCacheExpect(t, name, cache, owner, 0, height)
+		} else {
+			testCacheExpect(t, name, cache, owner, 0, 0)
+		}
 
-	cache.expire(time.Now())
-	testCacheExpect(t, "one of two reasons ended", cache, owner, 0, height)
-
-	if reasons, _, err := cache.Store.ReadReasons(publicKey); err != nil || len(reasons) != 1 || !reasons[2].Until.Equal(until2) {
-		t.Fatalf("one of two reasons ended: %d reasons stored (%v), expected the second one", len(reasons), err)
-	}
-
-	cache.expire(until2.Add(-time.Second))
-	testCacheExpect(t, "before the end of the last reason", cache, owner, 0, height)
-
-	if count := searchCount(); count != 1 || deleted != 0 {
-		t.Fatalf("before the end of the last reason: %d search results for the file, %d blockchains deleted", count, deleted)
-	}
-
-	// The last reason has ended: the copy is deleted and removed from the search index.
-	cache.expire(until2)
-	testCacheExpect(t, "last reason ended", cache, owner, 0, 0)
-
-	if count := searchCount(); count != 0 || deleted != 1 {
-		t.Fatalf("last reason ended: %d search results for the file, %d blockchains deleted, expected 0 and 1", count, deleted)
-	}
-
-	if _, size := testCacheFile(t, cache, publicKey); size != 0 || len(cache.Store.PublicKeys()) != 0 || cache.Store.Size() != 0 {
-		t.Fatalf("last reason ended: blockchain file of %d bytes, %d blockchains in the store of %d bytes", size, len(cache.Store.PublicKeys()), cache.Store.Size())
-	}
-
-	report("no reason left, change", true, 3, 0)
-
-	// A reason that is set after it ended is a new one. The reason that ended is still stored.
-	if err := cache.Store.WriteReasons(publicKey, map[uint8]blockchain.MultiReason{testReason: {Since: start.Add(-2 * time.Hour), Until: start.Add(-time.Hour)}}); err != nil {
-		t.Fatal(err)
-	}
-	testCacheKeep(t, cache, publicKey)
-	testCacheWait(t, "reason set anew", peer, 10*time.Second)
-	testCacheExpect(t, "reason set anew", cache, owner, 0, height)
-
-	if since, _, found := cache.Reason(publicKey, testReason); !found || since.Before(start) {
-		t.Fatalf("reason set anew: found %t, set %s", found, since)
-	}
-
-	// A blockchain has room for 8 reasons. The 9th is refused, and the reasons set stay.
-	for reason := uint8(2); reason <= blockchain.MaxReasons; reason++ {
-		if err := cache.Keep(publicKey, reason, time.Now().Add(time.Hour)); err != nil {
-			t.Fatalf("reason %d: %v", reason, err)
+		if count := searchCount(); (count == 1) != kept || (deleted == 0) != kept {
+			t.Fatalf("%s: %d search results for the file, %d blockchains deleted", name, count, deleted)
 		}
 	}
 
-	if err := cache.Keep(publicKey, blockchain.MaxReasons+1, time.Now().Add(time.Hour)); err == nil {
-		t.Fatalf("a 9th reason was set")
-	} else if reasons, _, err := cache.Store.ReadReasons(publicKey); err != nil || len(reasons) != blockchain.MaxReasons {
-		t.Fatalf("9th reason refused: %d reasons stored (%v), expected 8", len(reasons), err)
+	cache.expire(last.Add(2*time.Hour - time.Second))
+	expectKept("before the end of the reason", true)
+
+	// A change of the setting holds for the reason that is stored. With a time of 0 it has no end.
+	backend.Config.CacheRequestedHours = 3
+	cache.expire(last.Add(3*time.Hour - time.Second))
+	expectKept("time of the setting raised", true)
+
+	backend.Config.CacheRequestedHours = 0
+	cache.expire(last.Add(100000 * time.Hour))
+	expectKept("time of the setting 0", true)
+
+	if isKept, isCopy := cache.isKept(publicKey); !isKept || !isCopy {
+		t.Fatalf("time of the setting 0: kept %t, for the copy %t", isKept, isCopy)
+	}
+
+	// A reason whose setting is off ends by its time as well.
+	backend.Config.CacheRequested, backend.Config.CacheRequestedHours = false, 2
+	cache.expire(last.Add(2*time.Hour - time.Second))
+	expectKept("setting off, before the end of the reason", true)
+
+	// The reason has ended: the copy is deleted and removed from the search index.
+	cache.expire(last.Add(2 * time.Hour))
+	expectKept("reason ended", false)
+
+	if _, size := testCacheFile(t, cache, publicKey); size != 0 || len(cache.Store.PublicKeys()) != 0 || cache.Store.Size() != 0 {
+		t.Fatalf("reason ended: blockchain file of %d bytes, %d blockchains in the store of %d bytes", size, len(cache.Store.PublicKeys()), cache.Store.Size())
+	}
+
+	report("no reason left, change", true, 0)
+
+	// A reason that is set after it ended is a new one. The reason that ended is still stored.
+	backend.Config.CacheRequested = true
+	deleted = 0
+
+	if err := cache.Store.WriteReasons(publicKey, map[uint8]blockchain.MultiReason{cacheReasonRequested: {Since: start.Add(-5 * time.Hour), Last: start.Add(-4 * time.Hour), Copy: true}}); err != nil {
+		t.Fatal(err)
+	} else if isKept, _ := cache.isKept(publicKey); isKept {
+		t.Fatalf("reason that has ended: the blockchain is kept")
+	}
+
+	if err := cache.Keep(publicKey); err != nil {
+		t.Fatal(err)
+	}
+	testCacheWait(t, "reason set anew", peer, 10*time.Second)
+	expectKept("reason set anew", true)
+
+	if reason := testCacheReasons(t, cache, publicKey)[cacheReasonRequested]; reason.Since.Before(start) {
+		t.Fatalf("reason set anew: first set %s", reason.Since)
+	}
+
+	// Drop ends the reason at once. A second reason keeps the copy.
+	if err := cache.set(publicKey, cacheReasonMet, true); err != nil {
+		t.Fatal(err)
+	} else if err = cache.Drop(publicKey); err != nil {
+		t.Fatal(err)
+	} else if err = cache.Drop(publicKey); err != nil {
+		t.Fatalf("blockchain that is not kept as asked for: %v", err)
+	}
+
+	cache.expire(time.Now())
+	expectKept("one of two reasons ended", true)
+
+	if reasons := testCacheReasons(t, cache, publicKey); len(reasons) != 1 || reasons[cacheReasonMet].Last.IsZero() {
+		t.Fatalf("one of two reasons ended: reasons %v, expected the second one", reasons)
+	}
+
+	// A reason without settings has ended.
+	now := time.Now()
+	for _, number := range []uint8{0, cacheReasonKeyword, 200} {
+		if err := cache.Store.WriteReasons(publicKey, map[uint8]blockchain.MultiReason{number: {Since: now, Last: now, Copy: true}}); err != nil {
+			t.Fatal(err)
+		} else if isKept, _ := cache.isKept(publicKey); isKept {
+			t.Fatalf("reason %d: the blockchain is kept", number)
+		}
+	}
+
+	cache.expire(now)
+	expectKept("reason without settings", false)
+
+	other, _, _ := ed25519.GenerateKey(rand.Reader)
+	if err := cache.Drop(other); err != nil || len(cache.Store.PublicKeys()) != 0 {
+		t.Fatalf("blockchain without a file: %v, %d blockchains in the store", err, len(cache.Store.PublicKeys()))
 	}
 
 	// A blockchain file of another public key under the name of the blockchain is not read: no reason is set, and the file is left as it is.
@@ -602,7 +657,7 @@ func TestBlockchainCacheReasons(t *testing.T) {
 	}
 	content, _ := os.ReadFile(path)
 
-	if err := cache.Keep(misnamed, testReason, time.Now().Add(time.Hour)); err == nil {
+	if err := cache.Keep(misnamed); err == nil {
 		t.Fatalf("blockchain file of another public key: a reason was set")
 	}
 
@@ -611,12 +666,108 @@ func TestBlockchainCacheReasons(t *testing.T) {
 	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, content) {
 		t.Fatalf("blockchain file of another public key: the file changed or is gone (%v)", err)
 	}
-	testCacheExpect(t, "every reason ended", cache, owner, 0, 0)
 }
 
-// TestBlockchainCacheKeepReported checks that a reason which the client sets when the blockchain of a peer is reported to it starts the download of the copy.
-// A reason that has ended when it is set starts none.
-func TestBlockchainCacheKeepReported(t *testing.T) {
+// TestBlockchainCacheKeepLookup checks that the owner of a blockchain that the user asks for is looked up if it is not in the peer list.
+func TestBlockchainCacheKeepLookup(t *testing.T) {
+	testRootPeers(t)
+
+	backend, network := testBackendLive(t, 0)
+	owner, networkOwner := testBackendLive(t, 2)
+	other, networkOther := testBackendLive(t, 0)
+	cache := testBlockchainCache(t, backend)
+	backend.Config.CacheRequested = true
+
+	// The lookup asks the peer of the routing table.
+	peerOther := testConnect(backend, network, other, networkOther)
+	backend.nodesDHT.AddNode(&dht.Node{ID: peerOther.PublicKey, Info: peerOther})
+
+	lookups := make(chan []byte, 10)
+	backend.nodesDHT.SendRequest = func(request *dht.InformationRequest) {
+		if request.Action == dht.ActionFindNode {
+			lookups <- request.Key
+		}
+		for range request.Nodes {
+			request.Done()
+		}
+	}
+
+	if err := cache.Keep(owner.peerPublicKey); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case key := <-lookups:
+		if !bytes.Equal(key, owner.peerPublicKey) {
+			t.Fatalf("lookup for %x, expected the owner of the blockchain", key)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("owner that is not in the peer list: no lookup")
+	}
+
+	// The owner is in the peer list: no lookup. The first lookup has ended by then: no peer is left to ask.
+	testConnect(backend, network, owner, networkOwner)
+	time.Sleep(300 * time.Millisecond)
+	for len(lookups) > 0 {
+		<-lookups
+	}
+
+	if err := cache.Keep(owner.peerPublicKey); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-lookups:
+		t.Fatalf("owner in the peer list: a lookup was started")
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// testCacheCloser adds nodes to the routing table of the backend until the count of its nodes are closer to the public key than the backend is. The node of the public key itself is left out.
+// The ID of each node is the Peer ID of the backend with one bit changed to the bit of the public key: each node lies in a bucket of its own.
+func testCacheCloser(t *testing.T, backend *Backend, publicKey ed25519.PublicKey, count int) {
+	t.Helper()
+
+	// distance returns the XOR distance of the ID to the public key.
+	distance := func(id []byte) (distance []byte) {
+		distance = make([]byte, len(publicKey))
+		subtle.XORBytes(distance, id, publicKey)
+		return distance
+	}
+
+	stored := make(map[string]struct{})
+	for _, node := range backend.nodesDHT.Nodes() {
+		stored[string(node.ID)] = struct{}{}
+
+		if !bytes.Equal(node.ID, publicKey) && bytes.Compare(distance(node.ID), distance(backend.peerPublicKey)) < 0 {
+			count--
+		}
+	}
+
+	if count < 0 {
+		t.Fatalf("%d nodes more than the count are closer", -count)
+	}
+
+	for bit := len(publicKey)*8 - 1; bit >= 0 && count > 0; bit-- {
+		id := bytes.Clone(backend.peerPublicKey)
+		id[bit/8] ^= 0x80 >> (bit % 8)
+
+		if _, ok := stored[string(id)]; ok || (backend.peerPublicKey[bit/8]^publicKey[bit/8])&(0x80>>(bit%8)) == 0 {
+			continue
+		}
+
+		backend.nodesDHT.AddNode(&dht.Node{ID: id, Info: &PeerInfo{Backend: backend, PublicKey: id, isVirtual: true}})
+		count--
+	}
+
+	if count > 0 {
+		t.Fatalf("%d nodes were not added", count)
+	}
+}
+
+// TestBlockchainCacheReported checks the reasons that the blockchain cache sets when a peer reports its blockchain, each if its setting is on:
+// Neighbour if this peer is among the 20 closest peers to the peer, and Met. A reason that is set starts the download of the copy.
+func TestBlockchainCacheReported(t *testing.T) {
 	testRootPeers(t)
 
 	height := uint64(3 + mathrand.Intn(6))
@@ -626,33 +777,212 @@ func TestBlockchainCacheKeepReported(t *testing.T) {
 	owner, networkOwner := testBackendLive(t, int(height))
 	cache := testBlockchainCache(t, backend)
 	peer := testConnect(backend, network, owner, networkOwner)
+	publicKey := owner.peerPublicKey
 
-	until := time.Now()
-	backend.Filters.BlockchainReported = func(reported *PeerInfo) {
-		if reported != peer || reported.BlockchainVersion != 0 || reported.BlockchainHeight != height {
-			t.Errorf("reported peer %x, version %d, height %d", reported.PublicKey, reported.BlockchainVersion, reported.BlockchainHeight)
+	// report passes a message of the owner that reports its blockchain and waits for the update. It returns the reasons stored.
+	report := func(name string, isUpdate bool) map[uint8]blockchain.MultiReason {
+		t.Helper()
+
+		peer.BlockchainVersion, peer.BlockchainHeight = 0, height
+		peer.remoteBlockchainUpdate(isUpdate)
+		testCacheWait(t, name, peer, 10*time.Second)
+
+		return testCacheReasons(t, cache, publicKey)
+	}
+
+	// later makes the last time that the reasons were set for the peer one that is the retry time ago.
+	later := func() {
+		peer.blockchainCacheMutex.Lock()
+		peer.blockchainCacheReported = time.Now().Add(-blockchainCacheRetry)
+		peer.blockchainCacheMutex.Unlock()
+	}
+
+	// Both settings off: no reason is set, and nothing is downloaded.
+	if reasons := report("settings off", true); len(reasons) != 0 || len(cache.Store.PublicKeys()) != 0 {
+		t.Fatalf("settings off: reasons %v, %d blockchains in the store", reasons, len(cache.Store.PublicKeys()))
+	}
+
+	// Met: the reason is set with a report of a change, and the copy is downloaded.
+	backend.Config.CacheMet = true
+	start := time.Now().Truncate(time.Second)
+
+	reasons := report("met", true)
+	if reason := reasons[cacheReasonMet]; len(reasons) != 1 || !reason.Copy || reason.Since.Before(start) || !reason.Last.Equal(reason.Since) {
+		t.Fatalf("met: reasons %v", reasons)
+	}
+	testCacheExpect(t, "met", cache, owner, 0, height)
+
+	// A report without a change sets the reason again when the last time is the retry time ago.
+	since := start.Add(-3 * time.Hour)
+	stored := map[uint8]blockchain.MultiReason{cacheReasonMet: {Since: since, Last: since.Add(time.Hour), Copy: true}}
+	backend.Config.CacheMetHours = 4
+
+	if err := cache.Store.WriteReasons(publicKey, stored); err != nil {
+		t.Fatal(err)
+	}
+	if reasons = report("met, no change", false); !reasons[cacheReasonMet].Last.Equal(since.Add(time.Hour)) {
+		t.Fatalf("met, no change: reason last set %s, expected it as stored", reasons[cacheReasonMet].Last)
+	}
+
+	later()
+	if reasons = report("met, last time long ago", false); len(reasons) != 1 || !reasons[cacheReasonMet].Since.Equal(since) || reasons[cacheReasonMet].Last.Before(start) {
+		t.Fatalf("met, last time long ago: reasons %v", reasons)
+	}
+	if reasons = report("met, no change again", false); len(reasons) != 1 {
+		t.Fatalf("met, no change again: reasons %v", reasons)
+	}
+
+	// Met ends the time of its setting after the last report.
+	last := reasons[cacheReasonMet].Last
+	if end, hasEnd := cache.reasonEnd(cacheReasonMet, reasons[cacheReasonMet]); !hasEnd || !end.Equal(last.Add(4*time.Hour)) {
+		t.Fatalf("met: ends %s (%t), expected 4 hours after %s", end, hasEnd, last)
+	}
+
+	// Both settings on, for a peer that this peer is among the closest peers to: both reasons are set.
+	backend.Config.CacheNeighbour = true
+	backendFar, networkFar := testBackendLive(t, 2)
+	peerFar := testConnect(backend, network, backendFar, networkFar)
+
+	peerFar.BlockchainVersion, peerFar.BlockchainHeight = 0, 2
+	peerFar.remoteBlockchainUpdate(true)
+	testCacheWait(t, "both settings on", peerFar, 10*time.Second)
+
+	if reasons = testCacheReasons(t, cache, backendFar.peerPublicKey); len(reasons) != 2 || !reasons[cacheReasonNeighbour].Copy || !reasons[cacheReasonMet].Copy {
+		t.Fatalf("both settings on: reasons %v", reasons)
+	}
+	testCacheExpect(t, "both settings on", cache, backendFar, 0, 2)
+
+	// Neighbour: with 19 peers that are closer to the owner, this peer is among the 20 closest.
+	backend.Config.CacheMet = false
+	backend.Config.CacheNeighbourHours = 168
+	testCacheCloser(t, backend, publicKey, 19)
+
+	if err := cache.Store.DeleteBlockchain(publicKey); err != nil {
+		t.Fatal(err)
+	}
+
+	reasons = report("neighbour", true)
+	if reason := reasons[cacheReasonNeighbour]; len(reasons) != 1 || !reason.Copy || reason.Since.Before(start) || !reason.Last.Equal(reason.Since) {
+		t.Fatalf("neighbour: reasons %v", reasons)
+	}
+	testCacheExpect(t, "neighbour", cache, owner, 0, height)
+
+	// With a 20th peer that is closer, the reason is not set again: it ends by its time.
+	testCacheCloser(t, backend, publicKey, 20)
+
+	since = start.Add(-30 * time.Hour)
+	stored = map[uint8]blockchain.MultiReason{cacheReasonNeighbour: {Since: since, Last: since.Add(29 * time.Hour), Copy: true}}
+	if err := cache.Store.WriteReasons(publicKey, stored); err != nil {
+		t.Fatal(err)
+	}
+
+	later()
+	if reasons = report("no longer neighbour", true); len(reasons) != 1 || !reasons[cacheReasonNeighbour].Last.Equal(since.Add(29*time.Hour)) {
+		t.Fatalf("no longer neighbour: reasons %v, expected the one stored", reasons)
+	}
+	testCacheExpect(t, "no longer neighbour", cache, owner, 0, height)
+
+}
+
+// TestBlockchainCacheNeighbourEnd checks the time at which the reason Neighbour ends: 24 hours after it was last set, and 24 hours later for each 24 hours between the time it was first set
+// and the time it was last set, at most the time of the setting after it was last set. With a time of 0 it has no end.
+func TestBlockchainCacheNeighbourEnd(t *testing.T) {
+	backend := testListingBackend(t, 0)
+	cache := testBlockchainCache(t, backend)
+	since := time.Unix(1800000000, 0)
+
+	tests := []struct {
+		setting uint16        // Time of the setting in hours
+		held    time.Duration // Time between the first and the last time the reason was set
+		expect  time.Duration // Time after the reason was last set at which it ends
+	}{
+		{168, 0, 24 * time.Hour},
+		{168, 24*time.Hour - time.Second, 24 * time.Hour},
+		{168, 24 * time.Hour, 48 * time.Hour},
+		{168, 60 * time.Hour, 72 * time.Hour},
+		{168, 6*24*time.Hour - time.Second, 6 * 24 * time.Hour},
+		{168, 6 * 24 * time.Hour, 7 * 24 * time.Hour},
+		{168, 7 * 24 * time.Hour, 7 * 24 * time.Hour},
+		{168, 100 * 24 * time.Hour, 7 * 24 * time.Hour},
+		{72, 60 * time.Hour, 72 * time.Hour},
+		{72, 72 * time.Hour, 72 * time.Hour},
+		{50, 30 * time.Hour, 48 * time.Hour},
+		{50, 48 * time.Hour, 50 * time.Hour},
+		{24, 0, 24 * time.Hour},
+		{24, 50 * time.Hour, 24 * time.Hour},
+		{5, 0, 5 * time.Hour},
+		{5, 50 * time.Hour, 5 * time.Hour},
+		{168, -time.Hour, 24 * time.Hour},
+		{168, -50 * time.Hour, 24 * time.Hour},
+	}
+
+	for _, test := range tests {
+		backend.Config.CacheNeighbourHours = test.setting
+		reason := blockchain.MultiReason{Since: since, Last: since.Add(test.held), Copy: true}
+
+		end, hasEnd := cache.reasonEnd(cacheReasonNeighbour, reason)
+		if !hasEnd || !end.Equal(reason.Last.Add(test.expect)) {
+			t.Errorf("setting %d hours, held for %s: ends %s after it was last set (%t), expected %s", test.setting, test.held, end.Sub(reason.Last), hasEnd, test.expect)
 		}
-		if err := cache.Keep(reported.PublicKey, testReason, until); err != nil {
-			t.Error(err)
+
+		if cache.reasonLive(cacheReasonNeighbour, reason, end) || !cache.reasonLive(cacheReasonNeighbour, reason, end.Add(-time.Second)) {
+			t.Errorf("setting %d hours, held for %s: the reason has not ended at its end, or has ended a second before", test.setting, test.held)
 		}
 	}
 
-	peer.BlockchainVersion, peer.BlockchainHeight = 0, height
-	peer.remoteBlockchainUpdate(true)
-	testCacheWait(t, "reason that has ended", peer, 10*time.Second)
-	testCacheExpect(t, "reason that has ended", cache, owner, 0, 0)
+	backend.Config.CacheNeighbourHours = 0
+	reason := blockchain.MultiReason{Since: since, Last: since.Add(time.Hour), Copy: true}
 
-	until = time.Now().Add(time.Hour)
-	peer.remoteBlockchainUpdate(true)
-	testCacheWait(t, "reason set at the report", peer, 10*time.Second)
-	testCacheExpect(t, "reason set at the report", cache, owner, 0, height)
+	if _, hasEnd := cache.reasonEnd(cacheReasonNeighbour, reason); hasEnd || !cache.reasonLive(cacheReasonNeighbour, reason, since.Add(1000000*time.Hour)) {
+		t.Errorf("setting 0 hours: the reason ends")
+	}
+}
 
-	// A blockchain of another peer is kept for a reason of its own.
-	other, _, _ := ed25519.GenerateKey(rand.Reader)
-	keptOther, _ := cache.isKept(other)
-	keptOwner, copyOwner := cache.isKept(owner.peerPublicKey)
-	if keptOther || !keptOwner || !copyOwner {
-		t.Fatalf("kept: other blockchain %t, blockchain of the owner %t, for its copy %t", keptOther, keptOwner, copyOwner)
+// TestBlockchainCacheSettings checks the settings of the reasons in the default configuration, and that each reason is read from its own settings.
+func TestBlockchainCacheSettings(t *testing.T) {
+	var config Config
+	if err := yaml.Unmarshal(ConfigDefault, &config); err != nil {
+		t.Fatal(err)
+	}
+
+	backend := testListingBackend(t, 0)
+	backend.Config = &config
+	cache := testBlockchainCache(t, backend)
+
+	tests := []struct {
+		number uint8
+		isOn   bool
+		hours  uint16
+	}{
+		{cacheReasonRequested, true, 720},
+		{cacheReasonNeighbour, true, 168},
+		{cacheReasonMet, false, 24},
+		{cacheReasonURI, true, 168},
+	}
+
+	for _, test := range tests {
+		if isOn, hours, found := cache.reasonSetting(test.number); !found || isOn != test.isOn || hours != test.hours {
+			t.Errorf("reason %d: on %t, %d hours, found %t, expected %t and %d", test.number, isOn, hours, found, test.isOn, test.hours)
+		}
+	}
+
+	for _, number := range []uint8{0, cacheReasonKeyword, 6, 255} {
+		if isOn, hours, found := cache.reasonSetting(number); found || isOn || hours != 0 {
+			t.Errorf("reason %d: on %t, %d hours, found %t, expected no settings", number, isOn, hours, found)
+		}
+	}
+
+	// Each reason other than Neighbour ends the time of its setting after it was last set.
+	last := time.Unix(1800000000, 0)
+	for _, test := range tests {
+		if test.number == cacheReasonNeighbour {
+			continue
+		}
+
+		reason := blockchain.MultiReason{Since: last, Last: last}
+		if end, hasEnd := cache.reasonEnd(test.number, reason); !hasEnd || !end.Equal(last.Add(time.Duration(test.hours)*time.Hour)) {
+			t.Errorf("reason %d: ends %s after it was last set (%t), expected %d hours", test.number, end.Sub(last), hasEnd, test.hours)
+		}
 	}
 }
 
@@ -798,9 +1128,7 @@ func TestBlockchainCacheLimitTotal(t *testing.T) {
 	peer1.BlockchainVersion, peer1.BlockchainHeight = 0, 6
 	peer2.BlockchainVersion, peer2.BlockchainHeight = 0, 6
 
-	if err := cache.Keep(owner1.peerPublicKey, testReason, time.Now().Add(time.Hour)); err != nil {
-		t.Fatal(err)
-	}
+	testCacheKeep(t, cache, owner1.peerPublicKey)
 	testCacheWait(t, "first blockchain", peer1, 10*time.Second)
 
 	height1, size1 := testCacheHeld(t, "first blockchain", cache, owner1)
@@ -826,7 +1154,7 @@ func TestBlockchainCacheLimitTotal(t *testing.T) {
 	}
 
 	// The first copy is deleted when its reason has ended. The second copy is completed.
-	if err := cache.Drop(owner1.peerPublicKey, testReason); err != nil {
+	if err := cache.Drop(owner1.peerPublicKey); err != nil {
 		t.Fatal(err)
 	}
 	cache.expire(time.Now())
@@ -1072,7 +1400,7 @@ func TestBlockchainCacheStoreBlock(t *testing.T) {
 	store := func(name string, raw []byte) {
 		t.Helper()
 
-		if err := cache.StoreBlock(publicKey, raw); err != nil {
+		if err := cache.storeBlock(publicKey, raw, cacheReasonURI); err != nil {
 			t.Fatalf("%s: not stored: %v", name, err)
 		}
 	}
@@ -1080,7 +1408,7 @@ func TestBlockchainCacheStoreBlock(t *testing.T) {
 	refuse := func(name string, raw []byte) {
 		t.Helper()
 
-		if err := cache.StoreBlock(publicKey, raw); err == nil {
+		if err := cache.storeBlock(publicKey, raw, cacheReasonURI); err == nil {
 			t.Fatalf("%s: block stored", name)
 		}
 	}
@@ -1088,16 +1416,15 @@ func TestBlockchainCacheStoreBlock(t *testing.T) {
 	// Without a reason no block is stored. A reason that has ended is none.
 	refuse("no reason", blocks[3])
 
-	if err := cache.Store.WriteReasons(publicKey, map[uint8]blockchain.MultiReason{testReason: {Since: time.Now().Add(-2 * time.Hour), Until: time.Now().Add(-time.Hour)}}); err != nil {
+	if err := cache.Store.WriteReasons(publicKey, map[uint8]blockchain.MultiReason{cacheReasonURI: {Since: time.Now().Add(-3 * time.Hour), Last: time.Now().Add(-time.Hour)}}); err != nil {
 		t.Fatal(err)
 	}
 	refuse("reason that has ended", blocks[3])
 	expect("no reason", 0, 0)
 
 	// A reason that keeps the blocks stored.
-	if err := cache.KeepBlocks(publicKey, testReason, time.Now().Add(time.Hour)); err != nil {
-		t.Fatal(err)
-	} else if isKept, isCopy := cache.isKept(publicKey); !isKept || isCopy {
+	testCacheKeepBlocks(t, cache, publicKey)
+	if isKept, isCopy := cache.isKept(publicKey); !isKept || isCopy {
 		t.Fatalf("reason that keeps the blocks stored: kept %t, for the copy %t", isKept, isCopy)
 	}
 
@@ -1169,6 +1496,79 @@ func TestBlockchainCacheStoreBlock(t *testing.T) {
 	refuse("block after the reason ended", testBlockRaw(t, owner, 2))
 }
 
+// TestBlockchainCacheStoreBlockReason checks the reason of a block that is stored: it is set with the block if its setting is on, as a reason that keeps the blocks stored.
+// With the setting off, a block is stored while another reason is set for the blockchain, and the reason of the block is not set.
+func TestBlockchainCacheStoreBlockReason(t *testing.T) {
+	backend := testListingBackend(t, 0)
+	owner := testListingBackend(t, 4)
+	cache := testBlockchainCache(t, backend)
+	backend.SearchIndex = &search.SearchIndexStore{Database: store.NewMemoryStore()}
+	publicKey := owner.peerPublicKey
+
+	// The setting is off, and no reason is set: the block is refused, and the blockchain has no file.
+	if err := cache.storeBlock(publicKey, testBlockRaw(t, owner, 0), cacheReasonURI); err == nil {
+		t.Fatalf("setting off, no reason: block stored")
+	} else if len(cache.Store.PublicKeys()) != 0 {
+		t.Fatalf("setting off, no reason: the blockchain has a file")
+	}
+
+	// The setting is off, and another reason is set: the block is stored, and its reason is not set.
+	testCacheKeep(t, cache, publicKey)
+
+	if err := cache.storeBlock(publicKey, testBlockRaw(t, owner, 0), cacheReasonURI); err != nil {
+		t.Fatalf("setting off, another reason: %v", err)
+	} else if reasons := testCacheReasons(t, cache, publicKey); len(reasons) != 1 || !reasons[cacheReasonRequested].Copy {
+		t.Fatalf("setting off, another reason: reasons %v", reasons)
+	}
+	testCacheBlocks(t, "setting off, another reason", cache, owner, 0, testRanges(0, 1)...)
+
+	if err := cache.Store.DeleteBlockchain(publicKey); err != nil {
+		t.Fatal(err)
+	}
+
+	// The setting is on: the block is stored, and the reason is set with it.
+	backend.Config.CacheURI = true
+	start := time.Now().Truncate(time.Second)
+
+	if err := cache.storeBlock(publicKey, testBlockRaw(t, owner, 2), cacheReasonURI); err != nil {
+		t.Fatalf("setting on: %v", err)
+	}
+	testCacheBlocks(t, "setting on", cache, owner, 0, testRanges(2, 1)...)
+
+	reasons := testCacheReasons(t, cache, publicKey)
+	if reason := reasons[cacheReasonURI]; len(reasons) != 1 || reason.Copy || reason.Since.Before(start) || !reason.Last.Equal(reason.Since) {
+		t.Fatalf("setting on: reasons %v", reasons)
+	} else if isKept, isCopy := cache.isKept(publicKey); !isKept || isCopy {
+		t.Fatalf("setting on: kept %t, for the copy %t", isKept, isCopy)
+	}
+
+	// A block that is refused leaves the reason as it is. A further block that is stored sets it again.
+	stored := blockchain.MultiReason{Since: start.Add(-30 * time.Minute), Last: start.Add(-20 * time.Minute)}
+	if err := cache.Store.WriteReasons(publicKey, map[uint8]blockchain.MultiReason{cacheReasonURI: stored}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := cache.storeBlock(publicKey, testBlockRaw(t, owner, 2), cacheReasonURI); err == nil {
+		t.Fatalf("block that is stored: stored again")
+	} else if reason := testCacheReasons(t, cache, publicKey)[cacheReasonURI]; !reason.Last.Equal(stored.Last) {
+		t.Fatalf("block refused: reason last set %s, expected it as stored", reason.Last)
+	}
+
+	if err := cache.storeBlock(publicKey, testBlockRaw(t, owner, 3), cacheReasonURI); err != nil {
+		t.Fatalf("further block: %v", err)
+	} else if reason := testCacheReasons(t, cache, publicKey)[cacheReasonURI]; !reason.Since.Equal(stored.Since) || reason.Last.Before(start) || reason.Copy {
+		t.Fatalf("further block: reason first set %s, last set %s", reason.Since, reason.Last)
+	}
+	testCacheBlocks(t, "further block", cache, owner, 0, testRanges(2, 2)...)
+
+	// A reason without settings is not set: its block is stored while another reason is set.
+	if err := cache.storeBlock(publicKey, testBlockRaw(t, owner, 1), cacheReasonKeyword); err != nil {
+		t.Fatalf("reason without settings: %v", err)
+	} else if reasons := testCacheReasons(t, cache, publicKey); len(reasons) != 1 {
+		t.Fatalf("reason without settings: reasons %v", reasons)
+	}
+}
+
 // TestBlockchainCacheKeepBlocks checks the two kinds of reason, through the packet workers of three backends on the loopback address.
 // A reason that keeps the blocks stored starts no download: the cache stores the blocks that are handed to it, and another peer is served those blocks and is told which ones they are.
 // A reason that asks for the copy downloads the blocks that are not stored.
@@ -1208,7 +1608,7 @@ func TestBlockchainCacheKeepBlocks(t *testing.T) {
 		blocks, err := testBlockRequest(t, name, peerOwner, publicKey, 0, protocol.BlockRange{Offset: single, Limit: 1}, 10*time.Second)
 		if err != nil || len(blocks) != 1 {
 			t.Fatalf("%s: %d blocks received (%v)", name, len(blocks), err)
-		} else if err := cache.StoreBlock(publicKey, blocks[0]); err != nil {
+		} else if err := cache.storeBlock(publicKey, blocks[0], cacheReasonURI); err != nil {
 			t.Fatalf("%s: not stored: %v", name, err)
 		}
 
@@ -1216,9 +1616,7 @@ func TestBlockchainCacheKeepBlocks(t *testing.T) {
 	}
 
 	// A reason that keeps the blocks stored: the blockchain is not downloaded.
-	if err := cache.KeepBlocks(publicKey, testReason, time.Now().Add(time.Hour)); err != nil {
-		t.Fatal(err)
-	}
+	testCacheKeepBlocks(t, cache, publicKey)
 	if requested := report("reason that keeps the blocks stored", 0, height); len(requested) != 0 {
 		t.Fatalf("reason that keeps the blocks stored: blocks %v requested", requested)
 	}
@@ -1265,9 +1663,7 @@ func TestBlockchainCacheKeepBlocks(t *testing.T) {
 	sent()
 
 	// A reason that asks for the copy is set: the blocks that are not stored are downloaded at once.
-	if err := cache.Keep(publicKey, testReason+1, time.Now().Add(time.Hour)); err != nil {
-		t.Fatal(err)
-	}
+	testCacheKeep(t, cache, publicKey)
 	testCacheWait(t, "reason that asks for the copy", peerOwner, 10*time.Second)
 	testCacheExpect(t, "reason that asks for the copy", cache, owner, 0, height)
 
@@ -1279,7 +1675,7 @@ func TestBlockchainCacheKeepBlocks(t *testing.T) {
 	}
 
 	// The reason that asks for the copy ends. The blocks stay for the other reason, and no further block is downloaded.
-	if err := cache.Drop(publicKey, testReason+1); err != nil {
+	if err := cache.Drop(publicKey); err != nil {
 		t.Fatal(err)
 	}
 	cache.expire(time.Now())
@@ -1384,21 +1780,18 @@ func TestBlockchainCacheDirectory(t *testing.T) {
 	}
 
 	// The cache stores the blocks 0 and 1 of the first two blockchains, with a reason.
-	until := time.Now().Add(time.Hour)
-	var since [2]time.Time
+	var stored [2]blockchain.MultiReason
 
 	for n, owner := range owners[:2] {
-		if err := cache.KeepBlocks(owner.peerPublicKey, testReason, until); err != nil {
-			t.Fatal(err)
-		}
+		testCacheKeepBlocks(t, cache, owner.peerPublicKey)
 		for number := uint64(0); number < 2; number++ {
-			if err := cache.StoreBlock(owner.peerPublicKey, testBlockRaw(t, owner, number)); err != nil {
+			if err := cache.storeBlock(owner.peerPublicKey, testBlockRaw(t, owner, number), cacheReasonURI); err != nil {
 				t.Fatal(err)
 			}
 		}
 
 		var found bool
-		if since[n], _, found = cache.Reason(owner.peerPublicKey, testReason); !found {
+		if stored[n], found = testCacheReasons(t, cache, owner.peerPublicKey)[cacheReasonURI]; !found {
 			t.Fatalf("blockchain %d: reason not found", n)
 		}
 	}
@@ -1451,8 +1844,8 @@ func TestBlockchainCacheDirectory(t *testing.T) {
 		publicKey := owner.peerPublicKey
 
 		// The dates of a reason are stored in seconds.
-		if sinceRead, untilRead, found := cache.Reason(publicKey, testReason); !found || sinceRead.Unix() != since[n].Unix() || untilRead.Unix() != until.Unix() {
-			t.Fatalf("blockchain %d: reason found %t, set %s, ends %s, expected %s and %s", n, found, sinceRead, untilRead, since[n], until)
+		if reason, found := testCacheReasons(t, cache, publicKey)[cacheReasonURI]; !found || reason.Since.Unix() != stored[n].Since.Unix() || reason.Last.Unix() != stored[n].Last.Unix() {
+			t.Fatalf("blockchain %d: reason found %t, first set %s, last set %s, expected %s and %s", n, found, reason.Since, reason.Last, stored[n].Since, stored[n].Last)
 		} else if isKept, isCopy := cache.isKept(publicKey); !isKept || isCopy {
 			t.Fatalf("blockchain %d: kept %t, for the copy %t", n, isKept, isCopy)
 		}
@@ -1466,7 +1859,7 @@ func TestBlockchainCacheDirectory(t *testing.T) {
 		}
 
 		// A further block is stored in the file where it lies.
-		if err := cache.StoreBlock(publicKey, testBlockRaw(t, owner, 2)); err != nil {
+		if err := cache.storeBlock(publicKey, testBlockRaw(t, owner, 2), cacheReasonURI); err != nil {
 			t.Fatalf("blockchain %d: storing a further block: %v", n, err)
 		}
 
@@ -1485,7 +1878,7 @@ func TestBlockchainCacheDirectory(t *testing.T) {
 	// The blockchain without a reason is not kept: it takes no block, and its file is deleted when the reasons are checked.
 	if isKept, _ := cache.isKept(owners[2].peerPublicKey); isKept {
 		t.Fatalf("blockchain file without a reason: the blockchain is kept")
-	} else if err := cache.StoreBlock(owners[2].peerPublicKey, testBlockRaw(t, owners[2], 1)); err == nil {
+	} else if err := cache.storeBlock(owners[2].peerPublicKey, testBlockRaw(t, owners[2], 1), cacheReasonURI); err == nil {
 		t.Fatalf("blockchain file without a reason: a block was stored")
 	}
 	testCacheBlocks(t, "blockchain file without a reason", cache, owners[2], 0, testRanges(0, 1)...)
@@ -1502,7 +1895,7 @@ func TestBlockchainCacheDirectory(t *testing.T) {
 	testCacheBlocks(t, "reasons checked", cache, owners[1], 0, testRanges(0, 3)...)
 
 	// The reasons have ended: the files are deleted, also the one in the sub directory.
-	cache.expire(until.Add(time.Second))
+	cache.expire(time.Now().Add(time.Hour))
 
 	if stored := len(cache.Store.PublicKeys()); stored != 0 || cache.Store.Size() != 0 || fileSizes() != 0 {
 		t.Fatalf("reasons ended: %d blockchains of %d bytes, files of %d bytes", stored, cache.Store.Size(), fileSizes())
@@ -1572,11 +1965,11 @@ func TestBlockchainCachePermanent(t *testing.T) {
 	}
 
 	// A reason that is set and ends leaves the copy. A reason set for a file that is marked starts no update, since the mark asks for the copy already.
-	if err := cache.Keep(publicKey, testReason, time.Now().Add(time.Hour)); err != nil {
+	if err := cache.set(publicKey, cacheReasonRequested, true); err != nil {
 		t.Fatal(err)
 	} else if testCacheRunning(peer) {
 		t.Fatalf("reason set: an update of the copy is running")
-	} else if err = cache.Drop(publicKey, testReason); err != nil {
+	} else if err = cache.Drop(publicKey); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1697,7 +2090,7 @@ func TestBlockchainCacheInit(t *testing.T) {
 	directory := t.TempDir()
 	kept, _, _ := ed25519.GenerateKey(rand.Reader)
 	other, _, _ := ed25519.GenerateKey(rand.Reader)
-	until := time.Now().Add(time.Hour)
+	last := time.Now()
 
 	// Two blockchain files without a block, one of them with a reason.
 	for _, publicKey := range []ed25519.PublicKey{kept, other} {
@@ -1707,7 +2100,7 @@ func TestBlockchainCacheInit(t *testing.T) {
 		}
 
 		if publicKey.Equal(kept) {
-			if err = file.SetLocal(blockchainfile.Local{Reasons: []blockchainfile.Reason{{Number: testReason, Since: time.Now(), Until: until}}}); err != nil {
+			if err = file.SetLocal(blockchainfile.Local{Reasons: []blockchainfile.Reason{{Number: cacheReasonRequested, Since: last, Last: last}}}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1718,7 +2111,7 @@ func TestBlockchainCacheInit(t *testing.T) {
 	}
 
 	backend := testListingBackend(t, 0)
-	backend.Config = &Config{BlockchainGlobal: directory, CacheMaxBlockchainSize: 500000, CacheMaxSize: 900000, CacheMaxDownloads: 3}
+	backend.Config = &Config{BlockchainGlobal: directory, CacheMaxBlockchainSize: 500000, CacheMaxSize: 900000, CacheMaxDownloads: 3, CacheRequestedHours: 1}
 	backend.initBlockchainCache()
 
 	cache := backend.GlobalBlockchainCache
@@ -1738,8 +2131,8 @@ func TestBlockchainCacheInit(t *testing.T) {
 		}
 	}
 
-	if _, untilRead, found := cache.Reason(kept, testReason); !found || untilRead.Unix() != until.Unix() {
-		t.Fatalf("reason of the blockchain file: found %t, ends %s", found, untilRead)
+	if reason, found := testCacheReasons(t, cache, kept)[cacheReasonRequested]; !found || reason.Last.Unix() != last.Unix() {
+		t.Fatalf("reason of the blockchain file: found %t, last set %s", found, reason.Last)
 	} else if _, size := testCacheFile(t, cache, other); size != 0 {
 		t.Fatalf("the blockchain file without a reason exists")
 	}

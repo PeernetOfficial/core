@@ -998,9 +998,7 @@ func TestFindFileOwn(t *testing.T) {
 	testFileBlock(t, backend.UserBlockchain, testFileRecord(ids[1], "Folder/Sub", "Two.txt"), testFileRecord(ids[2], "", "Three.txt"))
 
 	cache := testBlockchainCache(t, backend)
-	if err := cache.KeepBlocks(self, testReason, time.Now().Add(time.Hour)); err != nil {
-		t.Fatalf("setting the reason for the own Peer ID: %v", err)
-	}
+	backend.Config.CacheURI = true
 
 	for _, test := range []struct {
 		uri      URI
@@ -1103,37 +1101,52 @@ func TestFindFilePeers(t *testing.T) {
 		t.Fatalf("without a blockchain cache: %d Announcements, %d Swarm messages, blocks requested %v", announcements, swarms, requested)
 	}
 
-	// With a blockchain cache, and no reason set for the blockchain: no block is stored.
+	// With a blockchain cache, and the setting CacheURI off: no block is stored, and no reason is set.
 	cache := testBlockchainCache(t, backend)
 
 	if file, _, err := testFindFile(t, backend, uriID); err != nil || file.ID != owner.ids[number] {
-		t.Fatalf("without a reason: found the File ID %s: %v", file.ID, err)
+		t.Fatalf("setting off: found the File ID %s: %v", file.ID, err)
 	}
-	testCacheBlocks(t, "without a reason", cache, owner.backend, 0)
+	testCacheBlocks(t, "setting off", cache, owner.backend, 0)
 	_, _, _, requested = packets.reset()
-	first := expectSingle("without a reason", requested)
+	first := expectSingle("setting off", requested)
 
-	// With a reason: the blocks requested are stored.
-	if err := cache.KeepBlocks(key, testReason, time.Now().Add(time.Hour)); err != nil {
-		t.Fatalf("setting the reason: %v", err)
+	if stored := len(cache.Store.PublicKeys()); stored != 0 {
+		t.Fatalf("setting off: %d blockchains in the store", stored)
 	}
+
+	// With the setting on: the blocks requested are stored, with the reason that keeps the blocks stored.
+	backend.Config.CacheURI = true
+	start := time.Now().Truncate(time.Second)
 
 	if file, _, err := testFindFile(t, backend, uriID); err != nil || file.ID != owner.ids[number] {
-		t.Fatalf("with a reason: found the File ID %s: %v", file.ID, err)
+		t.Fatalf("setting on: found the File ID %s: %v", file.ID, err)
 	}
 	_, _, _, requested = packets.reset()
-	numbers := expectSingle("with a reason", requested)
+	numbers := expectSingle("setting on", requested)
 	if !slices.Equal(numbers, first) {
-		t.Fatalf("with a reason: blocks requested %v, and %v before", numbers, first)
+		t.Fatalf("setting on: blocks requested %v, and %v before", numbers, first)
 	}
-	testCacheBlocks(t, "with a reason", cache, owner.backend, 0, testNumbersRanges(numbers)...)
+	testCacheBlocks(t, "setting on", cache, owner.backend, 0, testNumbersRanges(numbers)...)
 
-	// The same URI again: found in the blocks stored, without a packet.
+	reasons := testCacheReasons(t, cache, key)
+	if reason := reasons[cacheReasonURI]; len(reasons) != 1 || reason.Copy || reason.Since.Before(start) || reason.Last.Before(reason.Since) {
+		t.Fatalf("setting on: reasons %v, expected the one of a URI", reasons)
+	}
+
+	// The same URI again: found in the blocks stored, without a packet. The reason is as it was set.
+	if err := cache.Store.WriteReasons(key, map[uint8]blockchain.MultiReason{cacheReasonURI: {Since: start.Add(-30 * time.Minute), Last: start.Add(-20 * time.Minute)}}); err != nil {
+		t.Fatal(err)
+	}
+
 	if file, _, err := testFindFile(t, backend, uriID); err != nil || file.ID != owner.ids[number] {
 		t.Fatalf("same URI again: found the File ID %s: %v", file.ID, err)
 	}
 	if announcements, getBlocks, swarms, _ := packets.reset(); announcements != 0 || getBlocks != 0 || swarms != 0 {
 		t.Fatalf("same URI again: %d Announcements, %d Get Block messages and %d Swarm messages sent", announcements, getBlocks, swarms)
+	}
+	if reason := testCacheReasons(t, cache, key)[cacheReasonURI]; !reason.Last.Equal(start.Add(-20 * time.Minute)) {
+		t.Fatalf("same URI again: reason last set %s, expected it as stored", reason.Last)
 	}
 
 	// Another File ID: the blocks stored are not requested again.
@@ -1141,7 +1154,8 @@ func TestFindFilePeers(t *testing.T) {
 		t.Fatalf("another File ID: found the File ID %s: %v", file.ID, err)
 	}
 	_, _, _, requested = packets.reset()
-	for _, requestedNumber := range expectSingle("another File ID", requested) {
+	another := expectSingle("another File ID", requested)
+	for _, requestedNumber := range another {
 		if slices.Contains(numbers, requestedNumber) {
 			t.Fatalf("another File ID: blocks requested %v, of which block %d was stored", requested, requestedNumber)
 		}
@@ -1149,6 +1163,11 @@ func TestFindFilePeers(t *testing.T) {
 	}
 	slices.Sort(numbers)
 	testCacheBlocks(t, "another File ID", cache, owner.backend, 0, testNumbersRanges(numbers)...)
+
+	// A block that is requested sets the reason again: it keeps the time it was first set.
+	if reason := testCacheReasons(t, cache, key)[cacheReasonURI]; !reason.Since.Equal(start.Add(-30*time.Minute)) || reason.Last.Before(start) != (len(another) == 0) {
+		t.Fatalf("another File ID: %d blocks requested, reason first set %s, last set %s", len(another), reason.Since, reason.Last)
+	}
 
 	// A path: the blocks from block 0 upwards that are not stored are requested, up to the block with the file record.
 	pathNumber := number + 3
@@ -1230,9 +1249,7 @@ func TestFindFileStored(t *testing.T) {
 	// The first peer finds both file records at the publisher and stores the blocks.
 	first, networkFirst := testFindBackend(t)
 	cacheFirst := testBlockchainCache(t, first)
-	if err := cacheFirst.KeepBlocks(key, testReason, time.Now().Add(time.Hour)); err != nil {
-		t.Fatalf("setting the reason: %v", err)
-	}
+	first.Config.CacheURI = true
 	peerOwner := testFindConnect(first, networkFirst, owner.backend, owner.network)
 
 	if file, _, err := testFindFile(t, first, uriID); err != nil || file.ID != owner.ids[4] {
@@ -1282,10 +1299,8 @@ func TestFindFileStored(t *testing.T) {
 	// A peer with a blockchain cache stores the blocks of version 1 that it requested, which has 9 blocks. The block of version 0 that it stored is deleted.
 	third, networkThird := testFindBackend(t)
 	cacheThird := testBlockchainCache(t, third)
-	if err := cacheThird.KeepBlocks(key, testReason, time.Now().Add(time.Hour)); err != nil {
-		t.Fatalf("setting the reason: %v", err)
-	}
-	if err := cacheThird.StoreBlock(key, testCacheRaw(t, cacheFirst, key, 0, 5)); err != nil {
+	third.Config.CacheURI = true
+	if err := cacheThird.storeBlock(key, testCacheRaw(t, cacheFirst, key, 0, 5), cacheReasonURI); err != nil {
 		t.Fatalf("storing block 5 of version 0: %v", err)
 	}
 	testFindConnect(third, networkThird, first, networkFirst)

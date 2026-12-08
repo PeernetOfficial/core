@@ -507,7 +507,7 @@ const MaxReasons = blockchainfile.MaxReasons
 // MultiReason is a reason for which a blockchain is kept in a multi store. The dates are stored in seconds.
 type MultiReason struct {
 	Since time.Time // Date the reason was set
-	Until time.Time // Date the reason ends
+	Last  time.Time // Date the reason was last set
 	Copy  bool      // Whether the reason asks for the copy of the blockchain: the blocks from block 0 on. A reason without it keeps the blocks that are stored.
 }
 
@@ -525,7 +525,7 @@ func (multi *MultiStore) ReadReasons(publicKey ed25519.PublicKey) (reasons map[u
 	defer multi.release(publicKey, entry)
 
 	for _, reason := range entry.file.Local().Reasons {
-		reasons[reason.Number] = MultiReason{Since: reason.Since, Until: reason.Until, Copy: reason.Flags&multiReasonFlagCopy != 0}
+		reasons[reason.Number] = MultiReason{Since: reason.Since, Last: reason.Last, Copy: reason.Flags&multiReasonFlagCopy != 0}
 	}
 
 	return reasons, entry.file.Permanent(), nil
@@ -561,7 +561,7 @@ func (multi *MultiStore) WriteReasons(publicKey ed25519.PublicKey, reasons map[u
 			flags |= multiReasonFlagCopy
 		}
 
-		local.Reasons = append(local.Reasons, blockchainfile.Reason{Number: uint8(number), Since: reason.Since, Until: reason.Until, Flags: flags})
+		local.Reasons = append(local.Reasons, blockchainfile.Reason{Number: uint8(number), Since: reason.Since, Last: reason.Last, Flags: flags})
 	}
 
 	multi.noteWritten(publicKey)

@@ -212,7 +212,7 @@ func testWrite(t *testing.T, publicKey ed25519.PublicKey, data []byte) (path str
 func testLocal(random *mathrand.Rand, count int) (local Local) {
 	local = Local{CountFileRecords: random.Uint64(), SizeAllFiles: random.Uint64()}
 	for n := 0; n < count; n++ {
-		local.Reasons = append(local.Reasons, Reason{Number: uint8(n + random.Intn(20)*10), Since: time.Unix(random.Int63n(1<<40), 0), Until: time.Unix(random.Int63n(1<<40), 0), Flags: uint8(random.Intn(256))})
+		local.Reasons = append(local.Reasons, Reason{Number: uint8(n + random.Intn(20)*10), Since: time.Unix(random.Int63n(1<<40), 0), Last: time.Unix(random.Int63n(1<<40), 0), Flags: uint8(random.Intn(256))})
 	}
 
 	return local
@@ -221,7 +221,7 @@ func testLocal(random *mathrand.Rand, count int) (local Local) {
 // testLocalEqual returns whether two local parts are equal.
 func testLocalEqual(a, b Local) bool {
 	return a.CountFileRecords == b.CountFileRecords && a.SizeAllFiles == b.SizeAllFiles && slices.EqualFunc(a.Reasons, b.Reasons, func(x, y Reason) bool {
-		return x.Number == y.Number && x.Since.Equal(y.Since) && x.Until.Equal(y.Until) && x.Flags == y.Flags
+		return x.Number == y.Number && x.Since.Equal(y.Since) && x.Last.Equal(y.Last) && x.Flags == y.Flags
 	})
 }
 
@@ -404,16 +404,16 @@ func TestLocalDates(t *testing.T) {
 	publicKey, privateKey := testKey(t, random)
 	file := testOpen(t, filepath.Join(t.TempDir(), FileName(publicKey)), publicKey, true)
 
-	since, until := time.Unix(1000+random.Int63n(1<<40), 1+random.Int63n(999999999)), time.Unix(1000+random.Int63n(1<<40), 1+random.Int63n(999999999))
-	given := Local{Reasons: []Reason{{Number: 3, Since: since, Until: until}}}
+	since, last := time.Unix(1000+random.Int63n(1<<40), 1+random.Int63n(999999999)), time.Unix(1000+random.Int63n(1<<40), 1+random.Int63n(999999999))
+	given := Local{Reasons: []Reason{{Number: 3, Since: since, Last: last}}}
 
 	// expect checks the dates of the reason of the file.
 	expect := func(name string) {
 		t.Helper()
 
 		reasons := file.Local().Reasons
-		if len(reasons) != 1 || !reasons[0].Since.Equal(time.Unix(since.Unix(), 0)) || !reasons[0].Until.Equal(time.Unix(until.Unix(), 0)) {
-			t.Fatalf("%s: reasons %+v, expected one set at %d that ends at %d", name, reasons, since.Unix(), until.Unix())
+		if len(reasons) != 1 || !reasons[0].Since.Equal(time.Unix(since.Unix(), 0)) || !reasons[0].Last.Equal(time.Unix(last.Unix(), 0)) {
+			t.Fatalf("%s: reasons %+v, expected one set at %d and last set at %d", name, reasons, since.Unix(), last.Unix())
 		}
 	}
 

@@ -24,13 +24,33 @@ const blockchainCacheRetry = 10 * time.Minute
 // blockchainCacheExpire is the interval at which the blockchain cache removes the reasons that have ended and deletes the copies that no reason is left for.
 const blockchainCacheExpire = time.Hour
 
+// Reasons for which the blockchain cache keeps blocks of a blockchain. The number of a reason is stored in the blockchain file.
+const (
+	cacheReasonRequested = 1 // The user asked for the blockchain. The reason asks for the copy of the blockchain.
+	cacheReasonNeighbour = 2 // This peer is among the closest peers that it knows to the owner of the blockchain. The reason asks for the copy of the blockchain.
+	cacheReasonMet       = 3 // The owner of the blockchain reported it in a message. The reason asks for the copy of the blockchain.
+	cacheReasonURI       = 4 // Blocks of the blockchain were requested to find the file record that a URI names. The reason keeps the blocks that are stored.
+	cacheReasonKeyword   = 5 // Blocks of the blockchain were requested for the results of a keyword search. The reason keeps the blocks that are stored.
+)
+
+// cacheNeighbourCount is the count of closest peers to the owner of a blockchain that keep it as neighbours.
+const cacheNeighbourCount = 20
+
+// cacheNeighbourDay is the time for which the blockchain of a neighbour is kept after the last report of its owner. For each such time that it has been kept as neighbour,
+// it is kept that time longer, up to the time of the setting CacheNeighbourHours.
+const cacheNeighbourDay = 24 * time.Hour
+
+// ErrCacheRequestedOff is returned by Keep if the setting CacheRequested is off.
+var ErrCacheRequestedOff = errors.New("blockchain cache: keeping a blockchain that the user asked for is switched off")
+
 // blockchainCacheFlush is the interval at which the blockchain cache flushes the blockchain files to disk that were written.
 const blockchainCacheFlush = 5 * time.Minute
 
 // The blockchain cache stores blocks of the blockchains of other peers. They may be any blocks of a blockchain. Each blockchain is stored in a blockchain file.
-// The blocks of a blockchain are kept while a reason is set for it. The client sets the reasons: Keep asks for the copy of the blockchain, which the cache downloads from block 0 on,
-// and KeepBlocks keeps the blocks that are stored, see StoreBlock. The blockchain file of a blockchain that no reason is left for is deleted.
-// A blockchain file that is marked as permanent is kept without a reason and without an end, and the mark asks for the copy of the blockchain as a reason set with Keep does.
+// The blocks of a blockchain are kept while a reason is set for it. The cache sets the reasons, see cacheReasonX. Each reason is switched on or off in the settings, with the time in hours
+// for which it keeps a blockchain; a time of 0 keeps it without an end. A reason asks for the copy of the blockchain, which the cache downloads from block 0 on,
+// or it keeps the blocks that are stored, see storeBlock. The blockchain file of a blockchain that no reason is left for is deleted.
+// A blockchain file that is marked as permanent is kept without a reason and without an end, and the mark asks for the copy of the blockchain as a reason does.
 type BlockchainCache struct {
 	BlockchainDirectory string // The directory of the blockchain files.
 	MaxBlockchainSize   uint64 // Max size of the blockchain file of one cached blockchain in bytes.
@@ -116,22 +136,61 @@ func (cache *BlockchainCache) rebuilt(publicKey ed25519.PublicKey) {
 	}()
 }
 
-// Keep sets a reason for which the blockchain is kept in the cache, until the given time. A reason is a number; its meaning is the client's.
-// The reason asks for the copy of the blockchain: the cache downloads its blocks from block 0 on from the owner, while the copy and the cache have room.
-// Setting a reason that has not ended changes the time it ends and leaves the time it was set.
+// Keep keeps the blockchain in the cache as one that the user asked for, for the time of the setting CacheRequestedHours from now on. It returns ErrCacheRequestedOff if the setting CacheRequested is off.
+// The cache downloads the blocks of the blockchain from block 0 on from its owner, while the copy and the cache have room. An owner that is not in the peer list is looked up.
+func (cache *BlockchainCache) Keep(publicKey ed25519.PublicKey) (err error) {
+	if publicKey.Equal(cache.backend.peerPublicKey) {
+		return errors.New("the own blockchain is not kept in the blockchain cache")
+	} else if isOn, _, _ := cache.reasonSetting(cacheReasonRequested); !isOn {
+		return ErrCacheRequestedOff
+	}
+
+	if err = cache.set(publicKey, cacheReasonRequested, true); err != nil {
+		return err
+	}
+
+	// The copy is downloaded once the owner reports its blockchain. An owner that is not in the peer list is looked up.
+	go cache.backend.FindNode(publicKey, cache.backend.nodesDHT.TimeoutSearch)
+
+	return nil
+}
+
+// Drop ends keeping the blockchain in the cache as one that the user asked for, see Keep.
+func (cache *BlockchainCache) Drop(publicKey ed25519.PublicKey) (err error) {
+	cache.reasonsMutex.Lock()
+	defer cache.reasonsMutex.Unlock()
+
+	reasons, _, err := cache.Store.ReadReasons(publicKey)
+	if err != nil {
+		return err
+	} else if _, ok := reasons[cacheReasonRequested]; !ok {
+		return nil
+	}
+	delete(reasons, cacheReasonRequested)
+
+	return cache.Store.WriteReasons(publicKey, reasons)
+}
+
+// reported sets the reasons for which the blockchain of a peer that reports it is kept: Neighbour if this peer is among the closest peers to the peer, out of the peers in the routing table,
+// and Met. Each one is set if its setting is on.
+func (cache *BlockchainCache) reported(peer *PeerInfo) {
+	if isOn, _, _ := cache.reasonSetting(cacheReasonNeighbour); isOn && cache.backend.nodesDHT.IsAmongClosest(cacheNeighbourCount, peer.PublicKey) {
+		if err := cache.set(peer.PublicKey, cacheReasonNeighbour, true); err != nil {
+			cache.backend.LogError("reported", "keeping blockchain %x as neighbour: %s\n", peer.PublicKey, err.Error())
+		}
+	}
+
+	if isOn, _, _ := cache.reasonSetting(cacheReasonMet); isOn {
+		if err := cache.set(peer.PublicKey, cacheReasonMet, true); err != nil {
+			cache.backend.LogError("reported", "keeping blockchain %x as peer met: %s\n", peer.PublicKey, err.Error())
+		}
+	}
+}
+
+// set sets a reason for the blockchain. isCopy is whether the reason asks for the copy of the blockchain; otherwise it keeps the blocks that are stored.
+// Setting a reason that has not ended leaves the time it was first set. See reasonEnd for the time a reason ends.
 // If no reason asked for the copy before and the owner of the blockchain is in the peer list, the copy is updated at once.
-func (cache *BlockchainCache) Keep(publicKey ed25519.PublicKey, reason uint8, until time.Time) (err error) {
-	return cache.keep(publicKey, reason, until, true)
-}
-
-// KeepBlocks sets a reason for which the blocks of the blockchain that are stored are kept in the cache, until the given time. See StoreBlock for storing a block.
-// The reason starts no download. As with Keep, a reason is a number, and setting one that has not ended changes the time it ends and leaves the time it was set.
-func (cache *BlockchainCache) KeepBlocks(publicKey ed25519.PublicKey, reason uint8, until time.Time) (err error) {
-	return cache.keep(publicKey, reason, until, false)
-}
-
-// keep sets a reason for the blockchain until the given time. isCopy is whether the reason asks for the copy of the blockchain, see Keep; otherwise it keeps the blocks that are stored, see KeepBlocks.
-func (cache *BlockchainCache) keep(publicKey ed25519.PublicKey, reason uint8, until time.Time, isCopy bool) (err error) {
+func (cache *BlockchainCache) set(publicKey ed25519.PublicKey, number uint8, isCopy bool) (err error) {
 	now := time.Now()
 
 	cache.reasonsMutex.Lock()
@@ -143,15 +202,15 @@ func (cache *BlockchainCache) keep(publicKey ed25519.PublicKey, reason uint8, un
 	}
 
 	copyBefore := permanent
-	for _, existing := range reasons {
-		copyBefore = copyBefore || existing.Copy && existing.Until.After(now)
+	for existingNumber, existing := range reasons {
+		copyBefore = copyBefore || existing.Copy && cache.reasonLive(existingNumber, existing, now)
 	}
 
 	since := now
-	if existing, ok := reasons[reason]; ok && existing.Until.After(now) {
+	if existing, ok := reasons[number]; ok && cache.reasonLive(number, existing, now) {
 		since = existing.Since
 	}
-	reasons[reason] = blockchain.MultiReason{Since: since, Until: until, Copy: isCopy}
+	reasons[number] = blockchain.MultiReason{Since: since, Last: now, Copy: isCopy}
 
 	err = cache.Store.WriteReasons(publicKey, reasons)
 	cache.reasonsMutex.Unlock()
@@ -160,7 +219,7 @@ func (cache *BlockchainCache) keep(publicKey ed25519.PublicKey, reason uint8, un
 		return err
 	}
 
-	if isCopy && !copyBefore && until.After(now) {
+	if isCopy && !copyBefore {
 		if peer := cache.backend.PeerlistLookup(publicKey); peer != nil {
 			peer.blockchainCacheUpdate(true)
 		}
@@ -169,43 +228,51 @@ func (cache *BlockchainCache) keep(publicKey ed25519.PublicKey, reason uint8, un
 	return nil
 }
 
-// Drop ends a reason for which the blockchain is kept in the cache.
-func (cache *BlockchainCache) Drop(publicKey ed25519.PublicKey, reason uint8) (err error) {
-	now := time.Now()
+// reasonSetting returns the settings of a reason: whether it is on, and the time in hours for which it keeps a blockchain. found is false for a reason without settings.
+func (cache *BlockchainCache) reasonSetting(number uint8) (isOn bool, hours uint16, found bool) {
+	config := cache.backend.Config
 
-	cache.reasonsMutex.Lock()
-	defer cache.reasonsMutex.Unlock()
-
-	reasons, _, err := cache.Store.ReadReasons(publicKey)
-	if err != nil {
-		return err
+	switch number {
+	case cacheReasonRequested:
+		return config.CacheRequested, config.CacheRequestedHours, true
+	case cacheReasonNeighbour:
+		return config.CacheNeighbour, config.CacheNeighbourHours, true
+	case cacheReasonMet:
+		return config.CacheMet, config.CacheMetHours, true
+	case cacheReasonURI:
+		return config.CacheURI, config.CacheURIHours, true
 	}
 
-	existing, ok := reasons[reason]
-	if !ok || !existing.Until.After(now) {
-		return nil
-	}
-	reasons[reason] = blockchain.MultiReason{Since: existing.Since, Until: now, Copy: existing.Copy}
-
-	return cache.Store.WriteReasons(publicKey, reasons)
+	return false, 0, false
 }
 
-// Reason returns the time a reason for which the blockchain is kept in the cache was set, and the time it ends. A reason is found until it ends.
-func (cache *BlockchainCache) Reason(publicKey ed25519.PublicKey, reason uint8) (since, until time.Time, found bool) {
-	cache.reasonsMutex.Lock()
-	defer cache.reasonsMutex.Unlock()
+// reasonEnd returns the time at which a reason ends. hasEnd is false for a reason that is kept without an end: the time of its setting is 0.
+// A reason ends the time of its setting after it was last set. Neighbour ends cacheNeighbourDay after it was last set, and that time later for each such time between the time it was first set
+// and the time it was last set, at most the time of its setting after it was last set. The settings are read each time: a change of a setting holds for the reasons that are stored.
+// A reason without settings has ended.
+func (cache *BlockchainCache) reasonEnd(number uint8, reason blockchain.MultiReason) (end time.Time, hasEnd bool) {
+	_, hours, found := cache.reasonSetting(number)
+	if !found {
+		return reason.Last, true
+	} else if hours == 0 {
+		return end, false
+	}
+	duration := time.Duration(hours) * time.Hour
 
-	reasons, _, err := cache.Store.ReadReasons(publicKey)
-	if err != nil {
-		return since, until, false
+	if number == cacheReasonNeighbour {
+		if grown := cacheNeighbourDay * (1 + max(0, reason.Last.Sub(reason.Since))/cacheNeighbourDay); grown < duration {
+			duration = grown
+		}
 	}
 
-	existing, ok := reasons[reason]
-	if !ok || !existing.Until.After(time.Now()) {
-		return since, until, false
-	}
+	return reason.Last.Add(duration), true
+}
 
-	return existing.Since, existing.Until, true
+// reasonLive returns whether a reason has not ended at the time now.
+func (cache *BlockchainCache) reasonLive(number uint8, reason blockchain.MultiReason, now time.Time) bool {
+	end, hasEnd := cache.reasonEnd(number, reason)
+
+	return !hasEnd || end.After(now)
 }
 
 // isKept returns whether a reason is set for the blockchain that has not ended, and whether such a reason asks for the copy of the blockchain.
@@ -222,10 +289,10 @@ func (cache *BlockchainCache) isKept(publicKey ed25519.PublicKey) (isKept, isCop
 	isKept, isCopy = permanent, permanent
 
 	now := time.Now()
-	for _, existing := range reasons {
-		if existing.Until.After(now) {
+	for number, reason := range reasons {
+		if cache.reasonLive(number, reason, now) {
 			isKept = true
-			isCopy = isCopy || existing.Copy
+			isCopy = isCopy || reason.Copy
 		}
 	}
 
@@ -265,9 +332,9 @@ func (cache *BlockchainCache) expireBlockchain(publicKey ed25519.PublicKey, now 
 	}
 
 	ended := false
-	for reason, existing := range reasons {
-		if !existing.Until.After(now) {
-			delete(reasons, reason)
+	for number, reason := range reasons {
+		if !cache.reasonLive(number, reason, now) {
+			delete(reasons, number)
 			ended = true
 		}
 	}
@@ -346,15 +413,18 @@ func (cache *BlockchainCache) deleteBlockchain(header *blockchain.MultiBlockchai
 	cache.backend.SearchIndex.UnindexBlockchain(header.PublicKey)
 }
 
-// StoreBlock stores a block of the blockchain in the cache and indexes it for search. It may be any block of the blockchain; see blockchain.MultiStore.IngestBlock for the checks.
-// A block is stored while a reason is set for the blockchain, see Keep and KeepBlocks, and while the blockchain file of the blockchain and the cache have room for a block of the maximum size.
+// storeBlock stores a block of the blockchain that was requested for the reason, and indexes it for search. It may be any block of the blockchain; see blockchain.MultiStore.IngestBlock for the checks.
+// A block is stored if the setting of the reason is on, or while another reason is set for the blockchain, and while the blockchain file of the blockchain and the cache have room for a block of the maximum size.
+// If the setting of the reason is on, the reason is set with the block that is stored: it keeps the blocks that are stored.
 // A block of a higher version than the blocks stored replaces them. A block of a lower version is refused.
 // It waits for a running update of the copy to end.
-func (cache *BlockchainCache) StoreBlock(publicKey ed25519.PublicKey, raw []byte) (err error) {
+func (cache *BlockchainCache) storeBlock(publicKey ed25519.PublicKey, raw []byte, number uint8) (err error) {
 	cache.peerLock.Lock(string(publicKey))
 	defer cache.peerLock.Unlock(string(publicKey))
 
-	if isKept, _ := cache.isKept(publicKey); !isKept {
+	isOn, _, _ := cache.reasonSetting(number)
+
+	if isKept, _ := cache.isKept(publicKey); !isKept && !isOn {
 		return errors.New("no reason is set to keep the blockchain")
 	}
 
@@ -387,6 +457,10 @@ func (cache *BlockchainCache) StoreBlock(publicKey ed25519.PublicKey, raw []byte
 	}
 
 	cache.backend.SearchIndex.IndexNewBlockDecoded(publicKey, header.Version, decoded.Number, decoded.RecordsDecoded)
+
+	if isOn {
+		return cache.set(publicKey, number, false)
+	}
 
 	return nil
 }
@@ -494,7 +568,7 @@ func (cache *BlockchainCache) downloadBlocks(peer *PeerInfo, header *blockchain.
 }
 
 // remoteBlockchainUpdate shall be called for each message of the peer that reports its blockchain version and height.
-// It reports the blockchain of the peer to the client if the version or height changed (isUpdate), or if the last report was longer ago than blockchainCacheRetry.
+// It sets the reasons for which the blockchain of the peer is kept, see reported, if the version or height changed (isUpdate), or if the last time was longer ago than blockchainCacheRetry.
 // It starts updating the copy of the blockchain in the blockchain cache if the version or height changed,
 // or if the last update was started longer ago than blockchainCacheRetry. One update runs at a time per peer.
 // This function is called in the Go routine of the packet worker and therefore must not stall.
@@ -512,9 +586,9 @@ func (peer *PeerInfo) remoteBlockchainUpdate(isUpdate bool) {
 	}
 	peer.blockchainCacheMutex.Unlock()
 
-	// The client sets the reasons for which the blockchain is kept before the update starts.
+	// The reasons for which the blockchain is kept are set before the update starts.
 	if isReport {
-		peer.Backend.Filters.BlockchainReported(peer)
+		cache.reported(peer)
 	}
 
 	peer.blockchainCacheUpdate(false)

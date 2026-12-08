@@ -843,9 +843,7 @@ func TestSwarmJoinCache(t *testing.T) {
 	backend.swarmsDue(start)
 	testSwarmSent(t, "setting on, no reason", out, protocol.SwarmControlJoin, ownerKey)
 
-	if err := cache.KeepBlocks(ownerKey, testReason, start.Add(time.Hour)); err != nil {
-		t.Fatal(err)
-	}
+	testCacheKeepBlocks(t, cache, ownerKey)
 	backend.swarmsDue(start)
 	testSwarmSent(t, "setting on, reason that keeps the blocks stored", out, protocol.SwarmControlJoin, ownerKey)
 
@@ -901,7 +899,7 @@ func TestSwarmJoinCache(t *testing.T) {
 	backend.swarmsDue(start.Add(4 * time.Minute))
 	joins("setting on again", start)
 
-	if err := cache.Drop(ownerKey, testReason); err != nil {
+	if err := cache.Drop(ownerKey); err != nil {
 		t.Fatal(err)
 	}
 	backend.swarmsDue(start.Add(5 * time.Minute))

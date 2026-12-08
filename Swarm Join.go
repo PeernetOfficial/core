@@ -246,7 +246,7 @@ func (backend *Backend) SwarmLeave(blockchainPublicKey ed25519.PublicKey) (sent 
 }
 
 // swarmCacheJoins returns whether the swarm of the blockchain is joined for the copy that the blockchain cache keeps of it:
-// the setting CacheJoinSwarm is on, a reason asks for the copy, see BlockchainCache.Keep, and a block of the blockchain is stored.
+// the setting CacheJoinSwarm is on, a reason asks for the copy, and a block of the blockchain is stored.
 func (backend *Backend) swarmCacheJoins(blockchainPublicKey ed25519.PublicKey) bool {
 	cache := backend.GlobalBlockchainCache
 	if cache == nil || !backend.Config.CacheJoinSwarm {
