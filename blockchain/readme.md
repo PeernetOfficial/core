@@ -4,25 +4,13 @@ The blockchain stores the metadata of files published by the user, profile data,
 
 The blockchain is a consecutive sequence of blocks linked together by their previous hash. Each block may contain one or multiple records.
 
-All blocks and the blockchain header are stored locally in a key-value database.
+The blocks are stored locally in a blockchain file, see the package `blockchainfile`. The file is named by the public key of the user and lies in the directory of the setting `BlockchainMain`. Each write to it is flushed to disk. When the blockchain is opened, every block is read and checked; a blockchain with a block that is damaged or missing is reported as corrupt, and its file is left as it is. A file that ends within its last block, as after a crash while a block was written, is rebuilt from its whole blocks.
 
 # Encoding
 
-## Header
-
-The blockchain header is not part of the Peernet specification. Below is the encoding of the blockchain header. The public key can be extracted from the signature.
-
-```
-Offset  Size   Info
-0       8      Height of the blockchain
-8       8      Version of the blockchain
-16      2      Format of the blockchain. This provides backward compatibility.
-18      65     Signature
-```
-
 ## Block
 
-Encoding of a block (it is the same stored in the database and shared in a message):
+Encoding of a block (it is the same stored in the blockchain file and shared in a message):
 
 ```
 Offset  Size   Info

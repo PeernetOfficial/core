@@ -24,6 +24,11 @@ func (backend *Backend) initUserBlockchain() {
 		backend.LogError("initUserBlockchain", "error: %s\n", err.Error())
 		os.Exit(ExitBlockchainCorrupt)
 	}
+
+	if backend.UserBlockchain.Rebuilt {
+		_, height, version := backend.UserBlockchain.Header()
+		backend.LogError("initUserBlockchain", "the headers of the blockchain file differed from it. It was rebuilt from its blocks: version %d, %d blocks\n", version, height)
+	}
 }
 
 // Index the user's blockchain each time there is an update.

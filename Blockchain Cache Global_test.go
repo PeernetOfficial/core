@@ -10,7 +10,12 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"io/fs"
 	mathrand "math/rand"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -18,6 +23,7 @@ import (
 	"uuid"
 
 	"github.com/PeernetOfficial/core/blockchain"
+	"github.com/PeernetOfficial/core/blockchainfile"
 	"github.com/PeernetOfficial/core/protocol"
 	"github.com/PeernetOfficial/core/search"
 	"github.com/PeernetOfficial/core/store"
@@ -25,18 +31,97 @@ import (
 )
 
 // testCacheMaxBlockchainSize is the max size of one cached blockchain in the tests, in bytes.
-const testCacheMaxBlockchainSize = 256 * blockchain.MaxBlockSize
+const testCacheMaxBlockchainSize = 256 * blockchain.MaxBlockRoom
 
-// testBlockchainCache gives the backend an empty blockchain cache held in memory. Up to 4 blockchains are downloaded at the same time.
+// testBlockchainCache gives the backend an empty blockchain cache in a new directory. Up to 4 blockchains are downloaded at the same time.
 func testBlockchainCache(t *testing.T, backend *Backend) (cache *BlockchainCache) {
-	multi, _, err := blockchain.InitMultiStoreDatabase(store.NewMemoryStore())
+	return testBlockchainCacheDirectory(t, backend, t.TempDir())
+}
+
+// testBlockchainCacheDirectory gives the backend a blockchain cache with the blockchain files of the directory. Its blockchain files are closed when the test ends.
+func testBlockchainCacheDirectory(t *testing.T, backend *Backend, directory string) (cache *BlockchainCache) {
+	multi, err := blockchain.InitMultiStore(directory)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(multi.Close)
 
-	backend.GlobalBlockchainCache = &BlockchainCache{backend: backend, Store: multi, MaxBlockchainSize: testCacheMaxBlockchainSize, peerLock: locker.Initialize(), downloads: make(chan struct{}, 4)}
+	cache = &BlockchainCache{backend: backend, BlockchainDirectory: directory, Store: multi, MaxBlockchainSize: testCacheMaxBlockchainSize, peerLock: locker.Initialize(), downloads: make(chan struct{}, 4)}
+	multi.FilterBlockchainRebuilt = cache.rebuilt
+	backend.GlobalBlockchainCache = cache
 
-	return backend.GlobalBlockchainCache
+	return cache
+}
+
+// testCacheFile returns the path of the blockchain file of the blockchain in the directory of the cache, and its size. The size is 0 if there is no file.
+func testCacheFile(t *testing.T, cache *BlockchainCache, publicKey ed25519.PublicKey) (path string, size uint64) {
+	t.Helper()
+	path = filepath.Join(cache.BlockchainDirectory, blockchainfile.FileName(publicKey))
+
+	info, err := os.Stat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return path, 0
+	} else if err != nil {
+		t.Fatal(err)
+	}
+
+	return path, uint64(info.Size())
+}
+
+// testBlocksVersion returns the first count blocks of a blockchain of the private key in the given version. Each block has one profile record.
+// The blocks are the same each time for a private key and a version.
+func testBlocksVersion(privateKey ed25519.PrivateKey, version uint64, count uint64) (blocks [][]byte) {
+	lastHash := make([]byte, protocol.HashSize)
+
+	for n := uint64(0); n < count; n++ {
+		// The block header of 118 bytes, the record header of 13 bytes, and the data of the record.
+		raw := make([]byte, 118+13+3)
+		copy(raw[64:96], lastHash)
+		binary.LittleEndian.PutUint64(raw[96:104], version)
+		binary.LittleEndian.PutUint64(raw[104:112], n)
+		binary.LittleEndian.PutUint32(raw[112:116], uint32(len(raw)))
+		binary.LittleEndian.PutUint16(raw[116:118], 1)
+		raw[118] = blockchain.RecordTypeProfile
+		binary.LittleEndian.PutUint64(raw[119:127], 1000)
+		binary.LittleEndian.PutUint32(raw[127:131], 3)
+		raw[133] = byte(n)
+		copy(raw[0:64], ed25519.Sign(privateKey, raw[64:]))
+
+		blocks = append(blocks, raw)
+		lastHash = protocol.HashData(raw)
+	}
+
+	return blocks
+}
+
+// testCacheStore stores the blocks with the numbers of a blockchain of the private key in the cache, see testBlocksVersion. Blocks of another version that are stored are deleted first.
+func testCacheStore(t *testing.T, cache *BlockchainCache, privateKey ed25519.PrivateKey, version uint64, ranges ...protocol.BlockRange) {
+	t.Helper()
+	publicKey := privateKey.Public().(ed25519.PublicKey)
+
+	header, found, err := cache.Store.ReadBlockchainHeader(publicKey)
+	if err != nil {
+		t.Fatal(err)
+	} else if found && header.Version != version {
+		if err = cache.Store.DeleteBlocks(publicKey); err != nil {
+			t.Fatal(err)
+		}
+		found = false
+	}
+
+	if !found {
+		header = blockchain.NewBlockchainHeader(publicKey, version)
+	}
+
+	blocks := testBlocksVersion(privateKey, version, blocksEnd(ranges))
+
+	for _, stored := range ranges {
+		for n := uint64(0); n < stored.Limit; n++ {
+			if _, err := cache.Store.IngestBlock(header, blocks[stored.Offset+n]); err != nil {
+				t.Fatalf("storing block %d: %v", stored.Offset+n, err)
+			}
+		}
+	}
 }
 
 // testReason is the reason for which the tests keep a blockchain in the cache.
@@ -456,7 +541,7 @@ func TestBlockchainCacheReasons(t *testing.T) {
 	cache.expire(time.Now())
 	testCacheExpect(t, "one of two reasons ended", cache, owner, 0, height)
 
-	if reasons, err := cache.Store.ReadReasons(publicKey); err != nil || len(reasons) != 1 || !reasons[2].Until.Equal(until2) {
+	if reasons, _, err := cache.Store.ReadReasons(publicKey); err != nil || len(reasons) != 1 || !reasons[2].Until.Equal(until2) {
 		t.Fatalf("one of two reasons ended: %d reasons stored (%v), expected the second one", len(reasons), err)
 	}
 
@@ -475,10 +560,8 @@ func TestBlockchainCacheReasons(t *testing.T) {
 		t.Fatalf("last reason ended: %d search results for the file, %d blockchains deleted, expected 0 and 1", count, deleted)
 	}
 
-	stored := 0
-	cache.Store.IterateReasons(func(publicKey ed25519.PublicKey) { stored++ })
-	if stored != 0 {
-		t.Fatalf("last reason ended: reasons are stored for %d blockchains", stored)
+	if _, size := testCacheFile(t, cache, publicKey); size != 0 || len(cache.Store.PublicKeys()) != 0 || cache.Store.Size() != 0 {
+		t.Fatalf("last reason ended: blockchain file of %d bytes, %d blockchains in the store of %d bytes", size, len(cache.Store.PublicKeys()), cache.Store.Size())
 	}
 
 	report("no reason left, change", true, 3, 0)
@@ -495,19 +578,40 @@ func TestBlockchainCacheReasons(t *testing.T) {
 		t.Fatalf("reason set anew: found %t, set %s", found, since)
 	}
 
-	// Reasons that cannot be read are removed, and the copy with them.
-	if err := cache.Store.Database.Set(append(bytes.Clone(publicKey), []byte("reasons")...), make([]byte, 5)); err != nil {
+	// A blockchain has room for 8 reasons. The 9th is refused, and the reasons set stay.
+	for reason := uint8(2); reason <= blockchain.MaxReasons; reason++ {
+		if err := cache.Keep(publicKey, reason, time.Now().Add(time.Hour)); err != nil {
+			t.Fatalf("reason %d: %v", reason, err)
+		}
+	}
+
+	if err := cache.Keep(publicKey, blockchain.MaxReasons+1, time.Now().Add(time.Hour)); err == nil {
+		t.Fatalf("a 9th reason was set")
+	} else if reasons, _, err := cache.Store.ReadReasons(publicKey); err != nil || len(reasons) != blockchain.MaxReasons {
+		t.Fatalf("9th reason refused: %d reasons stored (%v), expected 8", len(reasons), err)
+	}
+
+	// A blockchain file of another public key under the name of the blockchain is not read: no reason is set, and the file is left as it is.
+	misnamed, _, _ := ed25519.GenerateKey(rand.Reader)
+	path, _ := testCacheFile(t, cache, misnamed)
+
+	if file, err := blockchainfile.Open(path, publicKey, true); err != nil {
 		t.Fatal(err)
-	} else if err := cache.Keep(publicKey, testReason, time.Now().Add(time.Hour)); err == nil {
-		t.Fatalf("reasons that cannot be read: a reason was set")
+	} else if err = file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	content, _ := os.ReadFile(path)
+
+	if err := cache.Keep(misnamed, testReason, time.Now().Add(time.Hour)); err == nil {
+		t.Fatalf("blockchain file of another public key: a reason was set")
 	}
 
-	cache.expire(time.Now())
-	testCacheExpect(t, "reasons that cannot be read", cache, owner, 0, 0)
+	cache.expire(time.Now().Add(24 * time.Hour))
 
-	if err := cache.Keep(publicKey, testReason, time.Now().Add(time.Hour)); err != nil {
-		t.Fatalf("after the reasons were removed: %v", err)
+	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, content) {
+		t.Fatalf("blockchain file of another public key: the file changed or is gone (%v)", err)
 	}
+	testCacheExpect(t, "every reason ended", cache, owner, 0, 0)
 }
 
 // TestBlockchainCacheKeepReported checks that a reason which the client sets when the blockchain of a peer is reported to it starts the download of the copy.
@@ -577,22 +681,26 @@ func testBlocksSize(t *testing.T, backend *Backend, count uint64) (size uint64) 
 	return size
 }
 
-// testCacheHeld returns the count of blocks and their size in bytes that the cache holds of the blockchain of the owner, as its header states them.
-// It checks that the cache holds these blocks as the owner has them, and that the size is the size of these blocks.
+// testCacheHeld returns the count of blocks that the cache holds of the blockchain of the owner, as its header states it, and the size in bytes of the blockchain file.
+// It checks that the cache holds these blocks as the owner has them, and that the size is the size of one header and of these blocks, as the header states it.
+// A blockchain that a reason is set for has a file from that reason on.
 func testCacheHeld(t *testing.T, name string, cache *BlockchainCache, owner *Backend) (height, size uint64) {
 	t.Helper()
+	_, size = testCacheFile(t, cache, owner.peerPublicKey)
 
 	header, found, err := cache.Store.ReadBlockchainHeader(owner.peerPublicKey)
 	if err != nil {
 		t.Fatalf("%s: reading the header: %v", name, err)
 	} else if found {
-		height, size = header.Height, header.Size
+		if height = header.Height; header.Size != size {
+			t.Fatalf("%s: the header states the size %d, the blockchain file has %d", name, header.Size, size)
+		}
 	}
 
 	testCacheExpect(t, name, cache, owner, 0, height)
 
-	if expected := testBlocksSize(t, owner, height); size != expected {
-		t.Fatalf("%s: the copy of %d blocks has the size %d, its blocks have %d", name, height, size, expected)
+	if expected := blockchainfile.HeaderSize + testBlocksSize(t, owner, height); size != expected {
+		t.Fatalf("%s: the copy of %d blocks has the size %d, one header and its blocks have %d", name, height, size, expected)
 	}
 
 	return height, size
@@ -625,9 +733,9 @@ func TestBlockchainCacheLimitBlockchain(t *testing.T) {
 		height, size := testCacheHeld(t, name, cache, owner)
 		t.Logf("%s: limit %d, the copy holds %d blocks, %d bytes", name, limit, height, size)
 
-		if size > limit {
+		if height > 0 && size > limit {
 			t.Fatalf("%s: the copy has %d bytes, above the limit of %d", name, size, limit)
-		} else if height < count && limit-size >= blockchain.MaxBlockSize {
+		} else if height > 0 && height < count && limit-size >= blockchain.MaxBlockRoom {
 			t.Fatalf("%s: the copy holds %d of %d blocks and has room for %d bytes", name, height, count, limit-size)
 		} else if total := cache.Store.Size(); total != size {
 			t.Fatalf("%s: size of the store %d, of its one copy %d", name, total, size)
@@ -636,11 +744,11 @@ func TestBlockchainCacheLimitBlockchain(t *testing.T) {
 		return height
 	}
 
-	if height := update("limit below the maximum block size", blockchain.MaxBlockSize-1); height != 0 {
-		t.Fatalf("limit below the maximum block size: the copy holds %d blocks", height)
+	if height := update("limit below the room of a block", blockchain.MaxBlockRoom-1); height != 0 {
+		t.Fatalf("limit below the room of a block: the copy holds %d blocks", height)
 	}
 
-	height1 := update("limit of 3 blocks", 3*blockchain.MaxBlockSize+uint64(mathrand.Intn(blockchain.MaxBlockSize)))
+	height1 := update("limit of 3 blocks", 3*blockchain.MaxBlockRoom+uint64(mathrand.Intn(blockchain.MaxBlockRoom)))
 	if height1 == 0 || height1 >= count {
 		t.Fatalf("limit of 3 blocks: the copy holds %d of %d blocks", height1, count)
 	}
@@ -649,7 +757,7 @@ func TestBlockchainCacheLimitBlockchain(t *testing.T) {
 		t.Fatalf("same limit again: the copy holds %d blocks, before %d", height, height1)
 	}
 
-	height2 := update("limit of 7 blocks", 7*blockchain.MaxBlockSize)
+	height2 := update("limit of 7 blocks", 7*blockchain.MaxBlockRoom)
 	if height2 <= height1 || height2 >= count {
 		t.Fatalf("limit of 7 blocks: the copy holds %d of %d blocks, before %d", height2, count, height1)
 	}
@@ -661,7 +769,7 @@ func TestBlockchainCacheLimitBlockchain(t *testing.T) {
 	// A copy above a lower limit keeps its blocks and takes no further one.
 	testBlockchainAppendSize(t, owner, 1, 20000, 32000)
 
-	cache.MaxBlockchainSize = 2 * blockchain.MaxBlockSize
+	cache.MaxBlockchainSize = 2 * blockchain.MaxBlockRoom
 	peer.BlockchainVersion, peer.BlockchainHeight = 0, count+1
 	cache.SeenBlockchainVersion(peer)
 
@@ -682,7 +790,7 @@ func TestBlockchainCacheLimitTotal(t *testing.T) {
 	testBlockchainAppendSize(t, owner2, 6, 26000, 32000)
 
 	cache := testBlockchainCache(t, backend)
-	cache.MaxSize = 8*blockchain.MaxBlockSize + uint64(mathrand.Intn(blockchain.MaxBlockSize))
+	cache.MaxSize = 8*blockchain.MaxBlockRoom + uint64(mathrand.Intn(blockchain.MaxBlockRoom))
 	t.Logf("blockchains of %d and %d bytes, limit %d", testBlocksSize(t, owner1, 6), testBlocksSize(t, owner2, 6), cache.MaxSize)
 
 	peer1 := testConnect(backend, network, owner1, networkOwner1)
@@ -707,7 +815,7 @@ func TestBlockchainCacheLimitTotal(t *testing.T) {
 	height2, size2 := testCacheHeld(t, "second blockchain", cache, owner2)
 	if height2 == 0 || height2 >= 6 {
 		t.Fatalf("second blockchain: the copy holds %d of 6 blocks", height2)
-	} else if total := cache.Store.Size(); total != size1+size2 || total > cache.MaxSize || cache.MaxSize-total >= blockchain.MaxBlockSize {
+	} else if total := cache.Store.Size(); total != size1+size2 || total > cache.MaxSize || cache.MaxSize-total >= blockchain.MaxBlockRoom {
 		t.Fatalf("second blockchain: size of the store %d, of the copies %d and %d, limit %d", total, size1, size2, cache.MaxSize)
 	}
 
@@ -737,7 +845,7 @@ func TestBlockchainCacheLimitTotal(t *testing.T) {
 		t.Fatalf("%d bytes are reserved while no download runs", cache.sizeReserved)
 	}
 
-	cache.MaxSize = cache.Store.Size() + 12*blockchain.MaxBlockSize + uint64(mathrand.Intn(blockchain.MaxBlockSize))
+	cache.MaxSize = cache.Store.Size() + 12*blockchain.MaxBlockRoom + uint64(mathrand.Intn(blockchain.MaxBlockRoom))
 	publicKey, _, _ := ed25519.GenerateKey(rand.Reader)
 	header := blockchain.NewBlockchainHeader(publicKey, 0)
 
@@ -762,7 +870,7 @@ func TestBlockchainCacheLimitTotal(t *testing.T) {
 	}
 
 	// The copy itself has room for fewer blocks than the cache.
-	header.Size = cache.MaxBlockchainSize - 3*blockchain.MaxBlockSize - 1
+	header.Size = cache.MaxBlockchainSize - 3*blockchain.MaxBlockRoom - 1
 	cache.MaxSize = 0
 	if count := cache.reserve(header, 10); count != 3 {
 		t.Fatalf("copy with room for 3 blocks: reserved for %d of 10", count)
@@ -839,7 +947,7 @@ func testBlockRaw(t *testing.T, backend *Backend, number uint64) (raw []byte) {
 }
 
 // testCacheBlocks checks the blocks that the cache stores of the blockchain of the owner: the version, the block ranges, their count, the height and the size in the header,
-// and that each block stored is the block of the owner. Without a block range the cache stores nothing of the blockchain.
+// and that each block stored is the block of the owner. Without a block range the cache stores no block of the blockchain.
 func testCacheBlocks(t *testing.T, name string, cache *BlockchainCache, owner *Backend, version uint64, ranges ...protocol.BlockRange) {
 	t.Helper()
 
@@ -872,8 +980,15 @@ func testCacheBlocks(t *testing.T, name string, cache *BlockchainCache, owner *B
 		height = ranges[0].Limit
 	}
 
-	if header.Count != count || header.Height != height || header.Size != size {
-		t.Fatalf("%s: header with the count %d, height %d, size %d, expected %d, %d, %d", name, header.Count, header.Height, header.Size, count, height, size)
+	if header.Count != count || header.Height != height {
+		t.Fatalf("%s: header with the count %d and the height %d, expected %d and %d", name, header.Count, header.Height, count, height)
+	}
+
+	// The size is the size of the blockchain file: the blocks, and one header or more. The file lies in the directory of the cache or in a sub directory.
+	if header.Size <= size || (header.Size-size)%blockchainfile.HeaderSize != 0 {
+		t.Fatalf("%s: header with the size %d, the blocks have %d bytes", name, header.Size, size)
+	} else if _, fileSize := testCacheFile(t, cache, owner.peerPublicKey); fileSize != 0 && fileSize != header.Size {
+		t.Fatalf("%s: header with the size %d, the blockchain file has %d bytes", name, header.Size, fileSize)
 	}
 }
 
@@ -1005,15 +1120,16 @@ func TestBlockchainCacheStoreBlock(t *testing.T) {
 	refuse("data that is not a block", make([]byte, 200))
 	expect("blocks refused", 0, 0, testRanges(3, 1)...)
 
-	// A block is stored while the blocks stored of the blockchain have room for a block of the maximum size, and while the cache has.
-	cache.MaxBlockchainSize = uint64(len(blocks[3])) + blockchain.MaxBlockSize - 1
+	// A block is stored while the blockchain file of the blockchain has room for a block of the maximum size and a header, 32,768 and 1,024 bytes, and while the cache has.
+	const room = 32768 + 1024
+	cache.MaxBlockchainSize = blockchainfile.HeaderSize + uint64(len(blocks[3])) + room - 1
 	refuse("blocks of the blockchain without room for a block of the maximum size", blocks[5])
 	cache.MaxBlockchainSize++
 	store("blocks of the blockchain with room for a block of the maximum size", blocks[5])
 	cache.MaxBlockchainSize = testCacheMaxBlockchainSize
 	expect("block 5", 0, 0, testRanges(3, 1, 5, 1)...)
 
-	cache.MaxSize = cache.Store.Size() + blockchain.MaxBlockSize - 1
+	cache.MaxSize = cache.Store.Size() + room - 1
 	refuse("cache without room for a block of the maximum size", blocks[0])
 	cache.MaxSize++
 	store("cache with room for a block of the maximum size", blocks[0])
@@ -1251,5 +1367,396 @@ func TestBlockchainCacheDownloadGaps(t *testing.T) {
 	expect("next update")
 	if requested := sent(); !slices.Equal(requested, testRanges(2, 1)) {
 		t.Fatalf("next update: blocks %v requested, expected block 2", requested)
+	}
+}
+
+// TestBlockchainCacheDirectory checks a blockchain cache that starts with blockchain files in its directory: the blocks and the reasons of a blockchain are those of its file,
+// which lies in the directory or in a sub directory of it. A blockchain file without a reason, as one that was exported, is deleted when the reasons are checked.
+func TestBlockchainCacheDirectory(t *testing.T) {
+	backend := testListingBackend(t, 0)
+	backend.SearchIndex = &search.SearchIndexStore{Database: store.NewMemoryStore()}
+	directory := t.TempDir()
+	cache := testBlockchainCacheDirectory(t, backend, directory)
+
+	var owners [3]*Backend
+	for n := range owners {
+		owners[n] = testListingBackend(t, 3)
+	}
+
+	// The cache stores the blocks 0 and 1 of the first two blockchains, with a reason.
+	until := time.Now().Add(time.Hour)
+	var since [2]time.Time
+
+	for n, owner := range owners[:2] {
+		if err := cache.KeepBlocks(owner.peerPublicKey, testReason, until); err != nil {
+			t.Fatal(err)
+		}
+		for number := uint64(0); number < 2; number++ {
+			if err := cache.StoreBlock(owner.peerPublicKey, testBlockRaw(t, owner, number)); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		var found bool
+		if since[n], _, found = cache.Reason(owner.peerPublicKey, testReason); !found {
+			t.Fatalf("blockchain %d: reason not found", n)
+		}
+	}
+
+	// The files are closed. The file of the second blockchain is moved into a sub directory.
+	cache.Store.Close()
+
+	var paths [3]string
+	for n, owner := range owners {
+		paths[n], _ = testCacheFile(t, cache, owner.peerPublicKey)
+	}
+
+	sub := filepath.Join(directory, "sub directory")
+	if err := os.Mkdir(sub, os.ModePerm); err != nil {
+		t.Fatal(err)
+	} else if err = os.Rename(paths[1], filepath.Join(sub, filepath.Base(paths[1]))); err != nil {
+		t.Fatal(err)
+	}
+	paths[1] = filepath.Join(sub, filepath.Base(paths[1]))
+
+	// The file of the third blockchain holds a block and no reason.
+	if file, err := blockchainfile.Open(paths[2], owners[2].peerPublicKey, true); err != nil {
+		t.Fatal(err)
+	} else if err = file.Append(testBlockRaw(t, owners[2], 0), nil); err != nil {
+		t.Fatal(err)
+	} else if err = file.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// fileSizes returns the size of the files that exist.
+	fileSizes := func() (size uint64) {
+		for _, path := range paths {
+			if info, err := os.Stat(path); err == nil {
+				size += uint64(info.Size())
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				t.Fatal(err)
+			}
+		}
+		return size
+	}
+
+	// The cache starts with the three files.
+	cache = testBlockchainCacheDirectory(t, backend, directory)
+
+	if stored := len(cache.Store.PublicKeys()); stored != 3 || cache.Store.Size() != fileSizes() {
+		t.Fatalf("cache started: %d blockchains of %d bytes, expected 3 of %d bytes", stored, cache.Store.Size(), fileSizes())
+	}
+
+	for n, owner := range owners[:2] {
+		publicKey := owner.peerPublicKey
+
+		// The dates of a reason are stored in seconds.
+		if sinceRead, untilRead, found := cache.Reason(publicKey, testReason); !found || sinceRead.Unix() != since[n].Unix() || untilRead.Unix() != until.Unix() {
+			t.Fatalf("blockchain %d: reason found %t, set %s, ends %s, expected %s and %s", n, found, sinceRead, untilRead, since[n], until)
+		} else if isKept, isCopy := cache.isKept(publicKey); !isKept || isCopy {
+			t.Fatalf("blockchain %d: kept %t, for the copy %t", n, isKept, isCopy)
+		}
+
+		testCacheBlocks(t, "cache started", cache, owner, 0, testRanges(0, 2)...)
+
+		if _, read := backend.storedBlocks(publicKey, 0); read == nil {
+			t.Fatalf("blockchain %d: the peer serves no block", n)
+		} else if raw, found := read(1); !found || !bytes.Equal(raw, testBlockRaw(t, owner, 1)) {
+			t.Fatalf("blockchain %d: served block found %t, or it differs", n, found)
+		}
+
+		// A further block is stored in the file where it lies.
+		if err := cache.StoreBlock(publicKey, testBlockRaw(t, owner, 2)); err != nil {
+			t.Fatalf("blockchain %d: storing a further block: %v", n, err)
+		}
+
+		info, err := os.Stat(paths[n])
+		if expected := blockchainfile.HeaderSize + testBlocksSize(t, owner, 3); err != nil || uint64(info.Size()) != expected {
+			t.Fatalf("blockchain %d: file with a further block: %v, expected %d bytes", n, err, expected)
+		}
+	}
+
+	if _, size := testCacheFile(t, cache, owners[1].peerPublicKey); size != 0 {
+		t.Fatalf("the blockchain whose file lies in the sub directory has a file in the directory")
+	} else if cache.Store.Size() != fileSizes() {
+		t.Fatalf("further blocks stored: size of the store %d, of the files %d", cache.Store.Size(), fileSizes())
+	}
+
+	// The blockchain without a reason is not kept: it takes no block, and its file is deleted when the reasons are checked.
+	if isKept, _ := cache.isKept(owners[2].peerPublicKey); isKept {
+		t.Fatalf("blockchain file without a reason: the blockchain is kept")
+	} else if err := cache.StoreBlock(owners[2].peerPublicKey, testBlockRaw(t, owners[2], 1)); err == nil {
+		t.Fatalf("blockchain file without a reason: a block was stored")
+	}
+	testCacheBlocks(t, "blockchain file without a reason", cache, owners[2], 0, testRanges(0, 1)...)
+
+	cache.expire(time.Now())
+
+	if _, err := os.Stat(paths[2]); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("reasons checked: the blockchain file without a reason exists (%v)", err)
+	} else if stored := len(cache.Store.PublicKeys()); stored != 2 || cache.Store.Size() != fileSizes() {
+		t.Fatalf("reasons checked: %d blockchains of %d bytes, expected 2 of %d bytes", stored, cache.Store.Size(), fileSizes())
+	}
+	testCacheBlocks(t, "reasons checked", cache, owners[2], 0)
+	testCacheBlocks(t, "reasons checked", cache, owners[0], 0, testRanges(0, 3)...)
+	testCacheBlocks(t, "reasons checked", cache, owners[1], 0, testRanges(0, 3)...)
+
+	// The reasons have ended: the files are deleted, also the one in the sub directory.
+	cache.expire(until.Add(time.Second))
+
+	if stored := len(cache.Store.PublicKeys()); stored != 0 || cache.Store.Size() != 0 || fileSizes() != 0 {
+		t.Fatalf("reasons ended: %d blockchains of %d bytes, files of %d bytes", stored, cache.Store.Size(), fileSizes())
+	}
+}
+
+// TestBlockchainCachePermanent checks a blockchain file of the cache that is marked as permanent: the blockchain is kept without a reason and without an end,
+// and the mark asks for the copy of the blockchain as a reason set with Keep does. The mark stays when the owner starts a new blockchain version.
+// Without the mark and without a reason the file is deleted.
+func TestBlockchainCachePermanent(t *testing.T) {
+	testRootPeers(t)
+
+	backend, network := testBackendLive(t, 0)
+	owner, networkOwner := testBackendLive(t, 4)
+	publicKey := owner.peerPublicKey
+	directory := t.TempDir()
+	path := filepath.Join(directory, blockchainfile.FileName(publicKey))
+
+	// mark sets or removes the mark of the file while the cache does not have it open.
+	mark := func(permanent bool) {
+		t.Helper()
+
+		file, err := blockchainfile.Open(path, publicKey, true)
+		if err != nil {
+			t.Fatal(err)
+		} else if err = file.SetPermanent(permanent); err != nil {
+			t.Fatal(err)
+		} else if err = file.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A file without a block that is marked as permanent lies in the directory when the cache starts.
+	mark(true)
+	cache := testBlockchainCacheDirectory(t, backend, directory)
+	peer := testConnect(backend, network, owner, networkOwner)
+	sent := testGetBlockSent(backend)
+
+	// expect checks that the blockchain is kept for its copy, without a reason, and that its file is marked.
+	expect := func(name string) {
+		t.Helper()
+
+		if isKept, isCopy := cache.isKept(publicKey); !isKept || !isCopy {
+			t.Fatalf("%s: kept %t, for the copy %t", name, isKept, isCopy)
+		} else if reasons, permanent, err := cache.Store.ReadReasons(publicKey); err != nil || len(reasons) != 0 || !permanent {
+			t.Fatalf("%s: %d reasons, permanent %t (%v)", name, len(reasons), permanent, err)
+		}
+	}
+
+	expect("cache started")
+
+	// The file stays when the reasons are checked, at any time.
+	cache.expire(time.Now().Add(100 * 365 * 24 * time.Hour))
+	expect("reasons checked")
+
+	if _, size := testCacheFile(t, cache, publicKey); size != blockchainfile.HeaderSize {
+		t.Fatalf("reasons checked: blockchain file of %d bytes, expected a header", size)
+	}
+
+	// The blockchain is downloaded when its owner reports it.
+	peer.BlockchainVersion, peer.BlockchainHeight = 0, 4
+	cache.SeenBlockchainVersion(peer)
+	testCacheExpect(t, "owner reports its blockchain", cache, owner, 0, 4)
+
+	if requested := sent(); !slices.Equal(requested, testRanges(0, 4)) {
+		t.Fatalf("owner reports its blockchain: blocks %v requested, expected one request for all blocks", requested)
+	}
+
+	// A reason that is set and ends leaves the copy. A reason set for a file that is marked starts no update, since the mark asks for the copy already.
+	if err := cache.Keep(publicKey, testReason, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	} else if testCacheRunning(peer) {
+		t.Fatalf("reason set: an update of the copy is running")
+	} else if err = cache.Drop(publicKey, testReason); err != nil {
+		t.Fatal(err)
+	}
+
+	cache.expire(time.Now().Add(2 * time.Hour))
+	expect("reason ended")
+	testCacheExpect(t, "reason ended", cache, owner, 0, 4)
+
+	// A new version replaces the copy. The file keeps the mark.
+	owner.UserBlockchain.DeleteBlockchain()
+	testBlockchainAppend(t, owner, 2)
+
+	peer.BlockchainVersion, peer.BlockchainHeight = 1, 2
+	cache.SeenBlockchainVersion(peer)
+	testCacheExpect(t, "new version", cache, owner, 1, 2)
+	expect("new version")
+
+	cache.Store.Close()
+	if file, err := blockchainfile.Open(path, publicKey, false); err != nil {
+		t.Fatal(err)
+	} else if permanent, version, count := file.Permanent(), file.Version(), file.Count(); file.Close() != nil || !permanent || version != 1 || count != 2 {
+		t.Fatalf("new version: file permanent %t with %d blocks of the version %d", permanent, count, version)
+	}
+
+	// The mark is removed: the file is deleted when the reasons are checked.
+	mark(false)
+	cache = testBlockchainCacheDirectory(t, backend, directory)
+
+	if isKept, _ := cache.isKept(publicKey); isKept {
+		t.Fatalf("mark removed: the blockchain is kept")
+	}
+
+	cache.expire(time.Now())
+	testCacheExpect(t, "mark removed", cache, owner, 0, 0)
+
+	if _, size := testCacheFile(t, cache, publicKey); size != 0 || len(cache.Store.PublicKeys()) != 0 {
+		t.Fatalf("mark removed: blockchain file of %d bytes, %d blockchains in the store", size, len(cache.Store.PublicKeys()))
+	}
+}
+
+// TestBlockchainCacheRebuilt checks a blockchain file of the cache that does not hold a block it lists. When that is met, the file is rebuilt from its blocks:
+// the block is no longer stored and no longer found by search, the other blocks are, and the block is downloaded again with the next update.
+func TestBlockchainCacheRebuilt(t *testing.T) {
+	testRootPeers(t)
+
+	backend, network := testBackendLive(t, 0)
+	owner, networkOwner := testBackendLive(t, 2)
+	backend.SearchIndex = &search.SearchIndexStore{Database: store.NewMemoryStore()}
+	cache := testBlockchainCache(t, backend)
+	publicKey := owner.peerPublicKey
+
+	// The blocks 2 and 3 of the owner hold a file each.
+	for _, name := range []string{"rebuiltlost.txt", "rebuiltkept.txt"} {
+		file := blockchain.BlockRecordFile{Hash: protocol.HashData([]byte(name)), ID: uuid.New(), Size: 4, Tags: []blockchain.BlockRecordFileTag{blockchain.TagFromText(blockchain.TagName, name)}}
+		if _, _, status := owner.UserBlockchain.AddFiles([]blockchain.BlockRecordFile{file}); status != blockchain.StatusOK {
+			t.Fatalf("adding the file: status %d", status)
+		}
+	}
+	searchCount := func(term string) int { return len(backend.SearchIndex.Search(term)) }
+
+	peer := testConnect(backend, network, owner, networkOwner)
+	testCacheKeep(t, cache, publicKey)
+	sent := testGetBlockSent(backend)
+
+	peer.BlockchainVersion, peer.BlockchainHeight = 0, 4
+	cache.SeenBlockchainVersion(peer)
+	testCacheExpect(t, "copy", cache, owner, 0, 4)
+	sent()
+
+	if lost, kept := searchCount("rebuiltlost"), searchCount("rebuiltkept"); lost != 1 || kept != 1 {
+		t.Fatalf("copy: %d and %d search results for the files, expected 1 each", lost, kept)
+	}
+
+	// A byte of block 2 changes in the file while it is closed.
+	cache.Store.Close()
+
+	path, _ := testCacheFile(t, cache, publicKey)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	data[blockchainfile.HeaderSize+testBlocksSize(t, owner, 2)+uint64(mathrand.Intn(len(testBlockRaw(t, owner, 2))))] ^= byte(1 + mathrand.Intn(255))
+	if err := os.WriteFile(path, data, 0666); err != nil {
+		t.Fatal(err)
+	}
+
+	// The block is not found when it is read. The blocks left are indexed for search again.
+	if _, found := cache.Store.ReadBlock(publicKey, 0, 2); found {
+		t.Fatalf("byte changed: the block was found")
+	}
+
+	for end := time.Now().Add(5 * time.Second); searchCount("rebuiltlost") != 0 || searchCount("rebuiltkept") != 1; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("file rebuilt: %d and %d search results for the files, expected 0 and 1", searchCount("rebuiltlost"), searchCount("rebuiltkept"))
+		}
+	}
+
+	testCacheBlocks(t, "file rebuilt", cache, owner, 0, testRanges(0, 2, 3, 1)...)
+
+	if _, size := testCacheFile(t, cache, publicKey); size != blockchainfile.HeaderSize+testBlocksSize(t, owner, 4)-uint64(len(testBlockRaw(t, owner, 2))) || cache.Store.Size() != size {
+		t.Fatalf("file rebuilt: blockchain file of %d bytes, size of the store %d", size, cache.Store.Size())
+	}
+
+	// The block is downloaded again.
+	cache.SeenBlockchainVersion(peer)
+	testCacheExpect(t, "next update", cache, owner, 0, 4)
+
+	if requested := sent(); !slices.Equal(requested, testRanges(2, 1)) {
+		t.Fatalf("next update: blocks %v requested, expected block 2", requested)
+	} else if lost, kept := searchCount("rebuiltlost"), searchCount("rebuiltkept"); lost != 1 || kept != 1 {
+		t.Fatalf("next update: %d and %d search results for the files, expected 1 each", lost, kept)
+	}
+}
+
+// TestBlockchainCacheInit checks the start of the blockchain cache: it takes the blockchain files of the directory of the setting BlockchainGlobal and the limits of the settings,
+// and it checks the reasons at start, so that a blockchain file without a reason is deleted. Without a directory, or with one that cannot be used, the peer has no cache.
+func TestBlockchainCacheInit(t *testing.T) {
+	directory := t.TempDir()
+	kept, _, _ := ed25519.GenerateKey(rand.Reader)
+	other, _, _ := ed25519.GenerateKey(rand.Reader)
+	until := time.Now().Add(time.Hour)
+
+	// Two blockchain files without a block, one of them with a reason.
+	for _, publicKey := range []ed25519.PublicKey{kept, other} {
+		file, err := blockchainfile.Open(filepath.Join(directory, blockchainfile.FileName(publicKey)), publicKey, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if publicKey.Equal(kept) {
+			if err = file.SetLocal(blockchainfile.Local{Reasons: []blockchainfile.Reason{{Number: testReason, Since: time.Now(), Until: until}}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if err = file.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	backend := testListingBackend(t, 0)
+	backend.Config = &Config{BlockchainGlobal: directory, CacheMaxBlockchainSize: 500000, CacheMaxSize: 900000, CacheMaxDownloads: 3}
+	backend.initBlockchainCache()
+
+	cache := backend.GlobalBlockchainCache
+	if cache == nil {
+		t.Fatal("the peer has no blockchain cache")
+	}
+	t.Cleanup(cache.Store.Close)
+
+	if cache.BlockchainDirectory != directory || cache.MaxBlockchainSize != 500000 || cache.MaxSize != 900000 || cap(cache.downloads) != 3 || cache.Store.FilterBlockchainRebuilt == nil {
+		t.Fatalf("cache of the directory '%s' with the limits %d and %d, %d downloads at the same time", cache.BlockchainDirectory, cache.MaxBlockchainSize, cache.MaxSize, cap(cache.downloads))
+	}
+
+	// The reasons are checked at start.
+	for end := time.Now().Add(5 * time.Second); len(cache.Store.PublicKeys()) != 1; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("%d blockchains in the cache, expected the one with a reason", len(cache.Store.PublicKeys()))
+		}
+	}
+
+	if _, untilRead, found := cache.Reason(kept, testReason); !found || untilRead.Unix() != until.Unix() {
+		t.Fatalf("reason of the blockchain file: found %t, ends %s", found, untilRead)
+	} else if _, size := testCacheFile(t, cache, other); size != 0 {
+		t.Fatalf("the blockchain file without a reason exists")
+	}
+
+	// No directory, and a directory that cannot be created: its path is the one of a file.
+	path := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(path, []byte{1}, 0666); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, setting := range []string{"", path} {
+		backend := testListingBackend(t, 0)
+		backend.Config = &Config{BlockchainGlobal: setting, LogTarget: 3}
+		backend.initBlockchainCache()
+
+		if backend.GlobalBlockchainCache != nil {
+			t.Fatalf("setting '%s': the peer has a blockchain cache", setting)
+		}
 	}
 }

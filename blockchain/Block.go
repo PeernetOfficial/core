@@ -1,9 +1,9 @@
 /*
 File Name:  Block.go
-Copyright:  2021 Peernet s.r.o.
+Copyright:  2021 Kleissner Ventures Ltd
 Author:     Peter Kleissner
 
-Encoding of a block (it is the same stored in the database and shared in a message):
+Encoding of a block (it is the same stored in the blockchain file and shared in a message):
 Offset  Size   Info
 0       64     Signature of entire block by the blockchain owner
 64      32     Hash (blake3) of last block. 0 for first one.
@@ -26,8 +26,7 @@ import (
 	"github.com/PeernetOfficial/core/protocol"
 )
 
-// Block is a single block containing a set of records (metadata).
-// It has no upper size limit, although a soft limit of 64 KB - overhead is encouraged for efficiency.
+// Block is a single block containing a set of records (metadata). An encoded block is at most MaxBlockSize bytes.
 type Block struct {
 	OwnerPublicKey    ed25519.PublicKey // Owner Public Key = Peer ID
 	LastBlockHash     []byte            // Hash of the last block. Blake3.
@@ -140,6 +139,8 @@ func encodeBlock(block *Block, ownerPrivateKey ed25519.PrivateKey) (raw []byte, 
 	raw = buffer.Bytes()
 	if len(raw) < blockHeaderSize {
 		return nil, errors.New("encodeBlock invalid block size")
+	} else if len(raw) > MaxBlockSize {
+		return nil, errors.New("encodeBlock block exceeds the maximum size")
 	}
 
 	binary.LittleEndian.PutUint32(raw[112:112+4], uint32(len(raw))) // Size of block

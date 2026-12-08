@@ -19,7 +19,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/PeernetOfficial/core/blockchain"
 	"github.com/PeernetOfficial/core/protocol"
 )
 
@@ -340,14 +339,9 @@ func (backend *Backend) swarmsDue(now time.Time) {
 	}
 	backend.swarms.Unlock()
 
-	// The copies that the blockchain cache keeps.
+	// The copies that the blockchain cache keeps. Each blockchain file is read once for it.
 	if cache := backend.GlobalBlockchainCache; cache != nil && backend.Config.CacheJoinSwarm {
-		var stored []ed25519.PublicKey
-		cache.Store.IterateBlockchains(func(header *blockchain.MultiBlockchainHeader) {
-			stored = append(stored, header.PublicKey)
-		})
-
-		for _, blockchainPublicKey := range stored {
+		for _, blockchainPublicKey := range cache.Store.PublicKeys() {
 			if blockchainKey := publicKey2Array(blockchainPublicKey); backend.swarmCacheJoins(blockchainPublicKey) {
 				if _, ok := stays[blockchainKey]; !ok {
 					due = append(due, swarmDue{blockchain: blockchainPublicKey})

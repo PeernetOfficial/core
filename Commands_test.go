@@ -21,15 +21,15 @@ import (
 	"github.com/PeernetOfficial/core/blockchain"
 	"github.com/PeernetOfficial/core/dht"
 	"github.com/PeernetOfficial/core/protocol"
-	"github.com/PeernetOfficial/core/store"
 )
 
-// testBlockchain returns a blockchain with the count of blocks, held in memory. Each block has one profile record.
+// testBlockchain returns a blockchain with the count of blocks. Each block has one profile record.
 func testBlockchain(t *testing.T, privateKey ed25519.PrivateKey, height int) (result *blockchain.Blockchain) {
-	result, err := blockchain.InitStore(privateKey, store.NewMemoryStore())
+	result, err := blockchain.Init(privateKey, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { result.Close() })
 
 	for n := 0; n < height; n++ {
 		if _, _, status := result.Append([]blockchain.BlockRecordRaw{{Type: blockchain.RecordTypeProfile, Data: []byte{0, 0, byte(n)}}}); status != blockchain.StatusOK {
@@ -110,6 +110,8 @@ func TestAnnouncementResponseAddresses(t *testing.T) {
 
 	peerMany := testPeerConnections(t, backend, "203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4", "2001:db8::1", "2001:db8::2", "2001:db8::3", "2001:db8::4", "192.168.1.1", "127.0.0.1", "fe80::1")
 	peerOne := testPeerConnections(t, backend, "203.0.113.5", "2001:db8::5")
+	publicKeyOne, privateKeyOne, _ := ed25519.GenerateKey(rand.Reader)
+	peerOne.PublicKey = publicKeyOne
 	peerNotShared := testPeerConnections(t, backend, "127.0.0.1", "169.254.1.6", "::1", "fe80::6")
 	peerLocal := testPeerConnections(t, backend, "192.168.1.7")
 
@@ -118,10 +120,7 @@ func TestAnnouncementResponseAddresses(t *testing.T) {
 	}
 
 	// The blockchain cache holds a copy of the blockchain of peerOne.
-	backend.GlobalBlockchainCache = &BlockchainCache{backend: backend, Store: &blockchain.MultiStore{Database: store.NewMemoryStore()}}
-	if err := backend.GlobalBlockchainCache.Store.WriteBlockchainHeader(&blockchain.MultiBlockchainHeader{PublicKey: peerOne.PublicKey, Version: 1, Blocks: testRanges(0, 5)}); err != nil {
-		t.Fatal(err)
-	}
+	testCacheStore(t, testBlockchainCache(t, backend), privateKeyOne, 1, testRanges(0, 5)...)
 	if _, found, err := backend.GlobalBlockchainCache.Store.ReadBlockchainHeader(peerOne.PublicKey); err != nil || !found {
 		t.Fatalf("blockchain header in the cache: found %t (%v)", found, err)
 	}
