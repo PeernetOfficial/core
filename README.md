@@ -78,7 +78,6 @@ A peer is active while it is in the routing table or while a transfer with it is
 * Active connections
   * Invalidate if 'Last packet in' was older than 22 seconds ago.
   * Send ping if last ping and 'Last packet in' was earlier than 10 seconds.
-  * Redundant connections to the same peer (= any connections exceeding the 1 main active one): Mentioned times are multiplied by 4.
 * Inactive connections
   * If inactive for 120 seconds, remove the connection.
   * If there are no connections (neither active/inactive) to the peer, remove it.

@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -698,6 +699,7 @@ func TestAnnouncementLimitZero(t *testing.T) {
 
 // TestAnnouncementResponsePeerList checks that the peers close to the key in the response to A_FIND_PEER are the closest ones of the whole peer list.
 // A passive peer that is closer to the key than every peer of the routing table is reported first, while a connection to it is active.
+// A peer with two connections is reported with the address of each connection for 22 seconds after the last packet on it.
 // A peer without an address the requester can use is left out, and the next closest peer is reported in its place.
 func TestAnnouncementResponsePeerList(t *testing.T) {
 	backend, network := testBackendLoopback(t)
@@ -769,15 +771,42 @@ func TestAnnouncementResponsePeerList(t *testing.T) {
 	check("passive peer", 5, true, peerLocal)
 	check("passive peer", 20, true, peerLocal)
 
-	// No packet arrived from the passive peer for longer than the time to invalidate a connection.
-	peerPassive.connectionActive[0].LastPacketIn = time.Now().Add(-(connectionInvalidate + 1) * time.Second)
+	// The passive peer has a second connection. It is reported with the addresses of both connections.
+	first := peerPassive.connectionActive[0]
+	second := peerPassive.registerConnection(&Connection{backend: backend, Network: network, Address: &net.UDPAddr{IP: net.ParseIP("203.0.113.4"), Port: 112}, PortInternal: 112, Status: ConnectionActive, LastPacketIn: time.Now()})
+
+	checkAddresses := func(name string, expected ...*Connection) {
+		t.Helper()
+		record := closestPeers(5)[0]
+
+		if !bytes.Equal(record.PublicKey, peerPassive.PublicKey) || len(record.IPv4) != len(expected) || len(record.IPv6) != 0 {
+			t.Fatalf("%s: passive peer reported first %t, with %d addresses, expected %d", name, bytes.Equal(record.PublicKey, peerPassive.PublicKey), len(record.IPv4)+len(record.IPv6), len(expected))
+		}
+		for _, connection := range expected {
+			if !slices.ContainsFunc(record.IPv4, func(address protocol.PeerRecordAddress) bool { return address.IP.Equal(connection.Address.IP) }) {
+				t.Fatalf("%s: passive peer reported without the address %s", name, connection.Address.IP)
+			}
+		}
+	}
+
+	checkAddresses("two connections", first, second)
+
+	// No packet arrived on the first connection for longer than the time to invalidate a connection. The peer is reported with the address of the second one.
+	first.LastPacketIn = time.Now().Add(-(connectionInvalidate + 1) * time.Second)
+	backend.pingAll()
+
+	checkAddresses("first connection without packets", second)
+	check("first connection without packets", 20, true, peerLocal)
+
+	// No packet arrived on the second connection either.
+	second.LastPacketIn = time.Now().Add(-(connectionInvalidate + 1) * time.Second)
 	backend.pingAll()
 
 	if backend.PeerlistLookup(peerPassive.PublicKey) != peerPassive || peerPassive.IsConnectionActive() {
 		t.Fatalf("passive peer without packets: in peer list %t, connection active %t", backend.PeerlistLookup(peerPassive.PublicKey) == peerPassive, peerPassive.IsConnectionActive())
 	}
 
-	// It is in the peer list with an inactive connection and is not reported.
+	// It is in the peer list with inactive connections and is not reported.
 	check("inactive connection", 5, false, peerLocal, peerPassive)
 	check("inactive connection", 20, false, peerLocal, peerPassive)
 }

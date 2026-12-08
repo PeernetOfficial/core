@@ -23,7 +23,7 @@ func (peer *PeerInfo) pingConnection(connection *Connection) {
 	err := peer.sendConnection(raw, connection)
 	connection.LastPingOut = time.Now()
 
-	if (connection.Status == ConnectionActive || connection.Status == ConnectionRedundant) && IsNetworkErrorFatal(err) {
+	if connection.Status == ConnectionActive && IsNetworkErrorFatal(err) {
 		peer.invalidateActiveConnection(connection)
 	}
 }
@@ -43,7 +43,7 @@ func (peer *PeerInfo) pingConnectionAnnouncement(connection *Connection) {
 	err := peer.sendConnection(raw, connection)
 	connection.LastPingOut = time.Now()
 
-	if (connection.Status == ConnectionActive || connection.Status == ConnectionRedundant) && IsNetworkErrorFatal(err) {
+	if connection.Status == ConnectionActive && IsNetworkErrorFatal(err) {
 		peer.invalidateActiveConnection(connection)
 	}
 }
