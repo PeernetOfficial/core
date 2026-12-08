@@ -118,6 +118,7 @@ type Backend struct {
 	nodesDHT              *dht.DHT                 // Nodes connected in the DHT.
 	listings              blockchainListings       // Listings of DHT B: peers that joined the swarm of a blockchain.
 	swarms                swarms                   // Swarms that this peer joined.
+	downloads             fileDownloads            // Downloads of files that are running, see FileDownload.
 	keywords              keywordListings          // Keyword listings of DHT C: peers that announced a keyword of their blockchain.
 	keywordsOwn           keywordsOwn              // Keywords of the own blockchain that are announced in DHT C.
 

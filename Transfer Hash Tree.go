@@ -51,28 +51,39 @@ func (backend *Backend) storedHashTree(hash []byte, offset uint64) (fileSize, si
 // In both cases the valid nodes received are stored, and a further call continues after them, with this peer or another one. A peer that does not store the hash tree answers Not available.
 // It returns ErrHashTreeFileSize if the warehouse stores the file, a fragment or a node of its hash tree with another size of the file.
 func (peer *PeerInfo) HashTreeDownload(hash []byte, fileSize uint64) (err error) {
+	_, err = peer.hashTreeDownload(hash, fileSize, nil)
+
+	return err
+}
+
+// hashTreeDownload requests the hash tree of a file from the remote peer and stores it in the warehouse, as HashTreeDownload describes it. The transfer ends when cancel is closed.
+// status is the status of the warehouse that ended the download: StatusErrorHashMismatch with ErrHashTreeInvalid, StatusErrorFileSize with ErrHashTreeFileSize, and the status of an error of the warehouse.
+// It is StatusOK otherwise: with the whole hash tree stored, and with an error of the transfer.
+func (peer *PeerInfo) hashTreeDownload(hash []byte, fileSize uint64, cancel <-chan struct{}) (status int, err error) {
 	wh := peer.Backend.UserWarehouse
 	if wh == nil {
-		return errors.New("hash tree: no warehouse")
+		return warehouse.StatusOK, errors.New("hash tree: no warehouse")
 	}
 
 	treeSize := hashtree.Size(fileSize)
 	if treeSize == 0 {
-		return nil
+		return warehouse.StatusOK, nil
 	}
 
 	// The size of the file is 0 here if the warehouse stores nothing of the file.
 	fileSizeStored, offset, complete := wh.HashTreeStored(hash)
 	if fileSizeStored != 0 && fileSizeStored != fileSize {
-		return ErrHashTreeFileSize
+		return warehouse.StatusErrorFileSize, ErrHashTreeFileSize
 	} else if complete {
-		return nil
+		return warehouse.StatusOK, nil
 	}
 
-	reader, _, transferSize, _, err := peer.transferRequest(protocol.TransferControlRequestHashTree, hash, offset, treeSize-offset)
+	transfer, _, transferSize, _, err := peer.transferRequest(protocol.TransferControlRequestHashTree, hash, offset, treeSize-offset)
 	if err != nil {
-		return err
+		return warehouse.StatusOK, err
 	}
+
+	reader := closeOnCancel(transfer, cancel)
 	defer reader.Close()
 
 	buffer := make([]byte, hashTreeWriteSize)
@@ -81,23 +92,23 @@ func (peer *PeerInfo) HashTreeDownload(hash []byte, fileSize uint64) (err error)
 	for remaining := transferSize / hashtree.NodeSize * hashtree.NodeSize; remaining > 0; {
 		nodes := buffer[:min(uint64(len(buffer)), remaining)]
 		if _, err = io.ReadFull(reader, nodes); err != nil {
-			return err
+			return warehouse.StatusOK, err
 		}
 
 		complete, status, err := wh.WriteHashTree(hash, fileSize, offset, nodes)
 		if status == warehouse.StatusErrorHashMismatch {
-			return ErrHashTreeInvalid
+			return status, ErrHashTreeInvalid
 		} else if status == warehouse.StatusErrorFileSize {
-			return ErrHashTreeFileSize
+			return status, ErrHashTreeFileSize
 		} else if status != warehouse.StatusOK {
-			return err
+			return status, err
 		} else if complete {
-			return nil
+			return warehouse.StatusOK, nil
 		}
 
 		offset += uint64(len(nodes))
 		remaining -= uint64(len(nodes))
 	}
 
-	return ErrHashTreeIncomplete
+	return warehouse.StatusOK, ErrHashTreeIncomplete
 }

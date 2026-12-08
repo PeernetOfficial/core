@@ -10,10 +10,12 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	mathrand "math/rand"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -726,5 +728,205 @@ func TestDeleteFragments(t *testing.T) {
 	}
 	if fileSize, ranges, found := wh.StoredRanges(empty); !found || fileSize != 0 || len(ranges) != 0 {
 		t.Fatalf("file without data: found %t, file size %d, byte ranges %v", found, fileSize, ranges)
+	}
+}
+
+// testHoldWriter is a writer that waits in each Write for the release. It reports each Write on written first.
+type testHoldWriter struct {
+	buffer  bytes.Buffer
+	written chan struct{}
+	release chan struct{}
+}
+
+func (writer *testHoldWriter) Write(data []byte) (n int, err error) {
+	writer.written <- struct{}{}
+	<-writer.release
+
+	return writer.buffer.Write(data)
+}
+
+// TestReadStoredComplete checks a file that is completed while its fragments are read: the fragment that completes the file moves it to the files stored whole
+// while the reader waits to output data, and the reader then reads the rest from the file stored whole.
+func TestReadStoredComplete(t *testing.T) {
+	wh := testWarehouse(t)
+	data, hash := testData(4*testFragmentSize + 777)
+	size := uint64(len(data))
+
+	testWriteTree(t, wh, hash, data)
+	for _, offset := range []uint64{0, testFragmentSize, 2 * testFragmentSize, 4 * testFragmentSize} {
+		if _, status, err := wh.WriteFragment(hash, size, offset, data[offset:min(offset+testFragmentSize, size)]); status != StatusOK {
+			t.Fatalf("fragment at %d: status %d: %v", offset, status, err)
+		}
+	}
+
+	// The reader reads the first three fragments but their last 100 bytes. Each piece it outputs is at most a fragment.
+	const limit = 3*testFragmentSize - 100
+	writer := &testHoldWriter{written: make(chan struct{}), release: make(chan struct{})}
+
+	type result struct {
+		status    int
+		bytesRead int64
+		err       error
+	}
+	done := make(chan result, 1)
+	go func() {
+		status, bytesRead, err := wh.ReadStored(hash, 0, limit, writer)
+		done <- result{status, bytesRead, err}
+	}()
+
+	wait := func(name string, signal <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-signal:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: the reader did not output data", name)
+		}
+	}
+
+	// The reader waits with the first piece. The fragment that is missing completes the file.
+	wait("first piece", writer.written)
+
+	if complete, status, err := wh.WriteFragment(hash, size, 3*testFragmentSize, data[3*testFragmentSize:4*testFragmentSize]); status != StatusOK || !complete {
+		t.Fatalf("fragment that completes the file while it is read: status %d, complete %t: %v", status, complete, err)
+	}
+	if _, fileSize, status, _ := wh.FileExists(hash); status != StatusOK || fileSize != size {
+		t.Fatalf("file not stored whole after its last fragment: status %d", status)
+	}
+	if names := testFragmentFiles(t, wh); len(names) != 0 {
+		t.Fatalf("files %v of fragments after the last fragment", names)
+	}
+
+	// The reader outputs the first piece, and the rest of the data from the file stored whole.
+	writer.release <- struct{}{}
+	for pieces := 1; ; pieces++ {
+		select {
+		case <-writer.written:
+			writer.release <- struct{}{}
+			continue
+		case read := <-done:
+			if read.status != StatusOK || read.bytesRead != limit || !bytes.Equal(writer.buffer.Bytes(), data[:limit]) {
+				t.Fatalf("reading a file that is completed: status %d, %d bytes read, %d bytes output: %v", read.status, read.bytesRead, writer.buffer.Len(), read.err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the reader did not return after %d pieces", pieces)
+		}
+		break
+	}
+}
+
+// TestReadStoredPieces checks that the data of fragments is output in pieces of at most a fragment, and that the pieces are the data read.
+func TestReadStoredPieces(t *testing.T) {
+	wh := testWarehouse(t)
+	data, hash := testData(4*testFragmentSize + 777)
+	size := uint64(len(data))
+
+	testWriteTree(t, wh, hash, data)
+	for _, offset := range []uint64{testFragmentSize, 2 * testFragmentSize, 3 * testFragmentSize} {
+		if _, status, err := wh.WriteFragment(hash, size, offset, data[offset:offset+testFragmentSize]); status != StatusOK {
+			t.Fatalf("fragment at %d: status %d: %v", offset, status, err)
+		}
+	}
+
+	for _, read := range [][2]uint64{{testFragmentSize, 3 * testFragmentSize}, {testFragmentSize + 5, 3*testFragmentSize - 5}, {2*testFragmentSize - 1, testFragmentSize + 2}, {3 * testFragmentSize, 1}, {testFragmentSize + 100, testFragmentSize}} {
+		offset, limit := read[0], read[1]
+
+		writer := &testPieceWriter{}
+		status, bytesRead, err := wh.ReadStored(hash, offset, limit, writer)
+		if status != StatusOK || uint64(bytesRead) != limit || !bytes.Equal(writer.buffer.Bytes(), data[offset:offset+limit]) {
+			t.Fatalf("reading %d bytes at %d: status %d, %d bytes read: %v", limit, offset, status, bytesRead, err)
+		}
+		if expected := int((limit + testFragmentSize - 1) / testFragmentSize); writer.pieces != expected || writer.largest > testFragmentSize {
+			t.Fatalf("reading %d bytes at %d: %d pieces, the largest of %d bytes, expected %d pieces", limit, offset, writer.pieces, writer.largest, expected)
+		}
+	}
+
+	// A writer that fails ends the reading.
+	failing := &testPieceWriter{fail: 2}
+	if status, bytesRead, err := wh.ReadStored(hash, testFragmentSize, 3*testFragmentSize, failing); status != StatusErrorReadFile || bytesRead != testFragmentSize || err == nil {
+		t.Fatalf("writer that fails at its second piece: status %d, %d bytes read: %v", status, bytesRead, err)
+	}
+
+	// A file with the data of the fragments that ends before the bytes listed: the bytes before its end are output.
+	if err := os.Truncate(filepath.Join(wh.Directory, "_Fragments", hex.EncodeToString(hash)), 2*testFragmentSize+10); err != nil {
+		t.Fatal(err)
+	}
+	short := &testPieceWriter{}
+	if status, bytesRead, err := wh.ReadStored(hash, testFragmentSize, 3*testFragmentSize, short); status != StatusErrorReadFile || bytesRead != testFragmentSize || err == nil {
+		t.Fatalf("file of the fragments that ends early: status %d, %d bytes read: %v", status, bytesRead, err)
+	}
+}
+
+// testPieceWriter counts the pieces written to it. With fail it fails at the piece of that number, counted from 1.
+type testPieceWriter struct {
+	buffer  bytes.Buffer
+	pieces  int
+	largest int
+	fail    int
+}
+
+func (writer *testPieceWriter) Write(data []byte) (n int, err error) {
+	writer.pieces++
+	writer.largest = max(writer.largest, len(data))
+
+	if writer.pieces == writer.fail {
+		return 0, errors.New("writer fails")
+	}
+
+	return writer.buffer.Write(data)
+}
+
+// TestReadFragmentsLock checks that the file with the data of the fragments is read while the lock of the fragments is held: a fragment that completes the file moves it under that lock.
+func TestReadFragmentsLock(t *testing.T) {
+	wh := testWarehouse(t)
+	data, hash := testData(2*testFragmentSize + 10)
+
+	testWriteTree(t, wh, hash, data)
+	if _, status, err := wh.WriteFragment(hash, uint64(len(data)), 0, data[:testFragmentSize]); status != StatusOK {
+		t.Fatalf("fragment: status %d: %v", status, err)
+	}
+
+	piece := make([]byte, 1000)
+	done := make(chan int, 1)
+
+	wh.fragmentsMutex.Lock()
+	go func() {
+		status, _ := wh.readFragments(hex.EncodeToString(hash), 500, piece)
+		done <- status
+	}()
+
+	select {
+	case <-done:
+		wh.fragmentsMutex.Unlock()
+		t.Fatalf("file of the fragments read while the lock of the fragments is held")
+	case <-time.After(100 * time.Millisecond):
+	}
+	wh.fragmentsMutex.Unlock()
+
+	select {
+	case status := <-done:
+		if status != StatusOK || !bytes.Equal(piece, data[500:1500]) {
+			t.Fatalf("reading the file of the fragments: status %d", status)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("file of the fragments not read after the lock is released")
+	}
+
+	if status, _ := wh.readFragments(hex.EncodeToString(data[:32]), 0, piece); status != StatusFileNotFound {
+		t.Fatalf("file without fragments: status %d", status)
+	}
+}
+
+// TestReadFragmentsOpen checks the status of reading the data of fragments whose file is not opened: StatusFileNotFound if there is no such file, and StatusErrorOpenFile with the error for any other error.
+func TestReadFragmentsOpen(t *testing.T) {
+	wh := testWarehouse(t)
+	piece := make([]byte, 1)
+
+	if status, err := wh.readFragments(strings.Repeat("a", 64), 0, piece); status != StatusFileNotFound || !os.IsNotExist(err) {
+		t.Fatalf("file that does not exist: status %d: %v", status, err)
+	}
+
+	// A file name with a zero byte is not valid: the open returns an error other than not found.
+	if status, err := wh.readFragments(strings.Repeat("a", 63)+"\x00", 0, piece); status != StatusErrorOpenFile || err == nil || os.IsNotExist(err) {
+		t.Fatalf("file name that is not valid: status %d: %v", status, err)
 	}
 }

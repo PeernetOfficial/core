@@ -189,7 +189,7 @@ func (backend *Backend) swarmOwnDue(now time.Time) {
 }
 
 // SwarmJoin joins the swarm of a blockchain other than the own one. The client calls it when this peer stores data of the blockchain that the user requested:
-// blocks of it in the blockchain cache, or files of its file records in the warehouse. participants are peers that data of the blockchain was received from.
+// blocks of it in the blockchain cache, or files of its file records in the warehouse. FileDownload calls it for a file that it downloads. participants are peers that data of the blockchain was received from.
 // The Join is sent to the gamma peers closest to the Peer ID of the blockchain that answer a lookup for it, to the beta closest peers that answer on the second path of the lookup,
 // and to the participants that are in the peer list.
 // It is repeated every 12 hours, and after a change of the blocks stored once the last Join is 10 minutes ago, until SwarmLeave is called. Non-blocking: the first Join is sent at once by autoSwarmJoin.
