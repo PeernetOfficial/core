@@ -38,6 +38,7 @@ const (
 	StatusErrorPartRange      = 18 // The data is not a fragment of the file or not the nodes that follow in its hash tree, or the data to read is not stored.
 	StatusErrorHashMismatch   = 19 // The fragment or the node of the hash tree is not valid.
 	StatusErrorFileSize       = 20 // The size of the file differs from the size that the warehouse stores for the file.
+	StatusInvalidBlockchain   = 21 // Invalid Peer ID of a blockchain.
 )
 
 // CreateFile creates a new file in the warehouse. The hash tree of a file above the size of a fragment is stored with it.
@@ -188,7 +189,7 @@ retryOpenFile:
 	return StatusOK, bytesRead, nil
 }
 
-// DeleteFile deletes a file from the warehouse, with its hash tree and with fragments of the file that are stored next to it.
+// DeleteFile deletes a file from the warehouse, with its hash tree, with fragments of the file that are stored next to it, and with the blockchains that it was downloaded for.
 func (wh *Warehouse) DeleteFile(hash []byte) (status int, err error) {
 	path, _, status, err := wh.FileExists(hash)
 	if status != StatusOK {
@@ -210,7 +211,7 @@ func (wh *Warehouse) DeleteFile(hash []byte) (status int, err error) {
 		return status, err
 	}
 
-	return StatusOK, nil
+	return wh.swarmDeleted(hash, hex.EncodeToString(hash))
 }
 
 // FileExists checks if the file exists. It returns StatusInvalidHash, StatusFileNotFound, or StatusOK.
@@ -231,8 +232,12 @@ func (wh *Warehouse) FileExists(hash []byte) (path string, fileSize uint64, stat
 	return "", 0, StatusFileNotFound, os.ErrNotExist
 }
 
-// DeleteWarehouse deletes all files in the warehouse, all fragments of files and all hash trees.
+// DeleteWarehouse deletes all files in the warehouse, all fragments of files, all hash trees, and the blockchains that the files were downloaded for.
 func (wh *Warehouse) DeleteWarehouse() (err error) {
+	if err = wh.swarmClear(); err != nil {
+		return err
+	}
+
 	if err = wh.deleteAllFragments(); err != nil {
 		return err
 	}

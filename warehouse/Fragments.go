@@ -531,7 +531,8 @@ func (wh *Warehouse) deleteFragments(hash []byte, hashA string) (status int, err
 	return StatusOK, nil
 }
 
-// DeleteFragments deletes the fragments of a file, and its hash tree if the file is not stored whole. It returns StatusFileNotFound if the warehouse stores no fragment of the file and received no node of its hash tree.
+// DeleteFragments deletes the fragments of a file, and its hash tree and the blockchains that it was downloaded for if the file is not stored whole.
+// It returns StatusFileNotFound if the warehouse stores no fragment of the file and received no node of its hash tree.
 func (wh *Warehouse) DeleteFragments(hash []byte) (status int, err error) {
 	hashA, err := ValidateHash(hash)
 	if err != nil {
@@ -541,7 +542,11 @@ func (wh *Warehouse) DeleteFragments(hash []byte) (status int, err error) {
 	wh.fragmentsMutex.Lock()
 	defer wh.fragmentsMutex.Unlock()
 
-	return wh.deleteFragments(hash, hashA)
+	if status, err = wh.deleteFragments(hash, hashA); status != StatusOK {
+		return status, err
+	}
+
+	return wh.swarmDeleted(hash, hashA)
 }
 
 // deleteAllFragments deletes the fragments of all files, and their hash trees.

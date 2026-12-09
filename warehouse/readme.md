@@ -10,6 +10,7 @@ Features:
 * Store files as large as supported by the target disk
 * Store the hash tree of each file above the size of a fragment (262,144 bytes): computed when the file is stored, or received from another peer and checked node by node
 * Store fragments of a file, written in any order and each checked against the hash tree of the file. Once the fragments cover the file, the file is stored whole.
+* Store the blockchains that a file was downloaded for, in the file `swarm.json` in the directory of the warehouse
 
 ## Limitations
 
