@@ -7,15 +7,17 @@ Joining and leaving the swarm of a blockchain (whitepaper § Protocol, § Swarm)
 to the gamma peers closest to the Peer ID of the blockchain and to the beta closest peers of the second path of the lookup for them, repeated every 12 hours,
 and leaves it with a Leave to the peers it sent the Join to.
 
-The swarm of the own blockchain is joined once the blockchain has a block. The swarm of another blockchain is joined on request of the client, see SwarmJoin:
-for data of it that the user requested. The swarm of a blockchain that the user asked for, see BlockchainCache.Keep, is joined once the blockchain cache stores a block of it.
+The swarm of the own blockchain is joined once the blockchain has a block. The swarm of another blockchain is joined for data of it that the user requested:
+the swarm of a blockchain that the user asked for, see BlockchainCache.Keep, is joined once the blockchain cache stores a block of it,
+and the swarm of a blockchain that a file was downloaded for, see FileDownload, is joined while the warehouse stores data of the file. Both are joined again after a start.
 */
 
 package core
 
 import (
 	"crypto/ed25519"
-	"errors"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -45,10 +47,11 @@ type swarms struct {
 	sync.Mutex
 	joined map[[ed25519.PublicKeySize]byte]*swarmJoined
 
-	// requested are the swarms that the client joined with SwarmJoin, each with the participants that the Join is sent to besides the closest peers.
-	requested map[[ed25519.PublicKeySize]byte]map[[ed25519.PublicKeySize]byte]struct{}
+	// participants are the peers that sent data of a file that was downloaded for a blockchain, by the Peer ID of the blockchain: the Join is sent to them besides the closest peers.
+	// They are kept in memory while a file in the warehouse was downloaded for the blockchain.
+	participants map[[ed25519.PublicKeySize]byte]map[[ed25519.PublicKeySize]byte]struct{}
 
-	wake chan struct{} // Signals that a swarm was requested: whether a Join is due is checked at once.
+	wake chan struct{} // Signals that a blockchain or a participant is new, see swarmsWake: whether a Join is due is checked at once.
 }
 
 // swarmJoinDue returns whether a Join for the blockchain is due at the time now: none was sent yet, the last one is 12 hours ago,
@@ -187,62 +190,53 @@ func (backend *Backend) swarmOwnDue(now time.Time) {
 	backend.swarmJoin(backend.peerPublicKey, version, height, protocol.BlockchainFlagCompleteBlocks, backend.swarmClosest(backend.peerPublicKey), now)
 }
 
-// SwarmJoin joins the swarm of a blockchain other than the own one. The client calls it when this peer stores data of the blockchain that the user requested:
-// blocks of it in the blockchain cache, or files of its file records in the warehouse. FileDownload calls it for a file that it downloads. participants are peers that data of the blockchain was received from.
-// The Join is sent to the gamma peers closest to the Peer ID of the blockchain that answer a lookup for it, to the beta closest peers that answer on the second path of the lookup,
-// and to the participants that are in the peer list.
-// It is repeated every 12 hours, and after a change of the blocks stored once the last Join is 10 minutes ago, until SwarmLeave is called. Non-blocking: the first Join is sent at once by autoSwarmJoin.
-// The blockchain record states the version and the count of the blocks that the blockchain cache stores of the blockchain, with COMPLETE_BLOCKS if they are the blocks 0 to count-1;
-// without a block of the blockchain it states the version 0 and the count 0. A further call adds participants; the Join is sent to them at once.
-// The swarms that are joined are not stored: the client calls it again after a start.
-func (backend *Backend) SwarmJoin(blockchainPublicKey ed25519.PublicKey, participants ...*PeerInfo) (err error) {
-	if len(blockchainPublicKey) != ed25519.PublicKeySize {
-		return errors.New("invalid Peer ID of the blockchain")
-	} else if blockchainPublicKey.Equal(backend.peerPublicKey) {
-		return errors.New("the swarm of the own blockchain is joined once the blockchain has a block")
-	}
-
-	blockchainKey := publicKey2Array(blockchainPublicKey)
-
-	backend.swarms.Lock()
-
-	if backend.swarms.requested == nil {
-		backend.swarms.requested = make(map[[ed25519.PublicKeySize]byte]map[[ed25519.PublicKeySize]byte]struct{})
-	}
-	if backend.swarms.requested[blockchainKey] == nil {
-		backend.swarms.requested[blockchainKey] = make(map[[ed25519.PublicKeySize]byte]struct{})
-	}
-	for _, peer := range participants {
-		backend.swarms.requested[blockchainKey][publicKey2Array(peer.PublicKey)] = struct{}{}
-	}
-
-	backend.swarms.Unlock()
-
+// swarmsWake ends the wait for the next check of whether a Join or a Leave is due, see swarmsWait: it is checked at once.
+func (backend *Backend) swarmsWake() {
 	select {
 	case backend.swarms.wake <- struct{}{}:
 	default:
 	}
-
-	return nil
 }
 
-// SwarmLeave leaves the swarm of a blockchain that was joined with SwarmJoin. The client calls it when this peer no longer stores data of the blockchain that the user requested.
-// The Leave is sent to the peers that a Join was sent to in the last 24 hours and that are in the peer list. It returns the count of peers the Leave was sent to.
-// No Leave is sent if the swarm is joined for the blocks that the blockchain cache stores, see swarmCacheJoins: the swarm stays joined for them.
-func (backend *Backend) SwarmLeave(blockchainPublicKey ed25519.PublicKey) (sent int) {
-	if len(blockchainPublicKey) != ed25519.PublicKeySize || blockchainPublicKey.Equal(backend.peerPublicKey) {
-		return 0
-	}
+// swarmParticipant notes the peer as one that sent data of a file that was downloaded for the blockchain: the Join for the blockchain is sent to it as well, see swarmsDue.
+// For a peer that is new for the blockchain, whether a Join is due is checked at once. It returns false if the peer is noted for the blockchain already.
+func (backend *Backend) swarmParticipant(blockchainPublicKey ed25519.PublicKey, peer *PeerInfo) (added bool) {
+	blockchainKey, peerKey := publicKey2Array(blockchainPublicKey), publicKey2Array(peer.PublicKey)
 
 	backend.swarms.Lock()
-	delete(backend.swarms.requested, publicKey2Array(blockchainPublicKey))
-	backend.swarms.Unlock()
+	defer backend.swarms.Unlock()
 
-	if backend.swarmCacheJoins(blockchainPublicKey) {
-		return 0
+	if _, ok := backend.swarms.participants[blockchainKey][peerKey]; ok {
+		return false
+	}
+	defer backend.swarmsWake()
+
+	if backend.swarms.participants == nil {
+		backend.swarms.participants = make(map[[ed25519.PublicKeySize]byte]map[[ed25519.PublicKeySize]byte]struct{})
+	}
+	if backend.swarms.participants[blockchainKey] == nil {
+		backend.swarms.participants[blockchainKey] = make(map[[ed25519.PublicKeySize]byte]struct{})
+	}
+	backend.swarms.participants[blockchainKey][peerKey] = struct{}{}
+
+	return true
+}
+
+// swarmFileBlockchains returns the blockchains other than the own one that a file in the warehouse was downloaded for, see warehouse.AddBlockchain.
+func (backend *Backend) swarmFileBlockchains() (blockchains map[[ed25519.PublicKeySize]byte]struct{}) {
+	blockchains = make(map[[ed25519.PublicKeySize]byte]struct{})
+
+	if backend.UserWarehouse == nil {
+		return blockchains
 	}
 
-	return backend.swarmLeave(blockchainPublicKey, time.Now())
+	for _, blockchainPublicKey := range backend.UserWarehouse.Blockchains() {
+		if !backend.peerPublicKey.Equal(ed25519.PublicKey(blockchainPublicKey)) {
+			blockchains[publicKey2Array(blockchainPublicKey)] = struct{}{}
+		}
+	}
+
+	return blockchains
 }
 
 // swarmCacheJoins returns whether the swarm of the blockchain is joined for the blocks that the blockchain cache stores of it:
@@ -311,60 +305,58 @@ func (backend *Backend) swarmOtherDue(blockchainPublicKey ed25519.PublicKey, par
 	}
 }
 
-// swarmsDue sends the Joins and Leaves that are due at the time now: for the own blockchain, see swarmOwnDue, for each blockchain that the client requested with SwarmJoin,
-// and for each blockchain that the user asked for and that the blockchain cache stores a block of, see swarmCacheJoins. The owner of such a blockchain is a participant that the Join is sent to:
-// the blocks are received from it. A swarm of another blockchain that is joined and that is neither of them is left.
+// swarmsDue sends the Joins and Leaves that are due at the time now: for the own blockchain, see swarmOwnDue, for each blockchain that a file in the warehouse was downloaded for,
+// and for each blockchain that the user asked for and that the blockchain cache stores a block of, see swarmCacheJoins.
+// The peers that sent data of a downloaded file are participants that the Join is sent to, and the owner of a blockchain that the user asked for is one: the blocks are received from it.
+// A swarm of another blockchain that is joined and that is none of them is left.
 func (backend *Backend) swarmsDue(now time.Time) {
 	backend.swarmOwnDue(now)
 
-	// The swarms that the client requested, with the participants that are in the peer list.
-	type swarmDue struct {
-		blockchain   ed25519.PublicKey
-		participants [][ed25519.PublicKeySize]byte
-	}
-	var due []swarmDue
-	stays := map[[ed25519.PublicKeySize]byte]struct{}{publicKey2Array(backend.peerPublicKey): {}}
+	// The swarms of other blockchains that stay joined, each with the participants that the Join is sent to besides the closest peers.
+	due := make(map[[ed25519.PublicKeySize]byte][][ed25519.PublicKeySize]byte)
 
+	// The blockchains that a file in the warehouse was downloaded for. The participants of a blockchain that no file is left of are removed.
+	// The files are read while the swarms are locked: a download stores the blockchain of its file before it notes a participant.
 	backend.swarms.Lock()
-	for blockchainKey, participants := range backend.swarms.requested {
-		swarm := swarmDue{blockchain: ed25519.PublicKey(blockchainKey[:])}
-		for peerKey := range participants {
-			swarm.participants = append(swarm.participants, peerKey)
-		}
 
-		due = append(due, swarm)
-		stays[blockchainKey] = struct{}{}
+	files := backend.swarmFileBlockchains()
+
+	for blockchainKey := range backend.swarms.participants {
+		if _, ok := files[blockchainKey]; !ok {
+			delete(backend.swarms.participants, blockchainKey)
+		}
 	}
+	for blockchainKey := range files {
+		due[blockchainKey] = append(due[blockchainKey], slices.Collect(maps.Keys(backend.swarms.participants[blockchainKey]))...)
+	}
+
 	backend.swarms.Unlock()
 
 	// The blockchains that the user asked for.
 	if cache := backend.GlobalBlockchainCache; cache != nil {
 		for _, blockchainPublicKey := range cache.requestedBlockchains() {
 			if blockchainKey := publicKey2Array(blockchainPublicKey); backend.swarmCacheJoins(blockchainPublicKey) {
-				if _, ok := stays[blockchainKey]; !ok {
-					due = append(due, swarmDue{blockchain: blockchainPublicKey, participants: [][ed25519.PublicKeySize]byte{blockchainKey}})
-					stays[blockchainKey] = struct{}{}
-				}
+				due[blockchainKey] = append(due[blockchainKey], blockchainKey)
 			}
 		}
 	}
 
-	for _, swarm := range due {
+	for blockchainKey, participantKeys := range due {
 		var participants []*PeerInfo
-		for _, peerKey := range swarm.participants {
+		for _, peerKey := range participantKeys {
 			if peer := backend.PeerlistLookup(peerKey[:]); peer != nil {
 				participants = append(participants, peer)
 			}
 		}
 
-		backend.swarmOtherDue(swarm.blockchain, participants, now)
+		backend.swarmOtherDue(ed25519.PublicKey(blockchainKey[:]), participants, now)
 	}
 
 	var leave []ed25519.PublicKey
 
 	backend.swarms.Lock()
 	for blockchainKey := range backend.swarms.joined {
-		if _, ok := stays[blockchainKey]; !ok {
+		if _, ok := due[blockchainKey]; !ok && blockchainKey != publicKey2Array(backend.peerPublicKey) {
 			leave = append(leave, ed25519.PublicKey(blockchainKey[:]))
 		}
 	}
@@ -375,8 +367,8 @@ func (backend *Backend) swarmsDue(now time.Time) {
 	}
 }
 
-// swarmsWait waits for the interval, or until a swarm is requested with SwarmJoin. It returns whether a swarm was requested.
-func (backend *Backend) swarmsWait(interval time.Duration) (isRequested bool) {
+// swarmsWait waits for the interval, or until the wait is ended with swarmsWake. It returns whether the wait was ended.
+func (backend *Backend) swarmsWait(interval time.Duration) (isWoken bool) {
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
 
@@ -389,7 +381,7 @@ func (backend *Backend) swarmsWait(interval time.Duration) (isRequested bool) {
 }
 
 // autoSwarmJoin sends the Joins and Leaves that are due, see swarmsDue: the Join for a blockchain every 12 hours, and after a change of its version or count of blocks.
-// Whether a Join or a Leave is due is checked every minute, and at once when the client requests a swarm with SwarmJoin:
+// Whether a Join or a Leave is due is checked every minute, and at once when a download stores a blockchain for a file or notes a participant that is new, see swarmsWake:
 // the first Join for the own blockchain is sent once it has a block and a peer answers the lookup for the own Peer ID.
 func (backend *Backend) autoSwarmJoin() {
 	for {

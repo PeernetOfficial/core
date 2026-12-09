@@ -25,9 +25,13 @@ type Warehouse struct {
 	Temp      string // Temporary folder
 
 	fragmentsMutex sync.Mutex // Synchronizes the access to the fragments of files and to the hash trees that are received.
+
+	swarmMutex  sync.Mutex                                   // Synchronizes the access to the blockchains of the files. It is locked after the lock of the fragments.
+	swarmFiles  map[[hashSize]byte][][blockchainKeySize]byte // Blockchains that each file was downloaded for, by the hash of the file, see AddBlockchain.
+	swarmCounts map[[blockchainKeySize]byte]int              // Count of files that were downloaded for each blockchain.
 }
 
-// Init initializes the warehouse
+// Init initializes the warehouse. It returns an error if the file with the blockchains of the files, see AddBlockchain, is not read.
 func Init(Directory string) (wh *Warehouse, err error) {
 	// The temp folder will always be a sub-folder named "_Temp"
 	wh = &Warehouse{Directory: Directory, Temp: filepath.Join(Directory, "_Temp")}
@@ -36,6 +40,9 @@ func Init(Directory string) (wh *Warehouse, err error) {
 		return nil, err
 	}
 	if err = createDirectory(wh.Temp); err != nil {
+		return nil, err
+	}
+	if err = wh.swarmInit(); err != nil {
 		return nil, err
 	}
 

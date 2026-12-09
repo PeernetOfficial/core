@@ -31,6 +31,7 @@ const (
 	cacheReasonMet       = 3 // The owner of the blockchain reported it in a message. The reason asks for the copy of the blockchain.
 	cacheReasonURI       = 4 // Blocks of the blockchain were requested to find the file record that a URI names. The reason keeps the blocks that are stored.
 	cacheReasonKeyword   = 5 // Blocks of the blockchain were requested for the results of a keyword search. The reason keeps the blocks that are stored.
+	cacheReasonFile      = 6 // The warehouse stores data of a file that was downloaded for a file record of the blockchain. The reason keeps the blocks that are stored.
 )
 
 // cacheNeighbourCount is the count of closest peers to the owner of a blockchain that keep it as neighbours.
@@ -49,7 +50,8 @@ const blockchainCacheFlush = 5 * time.Minute
 // The blockchain cache stores blocks of the blockchains of other peers. They may be any blocks of a blockchain. Each blockchain is stored in a blockchain file.
 // The blocks of a blockchain are kept while a reason is set for it. The cache sets the reasons, see cacheReasonX. Each reason is switched on or off in the settings, with the time in hours
 // for which it keeps a blockchain; a time of 0 keeps it without an end. A reason asks for the copy of the blockchain, which the cache downloads from block 0 on,
-// or it keeps the blocks that are stored, see storeBlock. The blockchain file of a blockchain that no reason is left for is deleted.
+// or it keeps the blocks that are stored, see storeBlock. The reason File has no settings: it is set with a file that is downloaded for a file record of the blockchain,
+// and is removed once the warehouse stores no such file, see downloaded. The blockchain file of a blockchain that no reason is left for is deleted.
 // A blockchain file that is marked as permanent is kept without a reason and without an end, and the mark asks for the copy of the blockchain as a reason does.
 type BlockchainCache struct {
 	BlockchainDirectory string // The directory of the blockchain files.
@@ -297,11 +299,15 @@ func (cache *BlockchainCache) reasonSetting(number uint8) (isOn bool, hours uint
 	return false, 0, false
 }
 
-// reasonEnd returns the time at which a reason ends. hasEnd is false for a reason that is kept without an end: the time of its setting is 0.
+// reasonEnd returns the time at which a reason ends. hasEnd is false for a reason that is kept without an end: the time of its setting is 0, or it is the reason File.
 // A reason ends the time of its setting after it was last set. Neighbour ends cacheNeighbourDay after it was last set, and that time later for each such time between the time it was first set
 // and the time it was last set, at most the time of its setting after it was last set. The settings are read each time: a change of a setting holds for the reasons that are stored.
 // A reason without settings has ended.
 func (cache *BlockchainCache) reasonEnd(number uint8, reason blockchain.MultiReason) (end time.Time, hasEnd bool) {
+	if number == cacheReasonFile {
+		return end, false
+	}
+
 	_, hours, found := cache.reasonSetting(number)
 	if !found {
 		return reason.Last, true
@@ -366,7 +372,22 @@ func (cache *BlockchainCache) expire(now time.Time) {
 	}
 }
 
-// expireBlockchain removes the reasons of the blockchain that have ended at the time now. If no reason is left, it deletes the blockchain file and removes its blocks from the search index.
+// downloaded sets the reason File for the blockchain: the warehouse stores data of a file that was downloaded for a file record of the blockchain, see Backend.FileDownload.
+// The reason keeps the blocks that are stored of the blockchain, among them the ones that were requested to find the file record. It has no end:
+// it is removed once the warehouse stores no file that was downloaded for the blockchain, when the reasons that have ended are removed, see expireBlockchain.
+func (cache *BlockchainCache) downloaded(publicKey ed25519.PublicKey) (err error) {
+	return cache.set(publicKey, cacheReasonFile, false)
+}
+
+// isDownloaded returns whether the warehouse stores a file that was downloaded for the blockchain. A backend without a warehouse does not know the files: it returns true.
+func (cache *BlockchainCache) isDownloaded(publicKey ed25519.PublicKey) bool {
+	wh := cache.backend.UserWarehouse
+
+	return wh == nil || wh.HasBlockchain(publicKey)
+}
+
+// expireBlockchain removes the reasons of the blockchain that have ended at the time now, and the reason File if the warehouse stores no file that was downloaded for the blockchain.
+// If no reason is left, it deletes the blockchain file and removes its blocks from the search index.
 // A blockchain file that is marked as permanent stays. It waits for a running update of the copy to end.
 func (cache *BlockchainCache) expireBlockchain(publicKey ed25519.PublicKey, now time.Time) {
 	cache.peerLock.Lock(string(publicKey))
@@ -384,7 +405,7 @@ func (cache *BlockchainCache) expireBlockchain(publicKey ed25519.PublicKey, now 
 
 	ended := false
 	for number, reason := range reasons {
-		if !cache.reasonLive(number, reason, now) {
+		if !cache.reasonLive(number, reason, now) || number == cacheReasonFile && !cache.isDownloaded(publicKey) {
 			delete(reasons, number)
 			ended = true
 		}
