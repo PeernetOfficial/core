@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1420,22 +1421,25 @@ func testJoins(backend *Backend, sender ed25519.PublicKey) (joins chan *protocol
 	return joins
 }
 
-// participants returns the Peer IDs of the participants of the swarm of the blockchain that A requested, in ascending order. requested is false if A did not request the swarm.
-func (download *testDownload) participants(blockchainPublicKey ed25519.PublicKey) (keys []string, requested bool) {
+// participants returns the Peer IDs of the peers that A noted as participants of the swarm of the blockchain, in ascending order.
+// stored is whether the warehouse of A stores the blockchain as one that the file was downloaded for.
+func (download *testDownload) participants(blockchainPublicKey ed25519.PublicKey) (keys []string, stored bool) {
 	download.backendA.swarms.Lock()
 	defer download.backendA.swarms.Unlock()
 
-	peers, requested := download.backendA.swarms.requested[publicKey2Array(blockchainPublicKey)]
-	for key := range peers {
+	for key := range download.backendA.swarms.participants[publicKey2Array(blockchainPublicKey)] {
 		keys = append(keys, string(key[:]))
 	}
 	slices.Sort(keys)
 
-	return keys, requested
+	return keys, slices.ContainsFunc(download.whA.FileBlockchains(download.hash), func(key []byte) bool {
+		return bytes.Equal(key, blockchainPublicKey)
+	})
 }
 
-// TestFileDownloadJoin checks that a download joins the swarm of the blockchain of the file record once a fragment is stored: the Join goes to the peers that answer the lookup for the blockchain,
-// and to the peers that sent a fragment that is stored. A download that stores no fragment joins no swarm, and a download of a file of the own blockchain requests none.
+// TestFileDownloadJoin checks that a download stores the blockchain of the file record for the file once a fragment is stored, and that its swarm is joined: the Join goes to the peers
+// that answer the lookup for the blockchain, and to the peers that sent a fragment that is stored. A download that stores no fragment stores no blockchain and joins no swarm,
+// and a download of a file of the own blockchain stores none.
 func TestFileDownloadJoin(t *testing.T) {
 	download := testDownloadNew(t, 3*testFragment+5000)
 	keyA := download.backendA.peerPublicKey
@@ -1448,8 +1452,8 @@ func TestFileDownloadJoin(t *testing.T) {
 
 	joinsFile, joinsClosest, joinsOther := testJoins(backendFile, keyA), testJoins(backendClosest, keyA), testJoins(backendOther, keyA)
 
-	if _, requested := download.participants(download.key); requested {
-		t.Fatalf("swarm requested before the download")
+	if _, stored := download.participants(download.key); stored {
+		t.Fatalf("blockchain stored for the file before the download")
 	}
 
 	if err := download.run(download.size, []*PeerInfo{peerFile}, 3, nil); err != nil {
@@ -1457,11 +1461,11 @@ func TestFileDownloadJoin(t *testing.T) {
 	}
 	download.expectWhole("file downloaded")
 
-	if keys, requested := download.participants(download.key); !requested || !slices.Equal(keys, []string{string(peerFile.PublicKey)}) {
-		t.Fatalf("swarm requested %t with %d participants, expected the peer that sent the fragments", requested, len(keys))
+	if keys, stored := download.participants(download.key); !stored || !slices.Equal(keys, []string{string(peerFile.PublicKey)}) {
+		t.Fatalf("blockchain stored %t with %d participants, expected the peer that sent the fragments", stored, len(keys))
 	}
 
-	// The request ends the wait for the next check of the swarms, which sends the Join.
+	// The blockchain that is stored ends the wait for the next check of the swarms, which sends the Join.
 	now := time.Now()
 	if !download.backendA.swarmsWait(5 * time.Second) {
 		t.Fatalf("the download did not end the wait for the next check of the swarms")
@@ -1493,8 +1497,8 @@ func TestFileDownloadJoin(t *testing.T) {
 	if err := download.run(download.size, []*PeerInfo{bad}, 3, nil); err != ErrFileDownloadRecord {
 		t.Fatalf("download from a peer with a last fragment that is not valid: %v", err)
 	}
-	if _, requested := download.participants(download.key); requested || download.backendA.swarmsWait(100*time.Millisecond) {
-		t.Fatalf("swarm requested by a download that stored no fragment")
+	if keys, stored := download.participants(download.key); stored || len(keys) != 0 || download.backendA.swarmsWait(100*time.Millisecond) {
+		t.Fatalf("blockchain stored by a download that stored no fragment")
 	}
 
 	// A peer that stores the last fragment, and a peer that stores the first two: the download ends before the file is whole, and the swarm is joined with both as participants.
@@ -1514,8 +1518,8 @@ func TestFileDownloadJoin(t *testing.T) {
 
 	expected := []string{string(last.PublicKey), string(first.PublicKey)}
 	slices.Sort(expected)
-	if keys, requested := download.participants(download.key); !requested || !slices.Equal(keys, expected) {
-		t.Fatalf("swarm requested %t with %d participants, expected the two peers that sent the fragments", requested, len(keys))
+	if keys, stored := download.participants(download.key); !stored || !slices.Equal(keys, expected) {
+		t.Fatalf("blockchain stored %t with %d participants, expected the two peers that sent the fragments", stored, len(keys))
 	}
 
 	// A file of one fragment: the peer that sent it is a participant.
@@ -1525,11 +1529,11 @@ func TestFileDownloadJoin(t *testing.T) {
 	if err := download.run(download.size, download.peers, 3, nil); err != nil {
 		t.Fatalf("download of a file of one fragment: %v", err)
 	}
-	if keys, requested := download.participants(download.key); !requested || !slices.Equal(keys, []string{string(one.PublicKey)}) {
-		t.Fatalf("file of one fragment: swarm requested %t with %d participants", requested, len(keys))
+	if keys, stored := download.participants(download.key); !stored || !slices.Equal(keys, []string{string(one.PublicKey)}) {
+		t.Fatalf("file of one fragment: blockchain stored %t with %d participants", stored, len(keys))
 	}
 
-	// A file of the own blockchain: its swarm is joined without a request.
+	// A file of the own blockchain: no blockchain is stored for it.
 	download = testDownloadNew(t, 3*testFragment+5000)
 	_, peer := download.storing(true)
 	download.key = download.backendA.peerPublicKey
@@ -1537,13 +1541,14 @@ func TestFileDownloadJoin(t *testing.T) {
 	if err := download.run(download.size, []*PeerInfo{peer}, 3, nil); err != nil {
 		t.Fatalf("download of a file of the own blockchain: %v", err)
 	}
-	if _, requested := download.participants(download.key); requested || download.backendA.swarmsWait(100*time.Millisecond) {
-		t.Fatalf("swarm of the own blockchain requested")
+	if keys, stored := download.participants(download.key); stored || len(keys) != 0 || download.backendA.swarmsWait(100*time.Millisecond) {
+		t.Fatalf("own blockchain stored for the file")
 	}
 }
 
 // TestFileDownloadDeleted deletes what the warehouse stores of the file while the download runs, and stores the hash tree again: the fragments that follow are stored, and the download returns
 // ErrFileDownloadIncomplete once it has requested each fragment, as the fragments stored do not cover the file. A further call requests the fragments that are missing.
+// The blockchain of the file is removed with the fragments, and is stored again with the first fragment that follows.
 func TestFileDownloadDeleted(t *testing.T) {
 	download := testDownloadNew(t, 20*testFragment+5000)
 
@@ -1561,8 +1566,14 @@ func TestFileDownloadDeleted(t *testing.T) {
 	})
 	time.Sleep(50 * time.Millisecond)
 
+	if _, stored := download.participants(download.key); !stored {
+		t.Fatalf("no blockchain stored for the file with the fragments of the first peer")
+	}
 	if status, err := download.whA.DeleteFragments(download.hash); status != warehouse.StatusOK {
 		t.Fatalf("deleting the fragments: status %d: %v", status, err)
+	}
+	if _, stored := download.participants(download.key); stored {
+		t.Fatalf("blockchain stored for the file after its fragments were deleted")
 	}
 	if _, status, err := download.whA.WriteHashTree(download.hash, download.size, 0, download.tree); status != warehouse.StatusOK {
 		t.Fatalf("writing the hash tree: status %d: %v", status, err)
@@ -1578,6 +1589,9 @@ func TestFileDownloadDeleted(t *testing.T) {
 		t.Fatalf("the download did not return")
 	}
 	download.expectStored("download with fragments that were deleted", download.size, testNumbers(10, 19)...)
+	if keys, stored := download.participants(download.key); !stored || len(keys) != 2 {
+		t.Fatalf("download with fragments that were deleted: blockchain stored %t with %d participants, expected both peers", stored, len(keys))
+	}
 
 	if requests := download.sent(second); !slices.Equal(requests, []testDownloadRequest{{offset: 10 * testFragment, limit: 10 * testFragment}}) {
 		t.Fatalf("requests to the second peer: %v", requests)
@@ -1599,5 +1613,133 @@ func TestFileDownloadDeleted(t *testing.T) {
 		if request.tree || request.offset+request.limit > 10*testFragment {
 			t.Fatalf("requests of the further download: %v, expected fragments of the first ten", requests)
 		}
+	}
+}
+
+// TestFileDownloadBlockchains checks the blockchain that a download stores for the file, see warehouse.AddBlockchain: for a file that the warehouse stores whole or a fragment of when the download is called,
+// also if no peer sends data, and each blockchain that the file is downloaded for. A blockchain that is new ends the wait for the next check of the swarms.
+// A download returns the error if the blockchain is not written.
+func TestFileDownloadBlockchains(t *testing.T) {
+	download := testDownloadNew(t, 3*testFragment+5000)
+	backendA := download.backendA
+	key2, _, _ := ed25519.GenerateKey(rand.Reader)
+	key3, _, _ := ed25519.GenerateKey(rand.Reader)
+
+	// expect fails the test unless the download returned the error, the warehouse stores the blockchains for the file, and the wait for the next check of the swarms was ended or not.
+	expect := func(name string, err, expected error, hash []byte, woken bool, keys ...ed25519.PublicKey) {
+		t.Helper()
+
+		if err != expected {
+			t.Fatalf("%s: %v, expected %v", name, err, expected)
+		}
+		if blockchains := download.whA.FileBlockchains(hash); !slices.EqualFunc(blockchains, keys, func(a []byte, b ed25519.PublicKey) bool { return bytes.Equal(a, b) }) {
+			t.Fatalf("%s: the file with the blockchains %x, expected %x", name, blockchains, keys)
+		}
+		if backendA.swarmsWait(50*time.Millisecond) != woken {
+			t.Fatalf("%s: the wait for the next check of the swarms ended %t, expected %t", name, !woken, woken)
+		}
+	}
+
+	// The warehouse stores the hash tree of the file alone: no blockchain is stored.
+	testFragments(t, download.whA, download.file)
+	expect("hash tree alone", download.run(download.size, nil, 3, nil), ErrFileDownloadNoPeer, download.hash, false)
+
+	// The warehouse stores the first and the last fragment, and no peer sends a further one: the blockchain is stored. A further call adds none.
+	testFragments(t, download.whA, download.file, 0, 3)
+	expect("fragments stored", download.run(download.size, nil, 3, nil), ErrFileDownloadIncomplete, download.hash, true, download.key)
+	expect("fragments stored, second call", download.run(download.size, nil, 3, nil), ErrFileDownloadIncomplete, download.hash, false, download.key)
+
+	// A file record with another size: the size of the fragments is proven, and no blockchain is stored.
+	expect("fragments stored, other size", backendA.FileDownload(key3, download.hash, download.size+1, nil, 3, nil), ErrFileDownloadSize, download.hash, false, download.key)
+
+	// The warehouse stores the file whole. It is downloaded for a second blockchain, for the same one again, with another size, and for the own blockchain.
+	testFragments(t, download.whA, download.file, 1, 2)
+	download.expectWhole("fragments written")
+
+	expect("stored whole, second blockchain", backendA.FileDownload(key2, download.hash, download.size, nil, 3, nil), nil, download.hash, true, download.key, key2)
+	expect("stored whole, same blockchain", backendA.FileDownload(key2, download.hash, download.size, nil, 3, nil), nil, download.hash, false, download.key, key2)
+	expect("stored whole, other size", backendA.FileDownload(key3, download.hash, download.size+1, nil, 3, nil), ErrFileDownloadSize, download.hash, false, download.key, key2)
+	expect("stored whole, own blockchain", backendA.FileDownload(backendA.peerPublicKey, download.hash, download.size, nil, 3, nil), nil, download.hash, false, download.key, key2)
+
+	// A file without data is stored without a peer, with its blockchain.
+	empty := protocol.HashData(nil)
+	expect("file without data", backendA.FileDownload(key2, empty, 0, nil, 3, nil), nil, empty, true, key2)
+	expect("file without data, second blockchain", backendA.FileDownload(key3, empty, 0, nil, 3, nil), nil, empty, true, key2, key3)
+
+	// The blockchain is not written: a directory has the name of the new file. The download returns the error, for a file that is stored and with the first fragment that is stored.
+	blocked := func(wh *warehouse.Warehouse) {
+		t.Helper()
+
+		if err := os.Mkdir(filepath.Join(wh.Directory, "swarm.json.new"), 0777); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	blocked(download.whA)
+	if err := backendA.FileDownload(key3, download.hash, download.size, nil, 3, nil); err == nil || strings.HasPrefix(err.Error(), "file download:") {
+		t.Fatalf("stored whole, blockchain not written: %v", err)
+	}
+	expect("stored whole, blockchain not written", nil, nil, download.hash, false, download.key, key2)
+
+	download = testDownloadNew(t, 3*testFragment+5000)
+	testFragments(t, download.whA, download.file, 0, 3)
+	blocked(download.whA)
+
+	if err := download.run(download.size, nil, 3, nil); err == nil || strings.HasPrefix(err.Error(), "file download:") {
+		t.Fatalf("fragments stored, blockchain not written: %v", err)
+	}
+	if blockchains := download.whA.FileBlockchains(download.hash); blockchains != nil {
+		t.Fatalf("fragments stored, blockchain not written: the file with the blockchains %x", blockchains)
+	}
+
+	download = testDownloadNew(t, 3*testFragment+5000)
+	_, peer := download.storing(true)
+	blocked(download.whA)
+
+	if err := download.run(download.size, []*PeerInfo{peer}, 3, nil); err == nil || strings.HasPrefix(err.Error(), "file download:") {
+		t.Fatalf("download, blockchain not written: %v", err)
+	}
+	if blockchains := download.whA.FileBlockchains(download.hash); blockchains != nil || download.backendA.swarmsWait(50*time.Millisecond) {
+		t.Fatalf("download, blockchain not written: the file with the blockchains %x, or the wait for the next check of the swarms ended", blockchains)
+	}
+	if count, _ := testSwarmParticipants(download.backendA, download.key); count != 0 {
+		t.Fatalf("download, blockchain not written: %d participants noted", count)
+	}
+
+	// The fragments of a file are deleted while its download runs, and with them its blockchain. The blockchain is not written with the first fragment that follows: the download returns the error.
+	// The first peer stores the first ten fragments and the last one. The second peer stores the file, and answers the request for stored data once the fragments of the first peer are deleted.
+	download = testDownloadNew(t, 20*testFragment+5000)
+	numbers := append(testNumbers(0, 9), 20)
+	_, first := download.storing(false, numbers...)
+	backendSecond, _ := download.storing(true)
+	_, release := testHold(t, backendSecond, testIsSwarm)
+
+	result := download.start(download.size, download.peers, 3, nil)
+
+	download.wait("fragments of the first peer", func() bool {
+		_, ranges, _ := download.whA.StoredRanges(download.hash)
+		return slices.Equal(ranges, download.fragmentRanges(numbers...)) && atomic.LoadInt32(&first.transfers) == 0
+	})
+	time.Sleep(50 * time.Millisecond)
+
+	if status, err := download.whA.DeleteFragments(download.hash); status != warehouse.StatusOK {
+		t.Fatalf("deleting the fragments: status %d: %v", status, err)
+	}
+	if _, status, err := download.whA.WriteHashTree(download.hash, download.size, 0, download.tree); status != warehouse.StatusOK {
+		t.Fatalf("writing the hash tree: status %d: %v", status, err)
+	}
+	blocked(download.whA)
+	release()
+
+	select {
+	case err := <-result:
+		if err == nil || strings.HasPrefix(err.Error(), "file download:") {
+			t.Fatalf("fragment after fragments that were deleted, blockchain not written: %v", err)
+		}
+	case <-time.After(time.Minute):
+		t.Fatalf("the download did not return")
+	}
+	if blockchains := download.whA.FileBlockchains(download.hash); blockchains != nil {
+		t.Fatalf("fragment after fragments that were deleted, blockchain not written: the file with the blockchains %x", blockchains)
 	}
 }
