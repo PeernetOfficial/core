@@ -29,6 +29,7 @@ import (
 	"github.com/PeernetOfficial/core/protocol"
 	"github.com/PeernetOfficial/core/search"
 	"github.com/PeernetOfficial/core/store"
+	"github.com/PeernetOfficial/core/warehouse"
 	"github.com/enfipy/locker"
 	"gopkg.in/yaml.v3"
 )
@@ -966,7 +967,7 @@ func TestBlockchainCacheSettings(t *testing.T) {
 		}
 	}
 
-	for _, number := range []uint8{0, cacheReasonKeyword, 6, 255} {
+	for _, number := range []uint8{0, cacheReasonKeyword, cacheReasonFile, 7, 255} {
 		if isOn, hours, found := cache.reasonSetting(number); found || isOn || hours != 0 {
 			t.Errorf("reason %d: on %t, %d hours, found %t, expected no settings", number, isOn, hours, found)
 		}
@@ -982,6 +983,16 @@ func TestBlockchainCacheSettings(t *testing.T) {
 		reason := blockchain.MultiReason{Since: last, Last: last}
 		if end, hasEnd := cache.reasonEnd(test.number, reason); !hasEnd || !end.Equal(last.Add(time.Duration(test.hours)*time.Hour)) {
 			t.Errorf("reason %d: ends %s after it was last set (%t), expected %d hours", test.number, end.Sub(last), hasEnd, test.hours)
+		}
+	}
+
+	// File has no end, and a reason without settings ends when it was last set.
+	if _, hasEnd := cache.reasonEnd(cacheReasonFile, blockchain.MultiReason{Since: last, Last: last}); hasEnd {
+		t.Errorf("the reason File has an end")
+	}
+	for _, number := range []uint8{cacheReasonKeyword, 7} {
+		if end, hasEnd := cache.reasonEnd(number, blockchain.MultiReason{Since: last, Last: last}); !hasEnd || !end.Equal(last) {
+			t.Errorf("reason %d: ends %s after it was last set (%t), expected the time it was last set", number, end.Sub(last), hasEnd)
 		}
 	}
 }
@@ -2151,5 +2162,149 @@ func TestBlockchainCacheInit(t *testing.T) {
 		if backend.GlobalBlockchainCache != nil {
 			t.Fatalf("setting '%s': the peer has a blockchain cache", setting)
 		}
+	}
+}
+
+// TestBlockchainCacheFile checks the reason File. A download sets it for the blockchain of the file record, with a file that the warehouse stores data of. It keeps the blocks that are stored of the blockchain
+// and has no end: it is removed once the warehouse stores no file that was downloaded for the blockchain, when the reasons that have ended are removed.
+func TestBlockchainCacheFile(t *testing.T) {
+	backend := testListingBackend(t, 0)
+	backend.SearchIndex = &search.SearchIndexStore{Database: store.NewMemoryStore()}
+	cache := testBlockchainCache(t, backend)
+	backend.Config.CacheURI = true
+
+	ownerKey, ownerPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
+	otherKey, otherPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
+	start := time.Now().Truncate(time.Second)
+
+	// download stores a file in the warehouse and downloads it for the blockchain: the warehouse stores it whole, and the download returns without a peer.
+	download := func(blockchainPublicKey ed25519.PublicKey) (hash []byte) {
+		t.Helper()
+
+		hash = testSwarmDownloaded(t, backend)
+		if err := backend.FileDownload(blockchainPublicKey, hash, 1000, nil, 1, nil); err != nil {
+			t.Fatalf("download of a file that is stored: %v", err)
+		}
+
+		return hash
+	}
+
+	// expect fails the test unless the reasons of the blockchain are the ones with the numbers, and the cache stores the count of blocks of it.
+	expect := func(name string, blockchainPublicKey ed25519.PublicKey, count uint64, numbers ...uint8) {
+		t.Helper()
+
+		reasons := testCacheReasons(t, cache, blockchainPublicKey)
+		for _, number := range numbers {
+			if _, ok := reasons[number]; !ok || len(reasons) != len(numbers) {
+				t.Fatalf("%s: reasons %v, expected the reasons %v", name, reasons, numbers)
+			}
+		}
+		if len(numbers) == 0 && (len(reasons) != 0 || slices.ContainsFunc(cache.Store.PublicKeys(), func(publicKey ed25519.PublicKey) bool { return publicKey.Equal(blockchainPublicKey) })) {
+			t.Fatalf("%s: reasons %v, or the blockchain has a blockchain file", name, reasons)
+		}
+
+		if _, stored, _, _ := backend.storedBlockchain(blockchainPublicKey); stored != count {
+			t.Fatalf("%s: %d blocks stored, expected %d", name, stored, count)
+		}
+	}
+
+	// The blocks 0 to 2 of the blockchain were requested for a URI. A file is downloaded for the blockchain: the reason File is set, as one that keeps the blocks stored.
+	testCacheStore(t, cache, ownerPrivateKey, 0, testRanges(0, 3)...)
+	testCacheKeepBlocks(t, cache, ownerKey)
+
+	hash1 := download(ownerKey)
+	expect("file downloaded", ownerKey, 3, cacheReasonURI, cacheReasonFile)
+
+	if reason := testCacheReasons(t, cache, ownerKey)[cacheReasonFile]; reason.Copy || reason.Since.Before(start) || reason.Since.After(time.Now()) {
+		t.Fatalf("file downloaded: reason %+v", reason)
+	} else if isKept, isCopy := cache.isKept(ownerKey); !isKept || isCopy {
+		t.Fatalf("file downloaded: kept %t, for the copy %t", isKept, isCopy)
+	}
+
+	// The reason URI ends after its hour. The reason File has no end.
+	cache.expire(start.Add(2 * time.Hour))
+	expect("URI ended", ownerKey, 3, cacheReasonFile)
+
+	cache.expire(start.Add(100 * 365 * 24 * time.Hour))
+	expect("100 years later", ownerKey, 3, cacheReasonFile)
+
+	// A second file is downloaded for the blockchain, and the first one is deleted: the reason stays.
+	hash2 := download(ownerKey)
+	if status, err := backend.UserWarehouse.DeleteFile(hash1); status != warehouse.StatusOK {
+		t.Fatalf("deleting file 1: status %d: %v", status, err)
+	}
+	cache.expire(time.Now())
+	expect("first file deleted", ownerKey, 3, cacheReasonFile)
+
+	// A further fragment of the file is stored, which a peer sent: the blockchain is stored for the file already, and the reason is left as it was set.
+	before := blockchain.MultiReason{Since: start.Add(-2 * time.Hour), Last: start.Add(-time.Hour)}
+	if err := cache.Store.WriteReasons(ownerKey, map[uint8]blockchain.MultiReason{cacheReasonFile: before}); err != nil {
+		t.Fatal(err)
+	}
+
+	senderKey, _, _ := ed25519.GenerateKey(rand.Reader)
+	fragment := &fileDownload{backend: backend, blockchainPublicKey: ownerKey, hash: hash2}
+	if err := fragment.join(&fileSource{peer: &PeerInfo{Backend: backend, PublicKey: senderKey}}); err != nil {
+		t.Fatalf("further fragment: %v", err)
+	}
+	if reason := testCacheReasons(t, cache, ownerKey)[cacheReasonFile]; !reason.Since.Equal(before.Since) || !reason.Last.Equal(before.Last) {
+		t.Fatalf("further fragment: reason first set %s, last set %s, expected it as it was set", reason.Since, reason.Last)
+	}
+
+	// The reason is not stored, and the file is downloaded for the blockchain again: the reason is set with the call, for the file that is stored.
+	if err := cache.Store.WriteReasons(ownerKey, map[uint8]blockchain.MultiReason{cacheReasonMet: {Since: start, Last: start}}); err != nil {
+		t.Fatal(err)
+	} else if err = backend.FileDownload(ownerKey, hash2, 1000, nil, 1, nil); err != nil {
+		t.Fatalf("second download of the file: %v", err)
+	}
+	expect("downloaded again", ownerKey, 3, cacheReasonMet, cacheReasonFile)
+
+	cache.expire(start.Add(2 * time.Hour))
+	expect("Met ended", ownerKey, 3, cacheReasonFile)
+
+	// A backend without a warehouse does not know the files: the reason stays.
+	wh := backend.UserWarehouse
+	backend.UserWarehouse = nil
+	cache.expire(time.Now())
+	expect("no warehouse", ownerKey, 3, cacheReasonFile)
+	backend.UserWarehouse = wh
+
+	// A file is downloaded for a blockchain that the cache stores no block of, with the setting of the reason URI off: the reason File is set, and a block that is requested for a URI is stored.
+	backend.Config.CacheURI = false
+
+	hash3 := download(otherKey)
+	expect("blockchain without a block", otherKey, 0, cacheReasonFile)
+
+	if err := cache.storeBlock(otherKey, testBlocksVersion(otherPrivateKey, 0, 1)[0], cacheReasonURI); err != nil {
+		t.Fatalf("block for a URI: %v", err)
+	}
+	expect("block for a URI", otherKey, 1, cacheReasonFile)
+
+	// The last file of each blockchain is deleted: the reason is removed, and the blockchain file with it.
+	// A blockchain that no file was downloaded for keeps the reason that is set for it.
+	plainKey, plainPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
+	testCacheStore(t, cache, plainPrivateKey, 0, testRanges(0, 2)...)
+	testCacheKeepBlocks(t, cache, plainKey)
+
+	for _, hash := range [][]byte{hash2, hash3} {
+		if status, err := backend.UserWarehouse.DeleteFile(hash); status != warehouse.StatusOK {
+			t.Fatalf("deleting a file: status %d: %v", status, err)
+		}
+	}
+	expect("files deleted, reasons not checked", ownerKey, 3, cacheReasonFile)
+
+	cache.expire(time.Now())
+	expect("files deleted", ownerKey, 0)
+	expect("files deleted", otherKey, 0)
+	expect("blockchain without a file", plainKey, 2, cacheReasonURI)
+
+	if err := cache.Store.DeleteBlockchain(plainKey); err != nil {
+		t.Fatal(err)
+	}
+
+	// A file of the own blockchain: no reason is set.
+	download(backend.peerPublicKey)
+	if count := len(cache.Store.PublicKeys()); count != 0 {
+		t.Fatalf("file of the own blockchain: %d blockchain files", count)
 	}
 }

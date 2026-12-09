@@ -144,6 +144,8 @@ type fileDownload struct {
 // see warehouse.AddBlockchain, and a call for a file that the warehouse stores data of stores it as well: a file may be downloaded for several blockchains.
 // The swarm of the blockchain is joined while the warehouse stores data of the file, also after a start, and is left once no file that was downloaded for the blockchain is left, see swarmsDue.
 // Each peer that sent a fragment that is stored is a participant that the Join is sent to. No blockchain is stored for a file of the own blockchain, whose swarm is joined once it has a block.
+// The blocks that the blockchain cache stores of the blockchain are kept while the warehouse stores a file that was downloaded for it, see BlockchainCache.downloaded:
+// among them the blocks that FindFile requested to find the file record.
 //
 // It returns ErrFileDownloadNoPeer if the file size is not proven and no peer stores data of the file, ErrFileDownloadRecord if no peer that stores data of the file sent a hash tree and a last fragment that are valid,
 // and ErrFileDownloadIncomplete if the file size is proven and no peer is left for a fragment that is missing. What the warehouse stores of the file with another file size is deleted, see warehouse.DeleteFragments,
@@ -620,6 +622,7 @@ func (download *fileDownload) transferFragments(end *fileTransferEnd) {
 
 // join stores the blockchain of the file record as one that the file was downloaded for, see warehouse.AddBlockchain, if the warehouse stores data of the file. The swarm of the blockchain is joined for it, see swarmsDue.
 // The source is the peer that sent a fragment that is stored, if there is one: it is a participant that the Join is sent to. Whether a Join is due is checked at once for a blockchain or a participant that is new.
+// The blockchain cache keeps the blocks that it stores of the blockchain, see BlockchainCache.downloaded: that is set with a blockchain that is new for the file, and with each call for a file that the warehouse stores data of.
 // No blockchain is stored for a file of the own blockchain, whose swarm is joined once it has a block, and for a file whose data was deleted since.
 func (download *fileDownload) join(source *fileSource) (err error) {
 	if download.blockchainPublicKey.Equal(download.backend.peerPublicKey) {
@@ -631,6 +634,12 @@ func (download *fileDownload) join(source *fileSource) (err error) {
 		return nil
 	} else if status != warehouse.StatusOK {
 		return err
+	}
+
+	if cache := download.backend.GlobalBlockchainCache; cache != nil && (added || source == nil) {
+		if err := cache.downloaded(download.blockchainPublicKey); err != nil {
+			download.backend.LogError("FileDownload", "keeping the blocks of blockchain %x for a file that was downloaded: %s\n", download.blockchainPublicKey, err.Error())
+		}
 	}
 
 	if added {

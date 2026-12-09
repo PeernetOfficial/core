@@ -1438,11 +1438,12 @@ func (download *testDownload) participants(blockchainPublicKey ed25519.PublicKey
 }
 
 // TestFileDownloadJoin checks that a download stores the blockchain of the file record for the file once a fragment is stored, and that its swarm is joined: the Join goes to the peers
-// that answer the lookup for the blockchain, and to the peers that sent a fragment that is stored. A download that stores no fragment stores no blockchain and joins no swarm,
-// and a download of a file of the own blockchain stores none.
+// that answer the lookup for the blockchain, and to the peers that sent a fragment that is stored. The blockchain cache keeps the blocks of the blockchain for the file.
+// A download that stores no fragment stores no blockchain and joins no swarm, and a download of a file of the own blockchain stores none.
 func TestFileDownloadJoin(t *testing.T) {
 	download := testDownloadNew(t, 3*testFragment+5000)
 	keyA := download.backendA.peerPublicKey
+	cache := testBlockchainCache(t, download.backendA)
 
 	// The first peer stores the file. The second peer stores no data of the file and answers the lookup. The third peer is not in the routing table of A: the lookup of A does not ask it.
 	backendFile, peerFile := download.storing(true)
@@ -1463,6 +1464,9 @@ func TestFileDownloadJoin(t *testing.T) {
 
 	if keys, stored := download.participants(download.key); !stored || !slices.Equal(keys, []string{string(peerFile.PublicKey)}) {
 		t.Fatalf("blockchain stored %t with %d participants, expected the peer that sent the fragments", stored, len(keys))
+	}
+	if reasons := testCacheReasons(t, cache, download.key); len(reasons) != 1 || reasons[cacheReasonFile].Since.IsZero() || reasons[cacheReasonFile].Copy {
+		t.Fatalf("reasons of the blockchain in the blockchain cache: %v, expected the reason File", reasons)
 	}
 
 	// The blockchain that is stored ends the wait for the next check of the swarms, which sends the Join.
@@ -1491,13 +1495,14 @@ func TestFileDownloadJoin(t *testing.T) {
 
 	// A peer whose last fragment is not valid: no fragment is stored, and no swarm is joined.
 	download = testDownloadNew(t, 3*testFragment+5000)
+	cache = testBlockchainCache(t, download.backendA)
 	backendBad, bad := download.storing(true)
 	testFlipByte(t, download.storedPath(backendBad), 3*testFragment+100)
 
 	if err := download.run(download.size, []*PeerInfo{bad}, 3, nil); err != ErrFileDownloadRecord {
 		t.Fatalf("download from a peer with a last fragment that is not valid: %v", err)
 	}
-	if keys, stored := download.participants(download.key); stored || len(keys) != 0 || download.backendA.swarmsWait(100*time.Millisecond) {
+	if keys, stored := download.participants(download.key); stored || len(keys) != 0 || download.backendA.swarmsWait(100*time.Millisecond) || len(cache.Store.PublicKeys()) != 0 {
 		t.Fatalf("blockchain stored by a download that stored no fragment")
 	}
 
@@ -1535,13 +1540,14 @@ func TestFileDownloadJoin(t *testing.T) {
 
 	// A file of the own blockchain: no blockchain is stored for it.
 	download = testDownloadNew(t, 3*testFragment+5000)
+	cache = testBlockchainCache(t, download.backendA)
 	_, peer := download.storing(true)
 	download.key = download.backendA.peerPublicKey
 
 	if err := download.run(download.size, []*PeerInfo{peer}, 3, nil); err != nil {
 		t.Fatalf("download of a file of the own blockchain: %v", err)
 	}
-	if keys, stored := download.participants(download.key); stored || len(keys) != 0 || download.backendA.swarmsWait(100*time.Millisecond) {
+	if keys, stored := download.participants(download.key); stored || len(keys) != 0 || download.backendA.swarmsWait(100*time.Millisecond) || len(cache.Store.PublicKeys()) != 0 {
 		t.Fatalf("own blockchain stored for the file")
 	}
 }
