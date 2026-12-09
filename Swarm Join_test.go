@@ -649,13 +649,12 @@ func testSwarmSent(t *testing.T, name string, out *[]testSwarmOut, control uint8
 	return sent
 }
 
-// TestSwarmJoinOther checks the swarm of another blockchain that the client joins with SwarmJoin: one Join to each of the 20 closest peers to the Peer ID of the blockchain
-// that answered the lookup for it, and to each participant that is in the peer list. The Join is repeated after 12 hours. A participant that is added later is sent the Join at once,
-// which leaves the time of the next Join. SwarmLeave sends the Leave to the peers the Join was sent to.
+// TestSwarmJoinOther checks the Joins and the Leave for the swarm of another blockchain, which a file was downloaded for: one Join to each of the 20 closest peers to the Peer ID of the blockchain
+// that answered the lookup for it, and to each participant that is in the peer list. The Join is repeated after 12 hours. A participant that is noted later is sent the Join at once,
+// which leaves the time of the next Join. The Leave goes to the peers the Join was sent to.
 func TestSwarmJoinOther(t *testing.T) {
 	backend, _, silent := testKeywordAnnounceBackend(t, 25)
 	backend.nodesDHT.TimeoutIR = 20 * time.Millisecond
-	backend.swarms.wake = make(chan struct{}, 1)
 	out := testSwarmCollect(t, backend)
 	key, _, _ := ed25519.GenerateKey(rand.Reader)
 
@@ -669,30 +668,15 @@ func TestSwarmJoinOther(t *testing.T) {
 	notListed := &PeerInfo{Backend: backend, PublicKey: notListedKey}
 	amongClosest := backend.PeerlistLookup(sorted[2])
 
-	if err := backend.SwarmJoin(backend.peerPublicKey); err == nil {
-		t.Fatalf("SwarmJoin for the own blockchain returned no error")
-	}
-	if err := backend.SwarmJoin(key[:31]); err == nil {
-		t.Fatalf("SwarmJoin with a Peer ID of 31 bytes returned no error")
-	}
-	if backend.swarmsWait(10 * time.Millisecond) {
-		t.Fatalf("a swarm counts as requested after SwarmJoin returned an error")
-	}
-
 	start := time.Now()
 
 	backend.swarmsDue(start)
-	testSwarmSent(t, "no swarm requested", out, protocol.SwarmControlJoin, key)
+	testSwarmSent(t, "no file downloaded", out, protocol.SwarmControlJoin, key)
 
-	// The request wakes the check for Joins that are due, once.
-	if err := backend.SwarmJoin(key, participant1, notListed, amongClosest); err != nil {
-		t.Fatal(err)
-	}
-	if !backend.swarmsWait(5 * time.Second) {
-		t.Fatalf("SwarmJoin did not end the wait for the next check")
-	}
-	if backend.swarmsWait(10 * time.Millisecond) {
-		t.Fatalf("a swarm counts as requested a second time")
+	// A file is downloaded for the blockchain, and three of the participants sent data of it.
+	hash := testSwarmDownloaded(t, backend, key)
+	for _, peer := range []*PeerInfo{participant1, notListed, amongClosest} {
+		backend.swarmParticipant(key, peer)
 	}
 
 	// lookups counts the requests of lookups, which are all for the blockchain.
@@ -724,9 +708,9 @@ func TestSwarmJoinOther(t *testing.T) {
 	backend.swarmsDue(start.Add(time.Minute))
 	testSwarmSent(t, "a minute after the first Join", out, protocol.SwarmControlJoin, key)
 
-	// A further participant, and the ones given before: the Join goes to the new one. It does not count as the last Join.
-	if err := backend.SwarmJoin(key, participant2, participant1, amongClosest); err != nil {
-		t.Fatal(err)
+	// A further participant, and the ones noted before: the Join goes to the new one. It does not count as the last Join.
+	for _, peer := range []*PeerInfo{participant2, participant1, amongClosest} {
+		backend.swarmParticipant(key, peer)
 	}
 	backend.swarmsDue(start.Add(2 * time.Minute))
 	sent = testSwarmSent(t, "further participant", out, protocol.SwarmControlJoin, key, participant2.PublicKey)
@@ -753,24 +737,23 @@ func TestSwarmJoinOther(t *testing.T) {
 	if lookups == 0 {
 		t.Fatalf("after 12 hours: no lookup for the blockchain")
 	}
-	*out = nil
 
-	// A second blockchain is requested and left: the first one stays joined.
+	// A file is downloaded for a second blockchain and deleted before a Join is due: no Leave is sent for it, and the first swarm stays joined.
 	other, _, _ := ed25519.GenerateKey(rand.Reader)
-	if err := backend.SwarmJoin(other); err != nil {
-		t.Fatal(err)
+	hashOther := testSwarmDownloaded(t, backend, other)
+	if status, err := backend.UserWarehouse.DeleteFile(hashOther); status != warehouse.StatusOK {
+		t.Fatalf("deleting the file of the second blockchain: status %d: %v", status, err)
 	}
-	if sent := backend.SwarmLeave(other); sent != 0 || len(*out) != 0 {
-		t.Fatalf("Leave for a swarm that no Join was sent for: %d sent", sent)
-	}
-	if sent := backend.SwarmLeave(backend.peerPublicKey); sent != 0 || len(*out) != 0 {
-		t.Fatalf("SwarmLeave for the own blockchain: %d sent", sent)
+	backend.swarmsDue(start.Add(12*time.Hour + time.Minute))
+	if len(*out) != 0 || testSwarmJoined(backend, key) == nil {
+		t.Fatalf("file of a second blockchain deleted: %d messages sent, or the first swarm is left", len(*out))
 	}
 
-	// The Leave goes to the peers that a Join was sent to in the last 24 hours: those of both Joins.
-	if sent := backend.SwarmLeave(key); sent != 24 {
-		t.Fatalf("Leave: %d sent, expected 24", sent)
+	// The file is deleted: the Leave goes to the peers that a Join was sent to in the last 24 hours, which are those of both Joins.
+	if status, err := backend.UserWarehouse.DeleteFile(hash); status != warehouse.StatusOK {
+		t.Fatalf("deleting the file: status %d: %v", status, err)
 	}
+	backend.swarmsDue(start.Add(12*time.Hour + 2*time.Minute))
 	testSwarmSent(t, "Leave", out, protocol.SwarmControlLeave, key, sorted[:24]...)
 	if testSwarmJoined(backend, key) != nil {
 		t.Fatalf("the swarm is joined after the Leave")
@@ -782,11 +765,10 @@ func TestSwarmJoinOther(t *testing.T) {
 	}
 }
 
-// TestSwarmJoinCache checks the swarm of a blockchain that the blockchain cache stores blocks of: it is joined on request of the client, whatever reason the blocks are kept for.
+// TestSwarmJoinCache checks the swarm of a blockchain that the blockchain cache stores blocks of: it is joined for a file that was downloaded for the blockchain, whatever reason the blocks are kept for.
 // The blockchain record states the version and the count of the blocks stored, with COMPLETE_BLOCKS if they are the blocks 0 to count-1.
 func TestSwarmJoinCache(t *testing.T) {
 	backend, _, _ := testKeywordAnnounceBackend(t, 5)
-	backend.swarms.wake = make(chan struct{}, 1)
 	out := testSwarmCollect(t, backend)
 	cache := testBlockchainCache(t, backend)
 	peers := testSwarmSorted(backend, backend.peerPublicKey)
@@ -821,9 +803,20 @@ func TestSwarmJoinCache(t *testing.T) {
 		}
 	}
 
+	// leave deletes the file and fails the test unless the swarm of the blockchain is left then, with one Leave to each peer.
+	leave := func(name string, hash []byte, blockchainPublicKey ed25519.PublicKey, now time.Time) {
+		t.Helper()
+
+		if status, err := backend.UserWarehouse.DeleteFile(hash); status != warehouse.StatusOK {
+			t.Fatalf("%s: deleting the file: status %d: %v", name, status, err)
+		}
+		backend.swarmsDue(now)
+		testSwarmSent(t, name, out, protocol.SwarmControlLeave, blockchainPublicKey, peers...)
+	}
+
 	start := time.Now()
 
-	// Without a request of the client the swarm is not joined: without a reason, and with reasons of both kinds.
+	// Without a file that was downloaded for the blockchain the swarm is not joined: without a reason, and with reasons of both kinds.
 	backend.swarmsDue(start)
 	testSwarmSent(t, "no reason", out, protocol.SwarmControlJoin, ownerKey)
 
@@ -837,45 +830,34 @@ func TestSwarmJoinCache(t *testing.T) {
 	backend.swarmsDue(start)
 	testSwarmSent(t, "reasons set", out, protocol.SwarmControlJoin, ownerKey)
 
-	// The client requests the swarm and leaves it.
-	if err := backend.SwarmJoin(ownerKey); err != nil {
-		t.Fatal(err)
-	}
+	// A file is downloaded for the blockchain, and is deleted.
+	hash := testSwarmDownloaded(t, backend, ownerKey)
 	backend.swarmsDue(start)
-	joins("requested", start)
+	joins("file downloaded", start)
 
 	backend.swarmsDue(start.Add(time.Minute))
 	if len(*out) != 0 || testSwarmJoined(backend, ownerKey) == nil {
-		t.Fatalf("requested: %d messages sent a minute after the Join", len(*out))
+		t.Fatalf("file downloaded: %d messages sent a minute after the Join", len(*out))
 	}
 
-	if sent := backend.SwarmLeave(ownerKey); sent != 5 {
-		t.Fatalf("left: %d Leaves sent, expected 5", sent)
-	}
-	testSwarmSent(t, "left", out, protocol.SwarmControlLeave, ownerKey, peers...)
+	leave("file deleted", hash, ownerKey, start.Add(5*time.Minute))
 
 	backend.swarmsDue(start.Add(6 * time.Minute))
 	if len(*out) != 0 || testSwarmJoined(backend, ownerKey) != nil {
-		t.Fatalf("left: %d messages sent after the Leave", len(*out))
+		t.Fatalf("file deleted: %d messages sent after the Leave", len(*out))
 	}
 
-	// The client requests and leaves the swarm of the blockchain whose copy has no block: the record states the version 0 and the count 0.
-	// The client requests and leaves the swarm of the blockchain whose copy has no block, with the setting on: the Leave is sent.
-	if err := backend.SwarmJoin(emptyKey); err != nil {
-		t.Fatal(err)
-	}
+	// A file is downloaded for the blockchain whose copy has no block, and is deleted: the record states the version 0 and the count 0.
+	hash = testSwarmDownloaded(t, backend, emptyKey)
 	backend.swarmsDue(start.Add(7 * time.Minute))
 	for _, message := range testSwarmSent(t, "copy without a block", out, protocol.SwarmControlJoin, emptyKey, peers...) {
 		if record := message.msg.Record; record.Version != 0 || record.Count != 0 || record.Flags != 0 {
 			t.Fatalf("copy without a block: record with the version %d, the count %d and the flags %#x", record.Version, record.Count, record.Flags)
 		}
 	}
-	if sent := backend.SwarmLeave(emptyKey); sent != 5 {
-		t.Fatalf("copy without a block: %d Leaves sent, expected 5", sent)
-	}
-	testSwarmSent(t, "copy without a block, left", out, protocol.SwarmControlLeave, emptyKey, peers...)
+	leave("copy without a block, file deleted", hash, emptyKey, start.Add(7*time.Minute+30*time.Second))
 
-	// The client requests the swarm of a blockchain of which the blocks 0 and 2 are stored: the record states the count 2, without COMPLETE_BLOCKS.
+	// A file is downloaded for a blockchain of which the blocks 0 and 2 are stored: the record states the count 2, without COMPLETE_BLOCKS.
 	gapKey, gapPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
 	chainGap := testBlockchain(t, gapPrivateKey, 3)
 	headerGap := blockchain.NewBlockchainHeader(gapKey, 0)
@@ -889,22 +871,17 @@ func TestSwarmJoinCache(t *testing.T) {
 		}
 	}
 
-	if err := backend.SwarmJoin(gapKey); err != nil {
-		t.Fatal(err)
-	}
+	hash = testSwarmDownloaded(t, backend, gapKey)
 	backend.swarmsDue(start.Add(8 * time.Minute))
 	for _, message := range testSwarmSent(t, "blocks with a gap", out, protocol.SwarmControlJoin, gapKey, peers...) {
 		if record := message.msg.Record; record.Version != 0 || record.Count != 2 || record.Flags != 0 {
 			t.Fatalf("blocks with a gap: record with the version %d, the count %d and the flags %#x", record.Version, record.Count, record.Flags)
 		}
 	}
-	if sent := backend.SwarmLeave(gapKey); sent != 5 {
-		t.Fatalf("blocks with a gap: %d Leaves sent, expected 5", sent)
-	}
-	testSwarmSent(t, "blocks with a gap, left", out, protocol.SwarmControlLeave, gapKey, peers...)
+	leave("blocks with a gap, file deleted", hash, gapKey, start.Add(9*time.Minute))
 }
 
-// TestSwarmsDueOwn checks that the swarm of the own blockchain stays joined when the Joins and Leaves that are due are sent: it is joined without a request of the client.
+// TestSwarmsDueOwn checks that the swarm of the own blockchain stays joined when the Joins and Leaves that are due are sent.
 func TestSwarmsDueOwn(t *testing.T) {
 	backend, _ := testAnnounceBackend(t, 2, 5)
 	out := testSwarmCollect(t, backend)
@@ -926,7 +903,6 @@ func TestSwarmJoinOtherLive(t *testing.T) {
 
 	backendA, networkA := testBackendLive(t, 0)
 	backendA.initKademlia()
-	backendA.swarms.wake = make(chan struct{}, 1)
 	key, _, _ := ed25519.GenerateKey(rand.Reader)
 
 	received := make(chan *protocol.MessageSwarm, 10)
@@ -955,13 +931,9 @@ func TestSwarmJoinOtherLive(t *testing.T) {
 		return msg
 	}
 
+	// A file is downloaded for the blockchain.
 	now := time.Now()
-	if err := backendA.SwarmJoin(key); err != nil {
-		t.Fatal(err)
-	}
-	if !backendA.swarmsWait(5 * time.Second) {
-		t.Fatalf("SwarmJoin did not end the wait for the next check")
-	}
+	hash := testSwarmDownloaded(t, backendA, key)
 	backendA.swarmsDue(now)
 
 	for n := 0; n < 2; n++ {
@@ -974,9 +946,12 @@ func TestSwarmJoinOtherLive(t *testing.T) {
 		}
 	}
 
-	if sent := backendA.SwarmLeave(key); sent != 2 {
-		t.Fatalf("Leave: %d sent, expected 2", sent)
+	// The file is deleted.
+	if status, err := backendA.UserWarehouse.DeleteFile(hash); status != warehouse.StatusOK {
+		t.Fatalf("deleting the file: status %d: %v", status, err)
 	}
+	backendA.swarmsDue(now.Add(time.Minute))
+
 	for n := 0; n < 2; n++ {
 		if msg := receive("Leave"); msg.Control != protocol.SwarmControlLeave || !msg.BlockchainPublicKey.Equal(key) {
 			t.Fatalf("Leave received with control %d for blockchain %x", msg.Control, msg.BlockchainPublicKey)
@@ -991,16 +966,14 @@ func TestSwarmJoinSecondPath(t *testing.T) {
 
 	for _, test := range []string{"own blockchain", "other blockchain"} {
 		backend, _ := testAnnounceBackend(t, 2, 25)
-		backend.swarms.wake = make(chan struct{}, 1)
 		out := testSwarmCollect(t, backend)
 		now := time.Now()
 
+		// The other blockchain is one that a file was downloaded for.
 		key := backend.peerPublicKey
 		if test == "other blockchain" {
 			key = other
-			if err := backend.SwarmJoin(key); err != nil {
-				t.Fatal(err)
-			}
+			testSwarmDownloaded(t, backend, key)
 		}
 
 		expected, trust := testSecondPath(t, backend, key)
@@ -1076,7 +1049,6 @@ func TestSwarmClosest(t *testing.T) {
 // The swarm is left once the blockchain is no longer kept as asked for, or no block of it is stored.
 func TestSwarmJoinRequested(t *testing.T) {
 	backend, _, _ := testKeywordAnnounceBackend(t, 5)
-	backend.swarms.wake = make(chan struct{}, 1)
 	out := testSwarmCollect(t, backend)
 	cache := testBlockchainCache(t, backend)
 	backend.Config.CacheRequested = true
@@ -1126,17 +1098,9 @@ func TestSwarmJoinRequested(t *testing.T) {
 	backend.swarmsDue(start.Add(time.Minute))
 	joins("owner in the peer list", start.Add(time.Minute), ownerKey)
 
-	// The client requests the swarm as well and leaves it: the swarm stays joined for the blockchain that the user asked for.
-	if err := backend.SwarmJoin(ownerKey); err != nil {
-		t.Fatal(err)
-	}
-	backend.swarmsDue(start.Add(2 * time.Minute))
-	if sent := backend.SwarmLeave(ownerKey); sent != 0 || len(*out) != 0 || testSwarmJoined(backend, ownerKey) == nil {
-		t.Fatalf("left by the client: %d Leaves sent, %d messages", sent, len(*out))
-	}
 	backend.swarmsDue(start.Add(3 * time.Minute))
 	if len(*out) != 0 || testSwarmJoined(backend, ownerKey) == nil {
-		t.Fatalf("after the client left: %d messages sent", len(*out))
+		t.Fatalf("a minute later: %d messages sent", len(*out))
 	}
 
 	// A file is downloaded for the blockchain, from a peer that is in the peer list and not in the routing table: the Join is sent to that peer.
