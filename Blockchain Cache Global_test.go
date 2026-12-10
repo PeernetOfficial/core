@@ -1487,7 +1487,7 @@ func TestBlockchainCacheStoreBlock(t *testing.T) {
 	testBlockchainAppend(t, owner, 3)
 
 	store("block of a higher version", testBlockRaw(t, owner, 2))
-	expect("block of a higher version", 1, 0, testRanges(2, 1)...)
+	expect("block of a higher version", 1, protocol.BlockchainFlagCompleteFiles, testRanges(2, 1)...)
 
 	if count := searchCount(); count != 0 {
 		t.Fatalf("block of a higher version: %d search results for the file of the version before", count)
@@ -1499,7 +1499,7 @@ func TestBlockchainCacheStoreBlock(t *testing.T) {
 	}
 
 	refuse("block of a lower version", blocks[3])
-	expect("block of a lower version", 1, 0, testRanges(2, 1)...)
+	expect("block of a lower version", 1, protocol.BlockchainFlagCompleteFiles, testRanges(2, 1)...)
 
 	// The reason has ended: the blocks are deleted.
 	cache.expire(time.Now().Add(2 * time.Hour))
@@ -1659,7 +1659,7 @@ func TestBlockchainCacheKeepBlocks(t *testing.T) {
 		}
 	})
 
-	if version, count, flags, found := backend.storedBlockchain(publicKey); !found || version != 0 || count != 1 || flags != 0 {
+	if version, count, flags, found := backend.storedBlockchain(publicKey); !found || version != 0 || count != 1 || flags != protocol.BlockchainFlagCompleteFiles {
 		t.Fatalf("single block stored: the peer reports found %t, version %d, count %d, flags %#x", found, version, count, flags)
 	}
 
@@ -1681,7 +1681,7 @@ func TestBlockchainCacheKeepBlocks(t *testing.T) {
 	if requested := sent(); !slices.Equal(requested, testRanges(0, single, single+1, height-single-1)) {
 		t.Fatalf("reason that asks for the copy: blocks %v requested, expected the blocks before and after block %d", requested, single)
 	}
-	if version, count, flags, found := backend.storedBlockchain(publicKey); !found || version != 0 || count != height || flags != protocol.BlockchainFlagCompleteBlocks {
+	if version, count, flags, found := backend.storedBlockchain(publicKey); !found || version != 0 || count != height || flags != protocol.BlockchainFlagCompleteBlocks|protocol.BlockchainFlagCompleteFiles {
 		t.Fatalf("copy: the peer reports found %t, version %d, count %d, flags %#x", found, version, count, flags)
 	}
 
@@ -2182,7 +2182,7 @@ func TestBlockchainCacheFile(t *testing.T) {
 		t.Helper()
 
 		hash = testSwarmDownloaded(t, backend)
-		if err := backend.FileDownload(blockchainPublicKey, hash, 1000, nil, 1, nil); err != nil {
+		if err := backend.FileDownload(testDownloadRecord(blockchainPublicKey, hash, 1000), testDownloadVersion, testDownloadBlock, nil, 1, nil); err != nil {
 			t.Fatalf("download of a file that is stored: %v", err)
 		}
 
@@ -2243,7 +2243,7 @@ func TestBlockchainCacheFile(t *testing.T) {
 	}
 
 	senderKey, _, _ := ed25519.GenerateKey(rand.Reader)
-	fragment := &fileDownload{backend: backend, blockchainPublicKey: ownerKey, hash: hash2}
+	fragment := &fileDownload{backend: backend, blockchainPublicKey: ownerKey, fileID: testDownloadID(ownerKey, hash2), version: testDownloadVersion, blockNumber: testDownloadBlock, hash: hash2}
 	if err := fragment.join(&fileSource{peer: &PeerInfo{Backend: backend, PublicKey: senderKey}}); err != nil {
 		t.Fatalf("further fragment: %v", err)
 	}
@@ -2254,7 +2254,7 @@ func TestBlockchainCacheFile(t *testing.T) {
 	// The reason is not stored, and the file is downloaded for the blockchain again: the reason is set with the call, for the file that is stored.
 	if err := cache.Store.WriteReasons(ownerKey, map[uint8]blockchain.MultiReason{cacheReasonMet: {Since: start, Last: start}}); err != nil {
 		t.Fatal(err)
-	} else if err = backend.FileDownload(ownerKey, hash2, 1000, nil, 1, nil); err != nil {
+	} else if err = backend.FileDownload(testDownloadRecord(ownerKey, hash2, 1000), testDownloadVersion, testDownloadBlock, nil, 1, nil); err != nil {
 		t.Fatalf("second download of the file: %v", err)
 	}
 	expect("downloaded again", ownerKey, 3, cacheReasonMet, cacheReasonFile)

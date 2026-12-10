@@ -8,7 +8,7 @@ Download of a file from several peers in fragments (whitepaper § Blockchain, Ha
 The peers are those that store data of the blockchain of the file record, found by a lookup for the blockchain, and the peers that the caller names. Each one is asked which byte ranges of the file it stores.
 The hash tree of the file is requested first, then the last fragment of the file: its check includes its size, so a last fragment that is valid proves the file size of the file record.
 The other fragments are then requested from several peers at the same time. Each fragment is checked against the hash tree when it is written to the warehouse, and is served to other peers from then on:
-the blockchain is stored for the file once a fragment is stored, and its swarm is joined while the warehouse stores data of the file.
+the file record is stored for the file once a fragment is stored, and the swarm of its blockchain is joined while the warehouse stores data of the file.
 */
 
 package core
@@ -21,7 +21,9 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"uuid"
 
+	"github.com/PeernetOfficial/core/blockchain"
 	"github.com/PeernetOfficial/core/hashtree"
 	"github.com/PeernetOfficial/core/protocol"
 	"github.com/PeernetOfficial/core/warehouse"
@@ -112,6 +114,9 @@ type fileTransferEnd struct {
 type fileDownload struct {
 	backend             *Backend
 	blockchainPublicKey ed25519.PublicKey
+	fileID              uuid.UUID // File ID of the file record.
+	version             uint64    // Version of the blockchain that the block of the file record is of.
+	blockNumber         uint64    // Number of the block that holds the file record.
 	hash                []byte
 	fileSize            uint64
 	total               uint64        // Count of fragments of the file.
@@ -127,7 +132,8 @@ type fileDownload struct {
 	missing    uint64  // Count of fragments that the warehouse does not store.
 }
 
-// FileDownload downloads a file into the warehouse, from several peers at the same time. The hash and the size of the file are those of its file record, and the blockchain is the one of the file record.
+// FileDownload downloads the file of a file record into the warehouse, from several peers at the same time. The file record is one that FindFile returned,
+// with the version of the blockchain and the number of the block that holds it: the hash and the size of the file are those of the file record, and the blockchain is the one of its owner.
 // It returns nil once the warehouse stores the file whole. The fragments that the warehouse stores of the file are kept: a download that ended before the file was whole is continued by a further call.
 // The file is requested from the peers that a lookup for the blockchain reports, see FindBlockchain, and from the peers given, which may be none: they are asked first, without the wait for the lookup.
 // A peer that the lookup reports and that is not in the peer list is looked up first, see FindNode. Each peer is asked which byte ranges of the file it stores, and takes part once it answers that it stores some.
@@ -140,10 +146,10 @@ type fileDownload struct {
 // A peer that sends a node or a fragment that is not valid, or whose transfer ends without data that was stored, is not requested again by this call.
 // A peer whose transfer ends after data of it was stored is requested again after the other peers.
 //
-// A fragment that is stored is reported and served to other peers. With the first fragment that is stored, the blockchain is stored as one that the file was downloaded for,
-// see warehouse.AddBlockchain, and a call for a file that the warehouse stores data of stores it as well: a file may be downloaded for several blockchains.
+// A fragment that is stored is reported and served to other peers. With the first fragment that is stored, the file record is stored as one that the file was downloaded for,
+// see warehouse.AddRecord, and a call for a file that the warehouse stores data of stores it as well: a file may be downloaded for several file records, of one blockchain or of several.
 // The swarm of the blockchain is joined while the warehouse stores data of the file, also after a start, and is left once no file that was downloaded for the blockchain is left, see swarmsDue.
-// Each peer that sent a fragment that is stored is a participant that the Join is sent to. No blockchain is stored for a file of the own blockchain, whose swarm is joined once it has a block.
+// Each peer that sent a fragment that is stored is a participant that the Join is sent to. No file record is stored for a file of the own blockchain, whose swarm is joined once it has a block.
 // The blocks that the blockchain cache stores of the blockchain are kept while the warehouse stores a file that was downloaded for it, see BlockchainCache.downloaded:
 // among them the blocks that FindFile requested to find the file record.
 //
@@ -151,7 +157,9 @@ type fileDownload struct {
 // and ErrFileDownloadIncomplete if the file size is proven and no peer is left for a fragment that is missing. What the warehouse stores of the file with another file size is deleted, see warehouse.DeleteFragments,
 // unless it is the whole file or includes its last fragment: that size is proven, and ErrFileDownloadSize is returned. One download of a file runs at a time: a second call returns ErrFileDownloadRunning.
 // The progress is read from the warehouse, see warehouse.StoredRanges.
-func (backend *Backend) FileDownload(blockchainPublicKey ed25519.PublicKey, hash []byte, fileSize uint64, peers []*PeerInfo, transfers int, stop <-chan struct{}) (err error) {
+func (backend *Backend) FileDownload(file blockchain.BlockRecordFile, version, blockNumber uint64, peers []*PeerInfo, transfers int, stop <-chan struct{}) (err error) {
+	blockchainPublicKey, hash, fileSize := file.OwnerPublicKey, file.Hash, file.Size
+
 	if backend.UserWarehouse == nil {
 		return errors.New("file download: no warehouse")
 	} else if _, err = warehouse.ValidateHash(hash); err != nil {
@@ -167,7 +175,7 @@ func (backend *Backend) FileDownload(blockchainPublicKey ed25519.PublicKey, hash
 	}
 	defer backend.downloads.end(hash)
 
-	download := &fileDownload{backend: backend, blockchainPublicKey: blockchainPublicKey, hash: hash, fileSize: fileSize, total: hashtree.Fragments(fileSize), cancel: make(chan struct{})}
+	download := &fileDownload{backend: backend, blockchainPublicKey: blockchainPublicKey, fileID: file.ID, version: version, blockNumber: blockNumber, hash: hash, fileSize: fileSize, total: hashtree.Fragments(fileSize), cancel: make(chan struct{})}
 
 	if whole, err := download.prepare(); whole || err != nil {
 		return err
@@ -212,7 +220,7 @@ func (download *fileDownload) prepare() (whole bool, err error) {
 		return true, download.join(nil)
 	}
 
-	// The blockchain is stored for a file that fragments are stored of.
+	// The file record is stored for a file that fragments are stored of.
 	if err = download.join(nil); err != nil {
 		return false, err
 	}
@@ -620,16 +628,16 @@ func (download *fileDownload) transferFragments(end *fileTransferEnd) {
 	}
 }
 
-// join stores the blockchain of the file record as one that the file was downloaded for, see warehouse.AddBlockchain, if the warehouse stores data of the file. The swarm of the blockchain is joined for it, see swarmsDue.
-// The source is the peer that sent a fragment that is stored, if there is one: it is a participant that the Join is sent to. Whether a Join is due is checked at once for a blockchain or a participant that is new.
-// The blockchain cache keeps the blocks that it stores of the blockchain, see BlockchainCache.downloaded: that is set with a blockchain that is new for the file, and with each call for a file that the warehouse stores data of.
-// No blockchain is stored for a file of the own blockchain, whose swarm is joined once it has a block, and for a file whose data was deleted since.
+// join stores the file record as one that the file was downloaded for, see warehouse.AddRecord, if the warehouse stores data of the file. The swarm of its blockchain is joined for it, see swarmsDue.
+// The source is the peer that sent a fragment that is stored, if there is one: it is a participant that the Join is sent to. Whether a Join is due is checked at once for a file record or a participant that is new.
+// The blockchain cache keeps the blocks that it stores of the blockchain, see BlockchainCache.downloaded: that is set with a file record that is new for the file, and with each call for a file that the warehouse stores data of.
+// No file record is stored for a file of the own blockchain, whose swarm is joined once it has a block, and for a file whose data was deleted since.
 func (download *fileDownload) join(source *fileSource) (err error) {
 	if download.blockchainPublicKey.Equal(download.backend.peerPublicKey) {
 		return nil
 	}
 
-	added, status, err := download.backend.UserWarehouse.AddBlockchain(download.hash, download.blockchainPublicKey)
+	added, status, err := download.backend.UserWarehouse.AddRecord(download.hash, warehouse.FileRecord{Blockchain: download.blockchainPublicKey, FileID: download.fileID, Version: download.version, Block: download.blockNumber})
 	if status == warehouse.StatusFileNotFound {
 		return nil
 	} else if status != warehouse.StatusOK {

@@ -459,3 +459,177 @@ func TestRebuildRecords(t *testing.T) {
 	records[4].Data = filesRaw[0].Data
 	expect("a file record replaced", 3, 0, 3, 4, 5)
 }
+
+// TestReplaceFiles checks that ReplaceFiles replaces a file record where it is: it stays in its block, at its place among the records of the block, with its date,
+// and each other record stays as it is. The blockchain gets one new version. A file whose File ID the blockchain does not have is added in a new block.
+func TestReplaceFiles(t *testing.T) {
+	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	chain := testChain(t, privateKey, 1, 10)
+
+	// Block 1 holds file 0, block 2 the files 1 and 2 with a profile record between them, block 3 file 3. Each record has a date of its own, in the past.
+	files := []BlockRecordFile{
+		testFileRecord(TagFromText(TagName, "a.txt")),
+		testFileRecord(TagFromText(TagName, "b.txt"), TagFromText(TagFolder, "documents")),
+		testFileRecord(TagFromText(TagName, "c.txt")),
+		testFileRecord(TagFromText(TagName, "d.txt")),
+	}
+	for n := range files {
+		files[n].ID = uuid.NewV7()
+	}
+
+	filesRaw, err := encodeBlockRecordFiles(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profileRaw, err := encodeBlockRecordProfile([]BlockRecordProfile{ProfileFieldFromText(ProfileName, "Name")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	blocks := [][]BlockRecordRaw{{filesRaw[0]}, {filesRaw[1], profileRaw[0], filesRaw[2]}, {filesRaw[3]}}
+	for _, records := range blocks {
+		for n := range records {
+			records[n].Date = time.Unix(1700000000+int64(mathrand.Intn(100000000)), 0)
+		}
+		if _, _, status := chain.Append(records); status != StatusOK {
+			t.Fatalf("appending a block: status %d", status)
+		}
+	}
+
+	// records returns the records of the block.
+	records := func(number uint64) []BlockRecordRaw {
+		t.Helper()
+
+		block, err := decodeBlock(testChainBlock(t, chain, number), chain.publicKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return block.RecordsRaw
+	}
+
+	// expect checks the header of the blockchain, and the records of the blocks 1 to 3 against the ones that were appended: those that changed are given by block and index, with the file record expected.
+	type change struct {
+		block, index int
+		file         BlockRecordFile
+	}
+
+	expect := func(name string, height, version uint64, changes ...change) {
+		t.Helper()
+
+		if _, chainHeight, chainVersion := chain.Header(); chainHeight != height || chainVersion != version {
+			t.Fatalf("%s: height %d and version %d, expected %d and %d", name, chainHeight, chainVersion, height, version)
+		}
+
+		for blockN, appended := range blocks {
+			stored := records(uint64(blockN + 1))
+			if len(stored) != len(appended) {
+				t.Fatalf("%s: block %d has %d records, expected %d", name, blockN+1, len(stored), len(appended))
+			}
+
+		recordLoop:
+			for n := range appended {
+				if !stored[n].Date.Equal(appended[n].Date) {
+					t.Errorf("%s: record %d of block %d has the date %s, expected %s", name, n, blockN+1, stored[n].Date.UTC(), appended[n].Date.UTC())
+				}
+
+				for _, changed := range changes {
+					if changed.block == blockN+1 && changed.index == n {
+						decoded, err := decodeBlockRecordFiles(stored[n:n+1], chain.publicKey)
+						if err != nil {
+							t.Fatalf("%s: record %d of block %d: %v", name, n, blockN+1, err)
+						}
+						testFileRecordsEqual(t, decoded, []BlockRecordFile{changed.file})
+						continue recordLoop
+					}
+				}
+
+				if stored[n].Type != appended[n].Type || !bytes.Equal(stored[n].Data, appended[n].Data) {
+					t.Errorf("%s: record %d of block %d is not the record that was appended", name, n, blockN+1)
+				}
+			}
+		}
+	}
+
+	expect("as appended", 4, 0)
+
+	// File 1 gets another name, no folder and another hash. It is the first record of block 2.
+	renamed := testFileRecord(TagFromText(TagName, "renamed.txt"))
+	renamed.ID = files[1].ID
+
+	if height, version, status := chain.ReplaceFiles([]BlockRecordFile{renamed}); status != StatusOK || height != 4 || version != 1 {
+		t.Fatalf("replacing a file record: status %d, height %d, version %d", status, height, version)
+	}
+	expect("file record replaced", 4, 1, change{2, 0, renamed})
+
+	// The File IDs are in the order in which the files were added.
+	list, status := chain.ListFiles()
+	if status != StatusOK || len(list) != 4 {
+		t.Fatalf("file record replaced: %d files listed, status %d", len(list), status)
+	}
+	for n := range files {
+		if list[n].ID != files[n].ID {
+			t.Fatalf("file record replaced: file %d listed with the File ID %s, expected %s", n, list[n].ID, files[n].ID)
+		}
+	}
+
+	// The files 2 and 3 are replaced, in the blocks 2 and 3, together with a file that the blockchain does not have and a file without a File ID: those two are added in block 4.
+	renamed2, renamed3 := testFileRecord(TagFromText(TagName, "c2.txt")), testFileRecord(TagFromText(TagName, "d2.txt"))
+	renamed2.ID, renamed3.ID = files[2].ID, files[3].ID
+	added, addedNil := testFileRecord(TagFromText(TagName, "new.txt")), testFileRecord(TagFromText(TagName, "new2.txt"))
+	added.ID, addedNil.ID = uuid.NewV7(), uuid.Nil()
+
+	replace := []BlockRecordFile{added, renamed3, addedNil, renamed2}
+	if height, version, status := chain.ReplaceFiles(replace); status != StatusOK || height != 5 || version != 2 {
+		t.Fatalf("replacing and adding file records: status %d, height %d, version %d", status, height, version)
+	}
+	expect("file records replaced and added", 5, 2, change{2, 0, renamed}, change{2, 2, renamed2}, change{3, 0, renamed3})
+
+	if replace[2].ID == uuid.Nil() || replace[2].ID[6]>>4 != 7 || replace[0].ID != added.ID || replace[1].ID != files[3].ID || replace[3].ID != files[2].ID {
+		t.Fatalf("file records replaced and added: the File IDs of the files are %s, %s, %s, %s", replace[0].ID, replace[1].ID, replace[2].ID, replace[3].ID)
+	}
+	addedNil.ID = replace[2].ID
+
+	decoded, err := decodeBlockRecordFiles(records(4), chain.publicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testFileRecordsEqual(t, decoded, []BlockRecordFile{added, addedNil})
+
+	// No file: the blockchain stays as it is.
+	if height, version, status := chain.ReplaceFiles(nil); status != StatusOK || height != 5 || version != 2 {
+		t.Fatalf("replacing no file record: status %d, height %d, version %d", status, height, version)
+	}
+	expect("no file record replaced", 5, 2, change{2, 0, renamed}, change{2, 2, renamed2}, change{3, 0, renamed3})
+
+	// A file without a File ID replaces no file record, also not one that is stored without a File ID: it is added with a File ID of its own, and the version stays.
+	stored := testFileRecord(TagFromText(TagName, "no id.txt"))
+	stored.ID = uuid.Nil()
+	storedRaw, err := encodeBlockRecordFiles([]BlockRecordFile{stored})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, status := chain.Append(storedRaw); status != StatusOK {
+		t.Fatalf("appending a file record without a File ID: status %d", status)
+	}
+
+	noID := testFileRecord(TagFromText(TagName, "no id 2.txt"))
+	noID.ID = uuid.Nil()
+	replace = []BlockRecordFile{noID}
+
+	if height, version, status := chain.ReplaceFiles(replace); status != StatusOK || height != 7 || version != 2 || replace[0].ID == uuid.Nil() {
+		t.Fatalf("replacing a file without a File ID: status %d, height %d, version %d, File ID %s", status, height, version, replace[0].ID)
+	}
+	if block := records(5); len(block) != 1 || !bytes.Equal(block[0].Data, storedRaw[0].Data) {
+		t.Fatalf("replacing a file without a File ID: the file record that is stored without a File ID changed")
+	}
+	expect("file without a File ID", 7, 2, change{2, 0, renamed}, change{2, 2, renamed2}, change{3, 0, renamed3})
+
+	// The blockchain is read from its file again.
+	chain = testChainReopen(t, "opened again", chain)
+	expect("opened again", 7, 2, change{2, 0, renamed}, change{2, 2, renamed2}, change{3, 0, renamed3})
+}

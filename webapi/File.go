@@ -180,7 +180,7 @@ func (api *WebapiInstance) apiBlockchainFileList(w http.ResponseWriter, r *http.
 
 /*
 apiBlockchainFileDelete deletes files with the provided IDs. Other fields are ignored.
-It will automatically delete the file in the Warehouse if there are no other references.
+It will automatically delete the file in the Warehouse if no other file record of the blockchain names it, and if it was not downloaded for a file record of another blockchain.
 
 Request:    POST /blockchain/file/delete with JSON structure apiBlockAddFiles
 Response:   200 with JSON structure apiBlockchainBlockStatus
@@ -199,11 +199,11 @@ func (api *WebapiInstance) apiBlockchainFileDelete(w http.ResponseWriter, r *htt
 
 	newHeight, newVersion, deletedFiles, status := api.backend.UserBlockchain.DeleteFiles(deleteIDs)
 
-	// If successfully deleted from the blockchain, delete from the Warehouse in case there are no other references.
+	// If successfully deleted from the blockchain, delete from the Warehouse in case no file record names the file: none of the blockchain, and none that the file was downloaded for.
 	if status == blockchain.StatusOK {
 		for n := range deletedFiles {
-			if files, status := api.backend.UserBlockchain.FileExists(deletedFiles[n].Hash); status == blockchain.StatusOK && len(files) == 0 {
-				api.backend.UserWarehouse.DeleteFile(deletedFiles[n].Hash)
+			if _, statusDelete, err := api.backend.DeleteFileUnused(deletedFiles[n].Hash); statusDelete != warehouse.StatusOK && statusDelete != warehouse.StatusFileNotFound {
+				api.backend.LogError("blockchain.DeleteFiles", "deleting file %x from the warehouse: status %d error: %v", deletedFiles[n].Hash, statusDelete, err)
 			}
 		}
 	}

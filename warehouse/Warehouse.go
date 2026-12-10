@@ -26,12 +26,15 @@ type Warehouse struct {
 
 	fragmentsMutex sync.Mutex // Synchronizes the access to the fragments of files and to the hash trees that are received.
 
-	swarmMutex  sync.Mutex                                   // Synchronizes the access to the blockchains of the files. It is locked after the lock of the fragments.
-	swarmFiles  map[[hashSize]byte][][blockchainKeySize]byte // Blockchains that each file was downloaded for, by the hash of the file, see AddBlockchain.
-	swarmCounts map[[blockchainKeySize]byte]int              // Count of files that were downloaded for each blockchain.
+	swarmMutex       sync.Mutex                                              // Synchronizes the access to the ledger. It is locked after the lock of the fragments.
+	swarmFiles       map[[hashSize]byte]*swarmFile                           // The ledger: the files that were downloaded, by their hash, each with the file records that it was downloaded for, see AddRecord.
+	swarmBlockchains map[[blockchainKeySize]byte]map[[hashSize]byte]struct{} // The files of the ledger by the blockchain of their file records.
+	swarmRecords     map[[blockchainKeySize]byte]uint64                      // Count of file records of the ledger for each blockchain.
+	swarmLost        bool                                                    // Whether the file with the ledger was missing or not decoded at start, see LedgerLost.
 }
 
-// Init initializes the warehouse. It returns an error if the file with the blockchains of the files, see AddBlockchain, is not read.
+// Init initializes the warehouse. A warehouse whose file with the ledger, see AddRecord, is missing or not decoded starts with a ledger that lists no file, see LedgerLost.
+// It returns an error if the file is not read for another reason, and if a file that is not decoded is not kept under its other name.
 func Init(Directory string) (wh *Warehouse, err error) {
 	// The temp folder will always be a sub-folder named "_Temp"
 	wh = &Warehouse{Directory: Directory, Temp: filepath.Join(Directory, "_Temp")}

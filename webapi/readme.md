@@ -451,6 +451,7 @@ Just like with the add file function, the file must be already stored in the War
 The files are identified by their IDs. If an ID is not set, this function fails with HTTP 400. The size field is ignored; it will be automatically set to the file size identified by the hash (via the Warehouse).
 
 Note as this replaces the previous file record on the blockchain, all details (including special metadata fields) must be included.
+The file record is replaced where it is: it stays in its block and keeps its date, and the blockchain gets a new version. A file whose ID the blockchain does not have is added.
 
 ```
 Request:    POST /blockchain/file/update with JSON structure apiBlockAddFiles
@@ -955,7 +956,7 @@ The Warehouse stores the actual files that are shared by the user. The blockchai
 
 * Files are identified (and adressed) by their hash.
 * Before using `/blockchain/file/add`, you must store the file in the Warehouse using `/warehouse/create` or `/warehouse/create/path`. The blockchain add file function verifies if the file exists in the Warehouse and fails if it does not.
-* When deleting a file from the blockchain via `/blockchain/file/delete`, it will automatically delete the file from the warehouse if there are no other files on the blockchain referencing it.
+* When deleting a file from the blockchain via `/blockchain/file/delete`, it will automatically delete the file from the warehouse if there are no other files on the blockchain referencing it, and if the file was not downloaded for a file record of another blockchain.
 * Because files are addressed using their hash, they are automatically deduplicated. If the user shares the exact same file data under different file names, it is only stored once.
 
 Note: The Warehouse does NOT store files downloaded from other users. It strictly only stores files that the user choses to publish.

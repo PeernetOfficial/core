@@ -7,6 +7,7 @@ Author:     Peter Kleissner
 package core
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
@@ -107,13 +108,14 @@ func testFileIDTime(milliseconds uint64) (id uuid.UUID) {
 // testFileSource is a source of a search that stores blocks itself. It records the numbers of the blocks that are read from it.
 type testFileSource struct {
 	blockSource
-	reads []uint64
+	reads  []uint64
+	blocks [][]byte // The blocks that it delivers, by their number.
 }
 
 // testFileSourceNew returns a source that stores the blocks of the block ranges in the version, and all blocks without a block range.
 // It delivers the block of the number from blocks. One that is nil, and one above them, is a block that it stores and does not deliver.
 func testFileSourceNew(version uint64, blocks [][]byte, ranges ...protocol.BlockRange) (source *testFileSource) {
-	source = &testFileSource{blockSource: blockSource{version: version, stored: ranges}}
+	source = &testFileSource{blockSource: blockSource{version: version, stored: ranges}, blocks: blocks}
 	if len(ranges) == 0 {
 		source.stored = testRanges(0, uint64(len(blocks)))
 	}
@@ -131,7 +133,8 @@ func testFileSourceNew(version uint64, blocks [][]byte, ranges ...protocol.Block
 	return source
 }
 
-// testFileFind searches for the file record that the URI names in the blocks of the sources.
+// testFileFind searches for the file record that the URI names in the blocks of the sources. It fails the test unless a file record that is found is returned with the version and the number of a block
+// that holds it: a source of that version delivers the block.
 func testFileFind(t *testing.T, uri *URI, sources ...*testFileSource) (file blockchain.BlockRecordFile, folder bool, err error) {
 	t.Helper()
 
@@ -145,7 +148,32 @@ func testFileFind(t *testing.T, uri *URI, sources ...*testFileSource) (file bloc
 		list = append(list, &source.blockSource)
 	}
 
-	return (&Backend{}).fileFindSources(uri.PeerID, nil, list, target)
+	found, err := (&Backend{}).fileFindSources(uri.PeerID, nil, list, target)
+	file, version, blockNumber, folder := found.file, found.version, found.blockNumber, found.folder
+
+	if err == nil && !folder && !slices.ContainsFunc(sources, func(source *testFileSource) bool {
+		return source.version == version && blockNumber < uint64(len(source.blocks)) && testBlockHasFile(source.blocks[blockNumber], uri.PeerID, file.ID)
+	}) {
+		t.Fatalf("URI %s: the file record is returned with version %d and block %d, which no source delivers with it", uri, version, blockNumber)
+	} else if err != nil && blockNumber != 0 {
+		t.Fatalf("URI %s: no file record is returned, with the block %d", uri, blockNumber)
+	}
+
+	return file, folder, err
+}
+
+// testBlockHasFile returns whether the block is one of the blockchain and holds a file record with the File ID.
+func testBlockHasFile(raw []byte, publicKey ed25519.PublicKey, id uuid.UUID) bool {
+	if raw == nil {
+		return false
+	}
+
+	block, _, err := blockchain.DecodeBlockRaw(raw, publicKey)
+
+	return err == nil && slices.ContainsFunc(block.RecordsDecoded, func(record interface{}) bool {
+		file, ok := record.(blockchain.BlockRecordFile)
+		return ok && file.ID == id
+	})
 }
 
 // testNumbersRanges returns the block numbers, which are in ascending order, as block ranges that do not touch.
@@ -854,7 +882,7 @@ func TestFindFileStopped(t *testing.T) {
 		target, _ := newFileTarget(uri)
 		source := testFileSourceNew(0, blocks)
 
-		if _, _, err := (&Backend{}).fileFindSources(chain.publicKey, stop, []*blockSource{&source.blockSource}, target); err != ErrFindFileStopped || len(source.reads) != 0 {
+		if _, err := (&Backend{}).fileFindSources(chain.publicKey, stop, []*blockSource{&source.blockSource}, target); err != ErrFindFileStopped || len(source.reads) != 0 {
 			t.Fatalf("URI %s: %d blocks read: %v", uri, len(source.reads), err)
 		}
 	}
@@ -891,7 +919,7 @@ func TestFindFileStoppedRead(t *testing.T) {
 			return read(blockNumber)
 		}
 
-		if _, _, err := (&Backend{}).fileFindSources(chain.publicKey, stop, []*blockSource{&source.blockSource}, target); err != ErrFindFileStopped || len(source.reads) != 2 {
+		if _, err := (&Backend{}).fileFindSources(chain.publicKey, stop, []*blockSource{&source.blockSource}, target); err != ErrFindFileStopped || len(source.reads) != 2 {
 			t.Fatalf("URI %s: blocks read %v: %v", uri, source.reads, err)
 		}
 	}
@@ -961,9 +989,18 @@ func testFindConnect(backend *Backend, network *Network, other *Backend, network
 func testFindFile(t *testing.T, backend *Backend, uri *URI) (file blockchain.BlockRecordFile, folder bool, err error) {
 	t.Helper()
 
+	file, _, _, folder, err = testFindFileBlock(t, backend, uri)
+
+	return file, folder, err
+}
+
+// testFindFileBlock finds the file record that the URI names, with the version of the blockchain and the number of the block that holds it. It fails the test if the search does not return within 30 seconds.
+func testFindFileBlock(t *testing.T, backend *Backend, uri *URI) (file blockchain.BlockRecordFile, version, blockNumber uint64, folder bool, err error) {
+	t.Helper()
+
 	done := make(chan struct{})
 	go func() {
-		file, folder, err = backend.FindFile(uri, nil)
+		file, version, blockNumber, folder, err = backend.FindFile(uri, nil)
 		close(done)
 	}()
 
@@ -973,7 +1010,7 @@ func testFindFile(t *testing.T, backend *Backend, uri *URI) (file blockchain.Blo
 		t.Fatalf("URI %s: the search did not return", uri)
 	}
 
-	return file, folder, err
+	return file, version, blockNumber, folder, err
 }
 
 // TestFindFileOwn finds file records of the own blockchain, by File ID and by path. No packet is sent, also for a file record that the blockchain does not have.
@@ -997,6 +1034,13 @@ func TestFindFileOwn(t *testing.T) {
 	testFileBlock(t, backend.UserBlockchain, testFileRecord(ids[0], "Folder", "One.txt"))
 	testFileBlock(t, backend.UserBlockchain, testFileRecord(ids[1], "Folder/Sub", "Two.txt"), testFileRecord(ids[2], "", "Three.txt"))
 
+	// A file record in a further block is deleted: the blockchain is of version 1, with the blocks before as they were.
+	deleted := uuid.NewV7()
+	testFileBlock(t, backend.UserBlockchain, testFileRecord(deleted, "Folder", "Deleted.txt"))
+	if height, version, _, status := backend.UserBlockchain.DeleteFiles([]uuid.UUID{deleted}); status != blockchain.StatusOK || height != 3 || version != 1 {
+		t.Fatalf("deleting a file record: status %d, height %d, version %d", status, height, version)
+	}
+
 	cache := testBlockchainCache(t, backend)
 	backend.Config.CacheURI = true
 
@@ -1010,11 +1054,16 @@ func TestFindFileOwn(t *testing.T) {
 		{URI{Type: URIFileID, FileID: uuid.NewV7()}, -2}, {URI{Type: URIFileID, FileID: uuid.New()}, -2}, {URI{Type: URIPath, Path: "Folder/Three.txt"}, -2}, {URI{Type: URIPath, Path: "Sub/"}, -2},
 	} {
 		test.uri.PeerID = self
-		file, folder, err := testFindFile(t, backend, &test.uri)
+		file, version, blockNumber, folder, err := testFindFileBlock(t, backend, &test.uri)
 
 		switch {
 		case test.expected == -2 && err != ErrFindFileNotFound, test.expected == -1 && (err != nil || !folder), test.expected >= 0 && (err != nil || folder || file.ID != ids[test.expected] || !file.OwnerPublicKey.Equal(self)):
 			t.Fatalf("URI %s: found the File ID %s, folder %t, with %v", &test.uri, file.ID, folder, err)
+		}
+
+		// The file record of number 0 is in block 1, the two others are in block 2. Nothing is returned with a file record that is not found.
+		if _, _, ownVersion := backend.UserBlockchain.Header(); test.expected >= 0 && (version != ownVersion || blockNumber != uint64(1+(test.expected+1)/2)) || test.expected == -2 && blockNumber != 0 {
+			t.Fatalf("URI %s: version %d and block %d returned, expected %d", &test.uri, version, blockNumber, test.expected)
 		}
 	}
 
@@ -1024,13 +1073,13 @@ func TestFindFileOwn(t *testing.T) {
 	testCacheBlocks(t, "own blockchain", cache, backend, 0)
 
 	// A URI that names no file.
-	if _, _, err := backend.FindFile(&URI{PeerID: self, Type: URIPeer}, nil); err != ErrFindFileURI {
+	if _, _, _, _, err := backend.FindFile(&URI{PeerID: self, Type: URIPeer}, nil); err != ErrFindFileURI {
 		t.Fatalf("URI of a peer: %v", err)
 	}
-	if _, _, err := backend.FindFile(&URI{PeerID: self[:31], Type: URIFileID, FileID: ids[0]}, nil); err != ErrFindFileURI {
+	if _, _, _, _, err := backend.FindFile(&URI{PeerID: self[:31], Type: URIFileID, FileID: ids[0]}, nil); err != ErrFindFileURI {
 		t.Fatalf("URI with a Peer ID of 31 bytes: %v", err)
 	}
-	if _, _, err := backend.FindFile(nil, nil); err != ErrFindFileURI {
+	if _, _, _, _, err := backend.FindFile(nil, nil); err != ErrFindFileURI {
 		t.Fatalf("no URI: %v", err)
 	}
 }
@@ -1092,9 +1141,13 @@ func TestFindFilePeers(t *testing.T) {
 		return numbers
 	}
 
-	// Without a blockchain cache.
-	if file, folder, err := testFindFile(t, backend, uriID); err != nil || folder || file.ID != owner.ids[number] || !file.OwnerPublicKey.Equal(key) {
+	// Without a blockchain cache. The file record is returned with the version of the publisher and its block.
+	_, _, ownerVersion := owner.backend.UserBlockchain.Header()
+
+	if file, version, blockNumber, folder, err := testFindFileBlock(t, backend, uriID); err != nil || folder || file.ID != owner.ids[number] || !file.OwnerPublicKey.Equal(key) {
 		t.Fatalf("without a blockchain cache: found the File ID %s, folder %t: %v", file.ID, folder, err)
+	} else if version != ownerVersion || blockNumber != uint64(number+1) {
+		t.Fatalf("without a blockchain cache: version %d and block %d returned, expected %d and %d", version, blockNumber, ownerVersion, number+1)
 	}
 	announcements, _, swarms, requested := packets.reset()
 	if numbers := expectSingle("without a blockchain cache", requested); announcements == 0 || swarms != 1 || len(numbers) == 0 || len(numbers) > 8 || !slices.Contains(numbers, uint64(number+1)) {
@@ -1173,6 +1226,9 @@ func TestFindFilePeers(t *testing.T) {
 	pathNumber := number + 3
 	uriPath := &URI{PeerID: key, Type: URIPath, Path: fmt.Sprintf("files/FILE %d", pathNumber)}
 
+	if _, version, blockNumber, _, err := testFindFileBlock(t, backend, uriPath); err != nil || version != ownerVersion || blockNumber != uint64(pathNumber+1) {
+		t.Fatalf("path: version %d and block %d returned, expected %d and %d: %v", version, blockNumber, ownerVersion, pathNumber+1, err)
+	}
 	if file, folder, err := testFindFile(t, backend, uriPath); err != nil || folder || file.ID != owner.ids[pathNumber] {
 		t.Fatalf("path: found the File ID %s, folder %t: %v", file.ID, folder, err)
 	}
@@ -1211,6 +1267,9 @@ func TestFindFilePeers(t *testing.T) {
 	}
 
 	// A File ID of UUID version 4, in the last block: each block is read, and stored.
+	if _, version, blockNumber, _, err := testFindFileBlock(t, backend, &URI{PeerID: key, Type: URIFileID, FileID: owner.other}); err != nil || version != ownerVersion || blockNumber != uint64(len(owner.ids)+1) {
+		t.Fatalf("File ID of UUID version 4: version %d and block %d returned, expected %d and %d: %v", version, blockNumber, ownerVersion, len(owner.ids)+1, err)
+	}
 	if file, _, err := testFindFile(t, backend, &URI{PeerID: key, Type: URIFileID, FileID: owner.other}); err != nil || file.ID != owner.other {
 		t.Fatalf("File ID of version 4: found the File ID %s: %v", file.ID, err)
 	}
@@ -1373,7 +1432,8 @@ func TestFindFileAsk(t *testing.T) {
 	}
 }
 
-// TestFindFileReported checks that a peer that several peers report as storing the blockchain is asked once which blocks it stores.
+// TestFindFileReported checks that a peer that several peers report as storing the blockchain is asked once which blocks it stores,
+// and that the blockchain record of the owner of the blockchain is returned: the one with the latest time.
 func TestFindFileReported(t *testing.T) {
 	testRootPeers(t)
 
@@ -1388,23 +1448,76 @@ func TestFindFileReported(t *testing.T) {
 
 	// Each peer that the lookup asks reports the publisher twice: as the peer of the peer list, and as a peer with an address.
 	asked := 0
+	recordTime := time.Now().Add(-time.Hour)
 	backend.nodesDHT.SendRequest = func(request *dht.InformationRequest) {
 		for _, node := range request.Nodes {
 			asked++
 			request.QueueResult(&dht.NodeMessage{SenderID: node.ID, SenderInfo: node.Info, Storing: []*dht.Node{
-				{ID: key, Info: &BlockchainStoring{Peer: peer}},
-				{ID: key, Info: &BlockchainStoring{Peer: &PeerInfo{Backend: backend, PublicKey: key, isVirtual: true}}},
+				{ID: key, Info: &BlockchainStoring{Peer: peer, Version: 1, Count: 5, Time: recordTime.Add(time.Minute)}},
+				{ID: key, Info: &BlockchainStoring{Peer: &PeerInfo{Backend: backend, PublicKey: key, isVirtual: true}, Version: 2, Count: 6, Time: recordTime.Add(2 * time.Minute)}},
+				{ID: key, Info: &BlockchainStoring{Peer: peer, Version: 3, Count: 7, Time: recordTime}},
 			}})
 			request.Done()
 		}
 	}
 
-	sources, err := backend.fileFindPeers(key, nil)
-	if err != nil || len(sources) != 1 || sources[0].peer != peer || !slices.Equal(sources[0].stored, testRanges(0, 5)) {
-		t.Fatalf("%d sources: %v", len(sources), err)
+	sources, ownerRecord, reached, err := backend.fileFindPeers(key, nil)
+	if err != nil || !reached || len(sources) != 1 || sources[0].peer != peer || !slices.Equal(sources[0].stored, testRanges(0, 5)) {
+		t.Fatalf("%d sources, a peer reached %t: %v", len(sources), reached, err)
+	}
+	if ownerRecord == nil || ownerRecord.Version != 2 || ownerRecord.Count != 6 {
+		t.Fatalf("blockchain record of the owner: %+v", ownerRecord)
+	}
+
+	// A blockchain whose owner is not reported: the peers report the publisher as a peer that stores it.
+	if _, ownerRecord, reached, err := backend.fileFindPeers(other.peerPublicKey, nil); err != nil || ownerRecord != nil || !reached {
+		t.Fatalf("blockchain whose owner is not reported: blockchain record %+v, a peer reached %t: %v", ownerRecord, reached, err)
+	}
+	packets.reset()
+	asked = 0
+
+	if _, _, _, err := backend.fileFindPeers(key, nil); err != nil {
+		t.Fatal(err)
 	}
 	if _, _, swarms, _ := packets.reset(); asked != 2 || swarms != 1 {
 		t.Fatalf("%d peers asked by the lookup, %d Swarm messages sent", asked, swarms)
+	}
+
+	// The peers that the lookup asks do not answer: no peer is reached.
+	asked = 0
+	answering := ed25519.PublicKey(nil)
+	backend.nodesDHT.SendRequest = func(request *dht.InformationRequest) {
+		for _, node := range request.Nodes {
+			asked++
+			if bytes.Equal(node.ID, answering) {
+				request.QueueResult(&dht.NodeMessage{SenderID: node.ID, SenderInfo: node.Info})
+			}
+			request.Done()
+		}
+	}
+
+	if sources, ownerRecord, reached, err := backend.fileFindPeers(key, nil); err != nil || reached || len(sources) != 0 || ownerRecord != nil || asked != 2 {
+		t.Fatalf("no peer answers: %d peers asked, a peer reached %t, %d sources: %v", asked, reached, len(sources), err)
+	}
+
+	// One peer answers, on the first path of the lookup: a peer is reached.
+	answering = other.peerPublicKey
+	if _, _, reached, err := backend.fileFindPeers(key, nil); err != nil || !reached {
+		t.Fatalf("one peer answers: a peer reached %t: %v", reached, err)
+	}
+
+	// The peer that answers is the peer of the trust list, which is not in the routing table: it is reached on the second path of the lookup.
+	rootPeers[publicKey2Array(other.peerPublicKey)] = &rootPeer{publicKey: other.peerPublicKey, backend: backend}
+	backend.nodesDHT.RemoveNode(other.peerPublicKey)
+
+	if _, _, reached, err := backend.fileFindPeers(key, nil); err != nil || !reached {
+		t.Fatalf("the peer of the trust list answers: a peer reached %t: %v", reached, err)
+	}
+
+	// A peer without a peer to ask reaches none.
+	alone, _ := testFindBackend(t)
+	if sources, _, reached, err := alone.fileFindPeers(key, nil); err != nil || reached || len(sources) != 0 {
+		t.Fatalf("no peer to ask: a peer reached %t, %d sources: %v", reached, len(sources), err)
 	}
 }
 
@@ -1426,7 +1539,7 @@ func TestFindFileStop(t *testing.T) {
 	started := time.Now()
 
 	go func() {
-		_, _, err := backend.FindFile(&URI{PeerID: key, Type: URIFileID, FileID: owner.ids[0]}, stop)
+		_, _, _, _, err := backend.FindFile(&URI{PeerID: key, Type: URIFileID, FileID: owner.ids[0]}, stop)
 		result <- err
 	}()
 
@@ -1447,4 +1560,55 @@ func TestFindFileStop(t *testing.T) {
 		t.Fatalf("search did not return within 5 seconds after it was stopped")
 	}
 	t.Logf("search stopped after %s", time.Since(started).Round(time.Millisecond))
+}
+
+// TestFindFileReplaced checks that each file record of a blockchain is found by its File ID after one of them was replaced, which the update of a file is: in the same block, in the new version.
+func TestFindFileReplaced(t *testing.T) {
+	testRootPeers(t)
+
+	backend, _ := testFindBackend(t)
+	chain := backend.UserBlockchain
+	self := backend.peerPublicKey
+
+	// A block without a file record, then 12 blocks with one file record each. The File IDs are those that the blockchain sets.
+	testFileBlock(t, chain)
+
+	var files []blockchain.BlockRecordFile
+	for n := 0; n < 12; n++ {
+		file := testFileRecord(uuid.Nil(), "Files", fmt.Sprintf("file %d", n))
+		list := []blockchain.BlockRecordFile{file}
+		if _, _, status := chain.AddFiles(list); status != blockchain.StatusOK {
+			t.Fatalf("adding file %d: status %d", n, status)
+		}
+		files = append(files, list[0])
+
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// expect finds each file record by its File ID.
+	expect := func(name string, expectVersion uint64) {
+		t.Helper()
+
+		for n, file := range files {
+			found, version, blockNumber, _, err := testFindFileBlock(t, backend, &URI{PeerID: self, Type: URIFileID, FileID: file.ID})
+			if err != nil || found.ID != file.ID || version != expectVersion || blockNumber != uint64(n+1) {
+				t.Fatalf("%s: file %d found in block %d of version %d, expected block %d of version %d: %v", name, n, blockNumber, version, n+1, expectVersion, err)
+			} else if !slices.EqualFunc(found.Tags, file.Tags, func(a, b blockchain.BlockRecordFileTag) bool { return a.Type == b.Type && bytes.Equal(a.Data, b.Data) }) {
+				t.Fatalf("%s: file %d found with other tags", name, n)
+			}
+		}
+	}
+
+	expect("as added", 0)
+
+	// The first, a middle and the last file get another name, one after the other.
+	for round, n := range []int{0, 5, 11} {
+		files[n].Tags = []blockchain.BlockRecordFileTag{blockchain.TagFromText(blockchain.TagName, fmt.Sprintf("renamed %d", n)), blockchain.TagFromText(blockchain.TagFolder, "Files")}
+
+		if height, version, status := chain.ReplaceFiles([]blockchain.BlockRecordFile{files[n]}); status != blockchain.StatusOK || height != 13 || version != uint64(round+1) {
+			t.Fatalf("replacing file %d: status %d, height %d, version %d", n, status, height, version)
+		}
+
+		expect(fmt.Sprintf("file %d replaced", n), uint64(round+1))
+	}
 }

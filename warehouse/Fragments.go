@@ -318,6 +318,7 @@ func (wh *Warehouse) WriteFragment(hash []byte, fileSize, offset uint64, data []
 }
 
 // completeFragments moves a file whose fragments cover it to the files stored whole. Each fragment was checked when it was written, and the hash tree of the file is at its place.
+// The ledger lists the file as stored whole from then on. If the ledger is not written, StatusErrorWriteFile is returned: the file is stored whole.
 func (wh *Warehouse) completeFragments(hash []byte, pathData, pathRanges string) (status int, err error) {
 	pathFull, err := wh.createFilePath(hash)
 	if err != nil {
@@ -329,6 +330,10 @@ func (wh *Warehouse) completeFragments(hash []byte, pathData, pathRanges string)
 		return StatusErrorRenameTempFile, err
 	}
 	os.Remove(pathRanges)
+
+	if err = wh.swarmWhole(hash); err != nil {
+		return StatusErrorWriteFile, err
+	}
 
 	return StatusOK, nil
 }
@@ -531,7 +536,7 @@ func (wh *Warehouse) deleteFragments(hash []byte, hashA string) (status int, err
 	return StatusOK, nil
 }
 
-// DeleteFragments deletes the fragments of a file, and its hash tree and the blockchains that it was downloaded for if the file is not stored whole.
+// DeleteFragments deletes the fragments of a file, and its hash tree and the file records that it was downloaded for if the file is not stored whole.
 // It returns StatusFileNotFound if the warehouse stores no fragment of the file and received no node of its hash tree.
 func (wh *Warehouse) DeleteFragments(hash []byte) (status int, err error) {
 	hashA, err := ValidateHash(hash)

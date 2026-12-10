@@ -20,10 +20,13 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/PeernetOfficial/core/blockchain"
+	"github.com/PeernetOfficial/core/hashtree"
 	"github.com/PeernetOfficial/core/pdt"
 	"github.com/PeernetOfficial/core/protocol"
+	"github.com/PeernetOfficial/core/warehouse"
 )
 
 // testBackendLive returns a backend with one network on the loopback address. It receives and processes packets until the test ends.
@@ -919,4 +922,155 @@ func TestBlockDownloadEnd(t *testing.T) {
 		server.watch.expectTerminate(t, test.name, test.terminate, transfer)
 		testTransferEnded(t, test.name, transfer, test.reason)
 	}
+}
+
+// TestStoredFiles checks COMPLETE_FILES in what a peer reports of a blockchain that the blockchain cache stores blocks of: it is set if the warehouse stores, whole, the file of every file record in the blocks stored.
+// A file counts through its file record in the ledger of the warehouse, with the version and the block of the file record: a file that the warehouse stores and that was not downloaded for the file record does not.
+// Blocks without a file record have every file stored.
+func TestStoredFiles(t *testing.T) {
+	owner, _ := testFindBackend(t)
+	backend, _ := testFindBackend(t)
+	key := owner.peerPublicKey
+
+	cache := testBlockchainCache(t, backend)
+	backend.Config.CacheURI = true
+
+	wh, err := warehouse.Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// File 1 and file 2 are stored whole. File 3 is one of three fragments, of which none is stored at first.
+	create := func(size int) (hash []byte) {
+		data := make([]byte, size)
+		rand.Read(data)
+
+		hash, status, err := wh.CreateFile(bytes.NewReader(data))
+		if status != warehouse.StatusOK {
+			t.Fatalf("creating a file: status %d: %v", status, err)
+		}
+		return hash
+	}
+
+	hash1, hash2 := create(1000), create(2000)
+	data3 := make([]byte, 2*hashtree.FragmentSize+5000)
+	rand.Read(data3)
+	hash3, _ := testHashTree(t, data3)
+
+	// The blockchain: block 0 and block 3 without a file record, block 1 with the file record A of file 1, block 2 with the file records B of file 2 and C of file 3, and block 4 with the file record D of file 1.
+	idA, idB, idC, idD := uuid.NewV7(), uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
+
+	record := func(id uuid.UUID, hash []byte, size uint64) (file blockchain.BlockRecordFile) {
+		file = testFileRecord(id, "Folder", id.String())
+		file.Hash, file.Size = hash, size
+		return file
+	}
+
+	testFileBlock(t, owner.UserBlockchain)
+	testFileBlock(t, owner.UserBlockchain, record(idA, hash1, 1000))
+	testFileBlock(t, owner.UserBlockchain, record(idB, hash2, 2000), record(idC, hash3, uint64(len(data3))))
+	testFileBlock(t, owner.UserBlockchain)
+	testFileBlock(t, owner.UserBlockchain, record(idD, hash1, 1000))
+
+	store := func(number uint64) {
+		t.Helper()
+
+		if err := cache.storeBlock(key, testBlockRaw(t, owner, number), cacheReasonURI); err != nil {
+			t.Fatalf("storing block %d: %v", number, err)
+		}
+	}
+
+	expect := func(name string, expectedCount uint64, expectedFlags uint8) {
+		t.Helper()
+
+		if version, count, flags, found := backend.storedBlockchain(key); !found || version != 0 || count != expectedCount || flags != expectedFlags {
+			t.Fatalf("%s: the peer reports found %t, version %d, count %d, flags %#x, expected count %d, flags %#x", name, found, version, count, flags, expectedCount, expectedFlags)
+		}
+	}
+
+	add := func(hash []byte, id uuid.UUID, version, block uint64) {
+		t.Helper()
+
+		if _, status, err := wh.AddRecord(hash, warehouse.FileRecord{Blockchain: key, FileID: id, Version: version, Block: block}); status != warehouse.StatusOK {
+			t.Fatalf("adding a file record: status %d: %v", status, err)
+		}
+	}
+
+	const blocks, files = protocol.BlockchainFlagCompleteBlocks, protocol.BlockchainFlagCompleteFiles
+
+	// Blocks without a file record, with and without a warehouse.
+	store(3)
+	expect("block without a file record, no warehouse", 1, files)
+	backend.UserWarehouse = wh
+	expect("block without a file record", 1, files)
+	store(0)
+	expect("two blocks without a file record", 2, files)
+
+	// Block 1 with the file record A. The warehouse stores file 1, which was not downloaded for it.
+	store(1)
+	expect("file record of a file that was not downloaded for it", 3, 0)
+
+	// A file record of another blockchain, and one of the blockchain with another version or with a block that is not stored, does not count.
+	otherKey, _, _ := ed25519.GenerateKey(rand.Reader)
+	if _, status, err := wh.AddRecord(hash1, warehouse.FileRecord{Blockchain: otherKey, FileID: idA, Version: 0, Block: 1}); status != warehouse.StatusOK {
+		t.Fatalf("adding a file record: status %d: %v", status, err)
+	}
+	expect("downloaded for another blockchain", 3, 0)
+
+	add(hash1, idA, 1, 1)
+	expect("downloaded for another version", 3, 0)
+	add(hash1, idA, 0, 2)
+	expect("downloaded with a block that is not stored", 3, 0)
+	add(hash1, idA, 0, 1)
+	expect("downloaded", 3, files)
+
+	// Block 2 with the file records B and C: the blocks 0 to 3 are stored.
+	store(2)
+	expect("two further file records", 4, blocks)
+	add(hash2, idB, 0, 2)
+	expect("one of them downloaded", 4, blocks)
+
+	// File 3 is downloaded in fragments: it counts from the fragment on that completes it.
+	testFragments(t, wh, data3, 0)
+	add(hash3, idC, 0, 2)
+	expect("fragment of the third file", 4, blocks)
+	testFragments(t, wh, data3, 1)
+	expect("two fragments of the third file", 4, blocks)
+	testFragments(t, wh, data3, 2)
+	expect("third file whole", 4, blocks|files)
+
+	// Block 4 with the file record D of file 1: the file is stored, and was not downloaded for that file record.
+	store(4)
+	expect("second file record of a file", 5, blocks)
+	add(hash1, idD, 0, 4)
+	expect("downloaded for the second file record", 5, blocks|files)
+
+	// A file record that is missing does not count, also with the version stored and a block that is stored: its block is the one that held it before.
+	setMissing := func(since time.Time) {
+		t.Helper()
+
+		if _, err := wh.UpdateRecords(key, func(hash []byte, record warehouse.FileRecord) (warehouse.FileRecord, bool) {
+			if record.FileID == idD {
+				record.Missing = since
+			}
+			return record, true
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	setMissing(time.Now())
+	expect("file record missing", 5, blocks)
+	setMissing(time.Time{})
+	expect("file record no longer missing", 5, blocks|files)
+
+	// Without a warehouse no file is stored. A file that is deleted does not count.
+	backend.UserWarehouse = nil
+	expect("no warehouse", 5, blocks)
+	backend.UserWarehouse = wh
+
+	if status, err := wh.DeleteFile(hash2); status != warehouse.StatusOK {
+		t.Fatalf("deleting file 2: status %d: %v", status, err)
+	}
+	expect("file deleted", 5, blocks)
 }

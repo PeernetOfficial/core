@@ -451,20 +451,20 @@ func TestAnnouncementResponseCached(t *testing.T) {
 	}
 
 	store(version, testRanges(0, height)...)
-	expect("copy", true, version, height, protocol.BlockchainFlagCompleteBlocks)
+	expect("copy", true, version, height, protocol.BlockchainFlagCompleteBlocks|protocol.BlockchainFlagCompleteFiles)
 
-	// Blocks that are not the blocks 0 to count-1 are reported with their count and without COMPLETE_BLOCKS.
+	// Blocks that are not the blocks 0 to count-1 are reported with their count and without COMPLETE_BLOCKS. The blocks have no file record: COMPLETE_FILES is set.
 	store(version, testRanges(0, 2, height, 3)...)
-	expect("blocks with a gap", true, version, 5, 0)
+	expect("blocks with a gap", true, version, 5, protocol.BlockchainFlagCompleteFiles)
 
 	store(version, testRanges(height, 1)...)
-	expect("single block", true, version, 1, 0)
+	expect("single block", true, version, 1, protocol.BlockchainFlagCompleteFiles)
 
 	store(version + 1)
 	expect("copy without a block", false, 0, 0, 0)
 
 	store(version+1, testRanges(0, 2)...)
-	expect("copy of a new version", true, version+1, 2, protocol.BlockchainFlagCompleteBlocks)
+	expect("copy of a new version", true, version+1, 2, protocol.BlockchainFlagCompleteBlocks|protocol.BlockchainFlagCompleteFiles)
 
 	if err := cache.Store.DeleteBlocks(other); err != nil {
 		t.Fatal(err)

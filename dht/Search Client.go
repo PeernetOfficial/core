@@ -51,7 +51,7 @@ type SearchClient struct {
 	paths           []*searchPath                                   // Paths of the search. The first one starts with the closest nodes of the routing table.
 	known           map[string]*Node                                // Nodes of the search by their ID. A node that is reported again is the node known.
 	answered        map[string]bool                                 // Nodes that answered.
-	answeredMutex   sync.Mutex                                      // Sync access to the nodes that answered of each path
+	answeredMutex   sync.Mutex                                      // Sync access to the nodes that answered, and to those of each path
 	announcingCount map[string]int                                  // ActionFindKeyword: Count of announcing nodes accepted from each node.
 	accepted        map[string][]*Node                              // Closest nodes accepted from each node.
 	unanswered      map[string]bool                                 // Nodes that did not answer by the end of their information request.
@@ -182,6 +182,14 @@ func (client *SearchClient) ClosestAnswered(count int) (nodes []*Node) {
 // ClosestAnsweredSecond returns the nodes of the second path that answered the search, the closest to the key first, at most count. A search with one path has none.
 func (client *SearchClient) ClosestAnsweredSecond(count int) (nodes []*Node) {
 	return client.closestAnswered(1, count)
+}
+
+// Answered returns whether a node answered the search: a node of a path, or the node of the trust list, which is on no path unless a node reports it.
+func (client *SearchClient) Answered() bool {
+	client.answeredMutex.Lock()
+	defer client.answeredMutex.Unlock()
+
+	return len(client.answered) > 0
 }
 
 // closestAnswered returns the nodes of the path with the number that answered the search, the closest to the key first, at most count.
@@ -413,17 +421,17 @@ func (client *SearchClient) startSearch() {
 		}
 
 		if !result.More && !client.answered[string(result.SenderID)] {
+			client.answeredMutex.Lock()
 			client.answered[string(result.SenderID)] = true
 
 			if node := client.known[sender]; node != nil {
-				client.answeredMutex.Lock()
 				for _, path := range client.paths {
 					if path.isMember[sender] {
 						path.answered = append(path.answered, node)
 					}
 				}
-				client.answeredMutex.Unlock()
 			}
+			client.answeredMutex.Unlock()
 		}
 
 		// The storing nodes that are reported are handed over.

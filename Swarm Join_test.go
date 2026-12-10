@@ -15,6 +15,7 @@ import (
 	"sort"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/PeernetOfficial/core/blockchain"
 	"github.com/PeernetOfficial/core/dht"
@@ -797,7 +798,7 @@ func TestSwarmJoinCache(t *testing.T) {
 		t.Helper()
 
 		for _, message := range testSwarmSent(t, name, out, protocol.SwarmControlJoin, ownerKey, peers...) {
-			if record := message.msg.Record; record.Version != version || record.Count != 3 || record.Flags != protocol.BlockchainFlagCompleteBlocks || !protocol.BlockchainRecordValid(backend.peerPublicKey, &record, now) {
+			if record := message.msg.Record; record.Version != version || record.Count != 3 || record.Flags != protocol.BlockchainFlagCompleteBlocks|protocol.BlockchainFlagCompleteFiles || !protocol.BlockchainRecordValid(backend.peerPublicKey, &record, now) {
 				t.Fatalf("%s: record with the version %d, the count %d and the flags %#x, or it is not valid", name, record.Version, record.Count, record.Flags)
 			}
 		}
@@ -874,7 +875,7 @@ func TestSwarmJoinCache(t *testing.T) {
 	hash = testSwarmDownloaded(t, backend, gapKey)
 	backend.swarmsDue(start.Add(8 * time.Minute))
 	for _, message := range testSwarmSent(t, "blocks with a gap", out, protocol.SwarmControlJoin, gapKey, peers...) {
-		if record := message.msg.Record; record.Version != 0 || record.Count != 2 || record.Flags != 0 {
+		if record := message.msg.Record; record.Version != 0 || record.Count != 2 || record.Flags != protocol.BlockchainFlagCompleteFiles {
 			t.Fatalf("blocks with a gap: record with the version %d, the count %d and the flags %#x", record.Version, record.Count, record.Flags)
 		}
 	}
@@ -1062,7 +1063,7 @@ func TestSwarmJoinRequested(t *testing.T) {
 		t.Helper()
 
 		for _, message := range testSwarmSent(t, name, out, protocol.SwarmControlJoin, ownerKey, receivers...) {
-			if record := message.msg.Record; record.Version != 0 || record.Count != 3 || record.Flags != protocol.BlockchainFlagCompleteBlocks || !protocol.BlockchainRecordValid(backend.peerPublicKey, &record, now) {
+			if record := message.msg.Record; record.Version != 0 || record.Count != 3 || record.Flags != protocol.BlockchainFlagCompleteBlocks|protocol.BlockchainFlagCompleteFiles || !protocol.BlockchainRecordValid(backend.peerPublicKey, &record, now) {
 				t.Fatalf("%s: record with the version %d, the count %d and the flags %#x, or it is not valid", name, record.Version, record.Count, record.Flags)
 			}
 		}
@@ -1223,7 +1224,7 @@ func testSwarmDownloaded(t *testing.T, backend *Backend, blockchains ...ed25519.
 	}
 
 	for _, blockchainPublicKey := range blockchains {
-		if added, status, err := backend.UserWarehouse.AddBlockchain(hash, blockchainPublicKey); !added || status != warehouse.StatusOK {
+		if added, status, err := backend.UserWarehouse.AddRecord(hash, warehouse.FileRecord{Blockchain: blockchainPublicKey, FileID: uuid.NewV7()}); !added || status != warehouse.StatusOK {
 			t.Fatalf("storing the blockchain of a file: added %t, status %d: %v", added, status, err)
 		}
 	}

@@ -222,7 +222,7 @@ func (backend *Backend) swarmParticipant(blockchainPublicKey ed25519.PublicKey, 
 	return true
 }
 
-// swarmFileBlockchains returns the blockchains other than the own one that a file in the warehouse was downloaded for, see warehouse.AddBlockchain.
+// swarmFileBlockchains returns the blockchains other than the own one that a file in the warehouse was downloaded for, see warehouse.AddRecord.
 func (backend *Backend) swarmFileBlockchains() (blockchains map[[ed25519.PublicKeySize]byte]struct{}) {
 	blockchains = make(map[[ed25519.PublicKeySize]byte]struct{})
 
@@ -253,6 +253,8 @@ func (backend *Backend) swarmCacheJoins(blockchainPublicKey ed25519.PublicKey) b
 
 // swarmClosest returns the peers that a Join for the blockchain goes to: the gamma peers closest to the Peer ID of the blockchain that answered a lookup for it,
 // and the beta closest peers that answered on the second path of the lookup, each peer once. They are peers of the peer list. It returns when the lookup ends.
+// The lookup reports the owner of the blockchain with its blockchain record if the owner joined its swarm in the last 24 hours. A higher version in it than the one of a file record
+// that a file in the warehouse was downloaded for makes that file record missing, see fileRecordsMissing: the peer learns of a new version while the owner is not in its peer list.
 func (backend *Backend) swarmClosest(blockchainPublicKey ed25519.PublicKey) (peers []*PeerInfo) {
 	search, err := backend.nodesDHT.FindBlockchain(blockchainPublicKey)
 	if err != nil {
@@ -260,10 +262,16 @@ func (backend *Backend) swarmClosest(blockchainPublicKey ed25519.PublicKey) (pee
 		return nil
 	}
 
-	// The storing peers that the lookup reports are not used. The lookup waits until each one is read.
+	// Of the storing peers that the lookup reports, the owner is used. The lookup waits until each one is read.
 	for isEnded := false; !isEnded; {
 		select {
-		case <-search.Storing:
+		case result := <-search.Storing:
+			if record := result.StoringNode.Info.(*BlockchainStoring); record.Peer.PublicKey.Equal(blockchainPublicKey) {
+				backend.fileRecordsMissing(blockchainPublicKey, time.Now(), record.Version, func(recordVersion, blockNumber uint64) bool {
+					return recordVersion < record.Version
+				})
+			}
+
 		case <-search.TerminateSignal:
 			isEnded = true
 		}

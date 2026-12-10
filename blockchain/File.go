@@ -105,17 +105,43 @@ func (blockchain *Blockchain) DeleteFiles(IDs []uuid.UUID) (newHeight, newVersio
 	return
 }
 
-// ReplaceFiles is a convenience wrapper to replace files in the blockchain identified via their IDs. Status is StatusX.
-// If a file does not exist on the blockchain, it acts as add.
+// ReplaceFiles replaces file records of the blockchain, which are identified by their File ID. Status is StatusX.
+// A file record is replaced where it is: it stays in its block, at its place among the records of the block, and keeps its date. The File IDs of the blockchain so stay in the order of their time
+// (whitepaper § Blockchain), which is the order that a file record is searched for by its File ID in. The blockchain gets a new version.
+// A file whose File ID the blockchain does not have is added, see AddFiles.
 func (blockchain *Blockchain) ReplaceFiles(files []BlockRecordFile) (newHeight, newVersion uint64, status int) {
-	var deleteIDs []uuid.UUID
+	replaced := make([]bool, len(files))
+
+	newHeight, newVersion, status = blockchain.IterateDeleteRecord(func(file *BlockRecordFile) (deleteAction int) {
+		for n := range files {
+			if files[n].ID == file.ID && files[n].ID != uuid.Nil() {
+				*file = files[n]
+				replaced[n] = true
+				return 2 // replace record
+			}
+		}
+
+		return 0 // no action on record
+	}, nil)
+	if status != StatusOK {
+		return newHeight, newVersion, status
+	}
+
+	// The files that the blockchain does not have are added: none is no change. A File ID that is set for one of them is set in files.
+	var added []BlockRecordFile
+	var indexes []int
 	for n := range files {
-		deleteIDs = append(deleteIDs, files[n].ID)
+		if !replaced[n] {
+			added = append(added, files[n])
+			indexes = append(indexes, n)
+		}
 	}
 
-	if newHeight, newVersion, _, status = blockchain.DeleteFiles(deleteIDs); status != StatusOK {
-		return
+	newHeight, newVersion, status = blockchain.AddFiles(added)
+
+	for n, index := range indexes {
+		files[index].ID = added[n].ID
 	}
 
-	return blockchain.AddFiles(files)
+	return newHeight, newVersion, status
 }
