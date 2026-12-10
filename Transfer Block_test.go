@@ -1045,6 +1045,25 @@ func TestStoredFiles(t *testing.T) {
 	add(hash1, idD, 0, 4)
 	expect("downloaded for the second file record", 5, blocks|files)
 
+	// A file record that is missing does not count, also with the version stored and a block that is stored: its block is the one that held it before.
+	setMissing := func(since time.Time) {
+		t.Helper()
+
+		if _, err := wh.UpdateRecords(key, func(hash []byte, record warehouse.FileRecord) (warehouse.FileRecord, bool) {
+			if record.FileID == idD {
+				record.Missing = since
+			}
+			return record, true
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	setMissing(time.Now())
+	expect("file record missing", 5, blocks)
+	setMissing(time.Time{})
+	expect("file record no longer missing", 5, blocks|files)
+
 	// Without a warehouse no file is stored. A file that is deleted does not count.
 	backend.UserWarehouse = nil
 	expect("no warehouse", 5, blocks)

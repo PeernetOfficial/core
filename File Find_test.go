@@ -1461,26 +1461,63 @@ func TestFindFileReported(t *testing.T) {
 		}
 	}
 
-	sources, ownerRecord, err := backend.fileFindPeers(key, nil)
-	if err != nil || len(sources) != 1 || sources[0].peer != peer || !slices.Equal(sources[0].stored, testRanges(0, 5)) {
-		t.Fatalf("%d sources: %v", len(sources), err)
+	sources, ownerRecord, reached, err := backend.fileFindPeers(key, nil)
+	if err != nil || !reached || len(sources) != 1 || sources[0].peer != peer || !slices.Equal(sources[0].stored, testRanges(0, 5)) {
+		t.Fatalf("%d sources, a peer reached %t: %v", len(sources), reached, err)
 	}
 	if ownerRecord == nil || ownerRecord.Version != 2 || ownerRecord.Count != 6 {
 		t.Fatalf("blockchain record of the owner: %+v", ownerRecord)
 	}
 
 	// A blockchain whose owner is not reported: the peers report the publisher as a peer that stores it.
-	if _, ownerRecord, err := backend.fileFindPeers(other.peerPublicKey, nil); err != nil || ownerRecord != nil {
-		t.Fatalf("blockchain whose owner is not reported: blockchain record %+v: %v", ownerRecord, err)
+	if _, ownerRecord, reached, err := backend.fileFindPeers(other.peerPublicKey, nil); err != nil || ownerRecord != nil || !reached {
+		t.Fatalf("blockchain whose owner is not reported: blockchain record %+v, a peer reached %t: %v", ownerRecord, reached, err)
 	}
 	packets.reset()
 	asked = 0
 
-	if _, _, err := backend.fileFindPeers(key, nil); err != nil {
+	if _, _, _, err := backend.fileFindPeers(key, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, swarms, _ := packets.reset(); asked != 2 || swarms != 1 {
 		t.Fatalf("%d peers asked by the lookup, %d Swarm messages sent", asked, swarms)
+	}
+
+	// The peers that the lookup asks do not answer: no peer is reached.
+	asked = 0
+	answering := ed25519.PublicKey(nil)
+	backend.nodesDHT.SendRequest = func(request *dht.InformationRequest) {
+		for _, node := range request.Nodes {
+			asked++
+			if bytes.Equal(node.ID, answering) {
+				request.QueueResult(&dht.NodeMessage{SenderID: node.ID, SenderInfo: node.Info})
+			}
+			request.Done()
+		}
+	}
+
+	if sources, ownerRecord, reached, err := backend.fileFindPeers(key, nil); err != nil || reached || len(sources) != 0 || ownerRecord != nil || asked != 2 {
+		t.Fatalf("no peer answers: %d peers asked, a peer reached %t, %d sources: %v", asked, reached, len(sources), err)
+	}
+
+	// One peer answers, on the first path of the lookup: a peer is reached.
+	answering = other.peerPublicKey
+	if _, _, reached, err := backend.fileFindPeers(key, nil); err != nil || !reached {
+		t.Fatalf("one peer answers: a peer reached %t: %v", reached, err)
+	}
+
+	// The peer that answers is the peer of the trust list, which is not in the routing table: it is reached on the second path of the lookup.
+	rootPeers[publicKey2Array(other.peerPublicKey)] = &rootPeer{publicKey: other.peerPublicKey, backend: backend}
+	backend.nodesDHT.RemoveNode(other.peerPublicKey)
+
+	if _, _, reached, err := backend.fileFindPeers(key, nil); err != nil || !reached {
+		t.Fatalf("the peer of the trust list answers: a peer reached %t: %v", reached, err)
+	}
+
+	// A peer without a peer to ask reaches none.
+	alone, _ := testFindBackend(t)
+	if sources, _, reached, err := alone.fileFindPeers(key, nil); err != nil || reached || len(sources) != 0 {
+		t.Fatalf("no peer to ask: a peer reached %t, %d sources: %v", reached, len(sources), err)
 	}
 }
 

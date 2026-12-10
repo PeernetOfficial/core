@@ -84,7 +84,7 @@ func (backend *Backend) FindFile(uri *URI, stop <-chan struct{}) (file blockchai
 	}
 
 	// The blocks of the peers that store data of the blockchain, and the blocks that the peer stores.
-	sources, _, err := backend.fileFindPeers(uri.PeerID, stop)
+	sources, _, _, err := backend.fileFindPeers(uri.PeerID, stop)
 	if err != nil {
 		return file, 0, 0, false, err
 	} else if local != nil {
@@ -102,7 +102,6 @@ type fileFound struct {
 	version     uint64                     // Version of the blockchain that the search ran in.
 	blockNumber uint64                     // Number of the block that holds the file record.
 	folder      bool                       // Whether the target names a folder: no file record is returned then.
-	end         uint64                     // The block number after the highest block that a source stores in the version that the search ran in.
 }
 
 // fileFindSources searches for the file record that the target names in the blocks of the sources, which store blocks of the blockchain. The peer itself is the first source, if it is one.
@@ -121,7 +120,7 @@ func (backend *Backend) fileFindSources(publicKey ed25519.PublicKey, stop <-chan
 		}
 
 		find := newFileFind(backend, publicKey, stop, sources[:count])
-		found = fileFound{version: find.version, end: find.end}
+		found = fileFound{version: find.version}
 
 		if found.file, found.blockNumber, found.folder, err = find.search(target); err == nil || err == ErrFindFileStopped || find.prove() {
 			return found, err
@@ -231,11 +230,12 @@ func (backend *Backend) fileFindLocal(publicKey ed25519.PublicKey) (source *bloc
 
 // fileFindPeers looks up the peers that store data of the blockchain and asks each one which blocks it stores. It returns the peers that answered, once the lookup has ended and each peer was asked.
 // owner is the blockchain record of the owner of the blockchain, if a peer reported the owner: the one with the latest time. The owner signed it, with the height of its blockchain as the count of blocks.
+// reached is whether a peer answered the lookup, the peer of the trust list included: without one the peer has no connection that tells it anything about the blockchain.
 // The error is ErrFindFileStopped if stop is closed before.
-func (backend *Backend) fileFindPeers(publicKey ed25519.PublicKey, stop <-chan struct{}) (sources []*blockSource, owner *BlockchainStoring, err error) {
+func (backend *Backend) fileFindPeers(publicKey ed25519.PublicKey, stop <-chan struct{}) (sources []*blockSource, owner *BlockchainStoring, reached bool, err error) {
 	search, err := backend.FindBlockchain(publicKey)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 
 	asked := make(chan *blockSource)  // Peers that were asked: nil for a peer that did not answer with the blocks that it stores.
@@ -249,7 +249,7 @@ func (backend *Backend) fileFindPeers(publicKey ed25519.PublicKey, stop <-chan s
 		select {
 		case <-stop:
 			search.Terminate()
-			return nil, nil, ErrFindFileStopped
+			return nil, nil, false, ErrFindFileStopped
 
 		case result := <-storing:
 			record := result.StoringNode.Info.(*BlockchainStoring)
@@ -283,7 +283,7 @@ func (backend *Backend) fileFindPeers(publicKey ed25519.PublicKey, stop <-chan s
 		}
 	}
 
-	return sources, owner, nil
+	return sources, owner, search.Answered(), nil
 }
 
 // fileFindAsk asks the peer which blocks of the blockchain it stores. It returns nil if the peer stores no data of the blockchain, and if it does not answer.

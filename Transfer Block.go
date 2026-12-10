@@ -54,7 +54,7 @@ func (backend *Backend) storedBlockchain(publicKey ed25519.PublicKey) (version, 
 
 // storedFiles returns whether the warehouse stores, whole, the file of every file record in the blocks that the blockchain cache stores of the blockchain. It compares two counts and reads no block:
 // the count of file records in the blocks stored, which the header of the blockchain file holds, and the count of file records of the ledger of the warehouse for the blockchain,
-// see warehouse.AddRecord, whose block is stored in the version stored and whose file the warehouse stores whole. Blocks without a file record have every file stored.
+// see warehouse.AddRecord, that are not missing, whose block is stored in the version stored and whose file the warehouse stores whole. Blocks without a file record have every file stored.
 // A file record of a blockchain counts once: the same content under two File IDs is stored for both once the file was downloaded for both.
 // The file records of the ledger are counted only if the ledger has as many for the blockchain as the blocks stored hold: a peer that stores a few files of a blockchain counts none.
 func (backend *Backend) storedFiles(header *blockchain.MultiBlockchainHeader) bool {
@@ -65,7 +65,7 @@ func (backend *Backend) storedFiles(header *blockchain.MultiBlockchainHeader) bo
 	}
 
 	return backend.UserWarehouse.CountWhole(header.PublicKey, func(record warehouse.FileRecord) bool {
-		return record.Version == header.Version && header.IsStored(record.Block)
+		return record.Missing.IsZero() && record.Version == header.Version && header.IsStored(record.Block)
 	}) == header.Stats.CountFileRecords
 }
 

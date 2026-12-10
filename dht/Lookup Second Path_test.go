@@ -577,3 +577,47 @@ func TestLookupTrustNode(t *testing.T) {
 		t.Fatalf("search for a keyword: node A was sent %d requests and node T %d, expected 3 and 2", requests[string(nodeA.ID)], requests[string(nodeT.ID)])
 	}
 }
+
+// TestLookupAnswered checks whether a node answered a search: a node of the routing table, or the node of the trust list, which is on no path of the search unless a node reports it.
+// It runs in a synctest bubble: the timeouts pass on the clock of the bubble.
+func TestLookupAnswered(t *testing.T) {
+	synctest.Test(t, testLookupAnswered)
+}
+
+func testLookupAnswered(t *testing.T) {
+	key := testID(t)
+	nodeA, nodeB, nodeT := &Node{ID: testIDDistance(key, 8)}, &Node{ID: testIDDistance(key, 9)}, &Node{ID: testIDDistance(key, 1<<28)}
+
+	for _, test := range []struct {
+		name     string
+		table    []*Node // Nodes of the routing table
+		trust    *Node   // Node of the trust list
+		answers  []*Node // Nodes that answer the request
+		answered bool
+		paths    int // Count of nodes that answered on the two paths
+	}{
+		{"no node to ask", nil, nil, nil, false, 0},
+		{"no node answers", []*Node{nodeA, nodeB}, nil, nil, false, 0},
+		{"no node answers, with a node of the trust list", []*Node{nodeA, nodeB}, nodeT, nil, false, 0},
+		{"a node of the routing table answers", []*Node{nodeA, nodeB}, nil, []*Node{nodeB}, true, 1},
+		{"each node answers", []*Node{nodeA, nodeB}, nodeT, []*Node{nodeA, nodeB, nodeT}, true, 2},
+		{"the node of the trust list answers", []*Node{nodeA, nodeB}, nodeT, []*Node{nodeT}, true, 0},
+		{"the node of the trust list answers, without a node in the routing table", nil, nodeT, []*Node{nodeT}, true, 0},
+	} {
+		search, _, _, _ := testLookupSecond(t, key, test.table, test.trust, 100*time.Millisecond, func(node *Node) []testReply {
+			for _, answering := range test.answers {
+				if bytes.Equal(answering.ID, node.ID) {
+					return []testReply{{}}
+				}
+			}
+			return nil
+		})
+
+		if answered := search.Answered(); answered != test.answered {
+			t.Errorf("%s: a node answered %t, expected %t", test.name, answered, test.answered)
+		}
+		if paths := len(search.ClosestAnswered(20)) + len(search.ClosestAnsweredSecond(20)); paths != test.paths {
+			t.Errorf("%s: %d nodes answered on the paths, expected %d", test.name, paths, test.paths)
+		}
+	}
+}

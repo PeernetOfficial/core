@@ -105,7 +105,7 @@ type testSwarmLink struct {
 func testSwarmJSON(hash []byte, whole bool, records []FileRecord) (file swarmJSONFile) {
 	file = swarmJSONFile{Hash: hex.EncodeToString(hash), Whole: whole}
 	for _, record := range records {
-		file.Records = append(file.Records, swarmJSONRecord{Blockchain: hex.EncodeToString(record.Blockchain), File: record.FileID.String(), Version: record.Version, Block: record.Block, Missing: swarmTime(record.Missing), Gone: swarmTime(record.Gone)})
+		file.Records = append(file.Records, swarmJSONRecord{Blockchain: hex.EncodeToString(record.Blockchain), File: record.FileID.String(), Version: record.Version, Block: record.Block, Missing: swarmTime(record.Missing)})
 	}
 
 	return file
@@ -114,8 +114,8 @@ func testSwarmJSON(hash []byte, whole bool, records []FileRecord) (file swarmJSO
 // testSwarmRecordsEqual returns whether two lists of file records are the same, in the same order.
 func testSwarmRecordsEqual(a, b []FileRecord) bool {
 	return slices.EqualFunc(a, b, func(a, b FileRecord) bool {
-		return bytes.Equal(a.Blockchain, b.Blockchain) && a.FileID == b.FileID && a.Version == b.Version && a.Block == b.Block && a.Missing.Equal(b.Missing) && a.Gone.Equal(b.Gone) &&
-			a.Missing.Location() == time.UTC && a.Gone.Location() == time.UTC && a.Missing.Nanosecond() == 0 && a.Gone.Nanosecond() == 0
+		return bytes.Equal(a.Blockchain, b.Blockchain) && a.FileID == b.FileID && a.Version == b.Version && a.Block == b.Block && a.Missing.Equal(b.Missing) &&
+			a.Missing.Location() == time.UTC && a.Missing.Nanosecond() == 0
 	})
 }
 
@@ -1162,8 +1162,8 @@ func testSwarmUpdate(t *testing.T, wh *Warehouse, key []byte, update func(hash [
 	return unlisted
 }
 
-// TestSwarmMissing checks the times of a file record: the time since which it is missing, and the time since which it is gone. They are stored in seconds and written in UTC,
-// a record without them is written without them, and a file record that is added again has neither.
+// TestSwarmMissing checks the time since which a file record is missing. It is stored in seconds and written in UTC,
+// a record without it is written without it, and a file record that is added again has none.
 func TestSwarmMissing(t *testing.T) {
 	wh := testWarehouse(t)
 	keyA := testSwarmKey()
@@ -1171,29 +1171,28 @@ func TestSwarmMissing(t *testing.T) {
 	id1 := uuid.NewV7()
 
 	missing := time.Date(2026, 12, 10, 18, 0, 5, 999, time.FixedZone("", 2*60*60))
-	gone := missing.Add(time.Hour)
-	missingStored, goneStored := time.Date(2026, 12, 10, 16, 0, 5, 0, time.UTC), time.Date(2026, 12, 10, 17, 0, 5, 0, time.UTC)
+	missingStored := time.Date(2026, 12, 10, 16, 0, 5, 0, time.UTC)
 
-	if _, status, err := wh.AddRecord(hash1, FileRecord{Blockchain: keyA, FileID: id1, Version: 3, Block: 17, Missing: missing, Gone: gone}); status != StatusOK {
+	if _, status, err := wh.AddRecord(hash1, FileRecord{Blockchain: keyA, FileID: id1, Version: 3, Block: 17, Missing: missing}); status != StatusOK {
 		t.Fatalf("adding a file record: status %d: %v", status, err)
 	}
-	testSwarmExpectFiles(t, "file record added with times", wh, testSwarmEntry{hash1, true, []FileRecord{testSwarmRec(keyA, id1, 3, 17)}})
+	testSwarmExpectFiles(t, "file record added with a time", wh, testSwarmEntry{hash1, true, []FileRecord{testSwarmRec(keyA, id1, 3, 17)}})
 
-	// The times are set: the record is written with them, in seconds and in UTC.
+	// The time is set: the record is written with it, in seconds and in UTC.
 	if unlisted := testSwarmUpdate(t, wh, keyA, func(hash []byte, record FileRecord) (FileRecord, bool) {
-		record.Missing, record.Gone = missing, gone
+		record.Missing = missing
 		return record, true
 	}); len(unlisted) != 0 {
-		t.Fatalf("times set: %d files left the ledger", len(unlisted))
+		t.Fatalf("time set: %d files left the ledger", len(unlisted))
 	}
 
-	entry := testSwarmEntry{hash1, true, []FileRecord{{Blockchain: keyA, FileID: id1, Version: 3, Block: 17, Missing: missingStored, Gone: goneStored}}}
-	testSwarmExpectFiles(t, "times set", wh, entry)
+	entry := testSwarmEntry{hash1, true, []FileRecord{{Blockchain: keyA, FileID: id1, Version: 3, Block: 17, Missing: missingStored}}}
+	testSwarmExpectFiles(t, "time set", wh, entry)
 
 	text := "{\n  \"files\": [\n    {\n      \"hash\": \"" + hex.EncodeToString(hash1) + "\",\n      \"whole\": true,\n      \"records\": [\n        {\n          \"blockchain\": \"" + hex.EncodeToString(keyA) +
-		"\",\n          \"file\": \"" + id1.String() + "\",\n          \"version\": 3,\n          \"block\": 17,\n          \"missing\": \"2026-12-10T16:00:05Z\",\n          \"gone\": \"2026-12-10T17:00:05Z\"\n        }\n      ]\n    }\n  ]\n}\n"
+		"\",\n          \"file\": \"" + id1.String() + "\",\n          \"version\": 3,\n          \"block\": 17,\n          \"missing\": \"2026-12-10T16:00:05Z\"\n        }\n      ]\n    }\n  ]\n}\n"
 	if content, _ := testSwarmFile(t, wh.Directory); content != text {
-		t.Fatalf("times set: the file with the ledger is\n%s\nexpected\n%s", content, text)
+		t.Fatalf("time set: the file with the ledger is\n%s\nexpected\n%s", content, text)
 	}
 
 	// The warehouse is opened again: the file is left as it is.
@@ -1206,11 +1205,18 @@ func TestSwarmMissing(t *testing.T) {
 		t.Fatalf("opened again: the file with the ledger changed")
 	}
 
-	if blockchains := wh.MissingBlockchains(); len(blockchains) != 1 || !bytes.Equal(blockchains[0], keyA) {
-		t.Fatalf("times set: %d blockchains with a file record that is missing", len(blockchains))
+	// The blockchain has a file record that is missing since the time, and none that is missing since a time before it.
+	if blockchains := wh.MissingBlockchains(missingStored); len(blockchains) != 1 || !bytes.Equal(blockchains[0], keyA) {
+		t.Fatalf("time set: %d blockchains with a file record that is missing", len(blockchains))
+	}
+	if blockchains := wh.MissingBlockchains(missingStored.Add(time.Hour)); len(blockchains) != 1 || !bytes.Equal(blockchains[0], keyA) {
+		t.Fatalf("time set: %d blockchains with a file record that is missing since an hour", len(blockchains))
+	}
+	if blockchains := wh.MissingBlockchains(missingStored.Add(-time.Second)); len(blockchains) != 0 {
+		t.Fatalf("time set: %d blockchains with a file record that is missing since a second before", len(blockchains))
 	}
 
-	// The same times again change nothing: the file is not written. The file record that is added again, with the same version and block, has neither time.
+	// The same time again changes nothing: the file is not written. The file record that is added again, with the same version and block, has no time.
 	flushes := 0
 	swarmFileSync = func(file *os.File) error {
 		flushes++
@@ -1220,41 +1226,39 @@ func TestSwarmMissing(t *testing.T) {
 
 	before, _ := testSwarmFile(t, wh.Directory)
 	testSwarmUpdate(t, wh, keyA, func(hash []byte, record FileRecord) (FileRecord, bool) {
-		record.Missing, record.Gone = missing, gone
+		record.Missing = missing
 		return record, true
 	})
 	if content, _ := testSwarmFile(t, wh.Directory); content != before || flushes != 0 {
-		t.Fatalf("same times: the file with the ledger changed, %d flushes", flushes)
+		t.Fatalf("same time: the file with the ledger changed, %d flushes", flushes)
 	}
 
-	if added, status, err := wh.AddRecord(hash1, FileRecord{Blockchain: keyA, FileID: id1, Version: 3, Block: 17, Missing: missing, Gone: gone}); added || status != StatusOK {
+	if added, status, err := wh.AddRecord(hash1, FileRecord{Blockchain: keyA, FileID: id1, Version: 3, Block: 17, Missing: missing}); added || status != StatusOK {
 		t.Fatalf("file record added again: added %t, status %d: %v", added, status, err)
 	}
 	testSwarmExpectFiles(t, "file record added again", wh, testSwarmEntry{hash1, true, []FileRecord{testSwarmRec(keyA, id1, 3, 17)}})
 
-	if content, _ := testSwarmFile(t, wh.Directory); strings.Contains(content, "missing") || strings.Contains(content, "gone") {
+	if content, _ := testSwarmFile(t, wh.Directory); strings.Contains(content, "missing") {
 		t.Fatalf("file record added again: the file with the ledger states a time:\n%s", content)
 	}
-	if blockchains := wh.MissingBlockchains(); len(blockchains) != 0 {
+	if blockchains := wh.MissingBlockchains(missingStored.Add(time.Hour)); len(blockchains) != 0 {
 		t.Fatalf("file record added again: %d blockchains with a file record that is missing", len(blockchains))
 	}
 
 	// A time that is none: the ledger is lost.
-	for _, field := range []string{"missing", "gone"} {
-		content := strings.Replace(before, `"`+field+`": "2026`, `"`+field+`": "x2026`, 1)
-		if content == before {
-			t.Fatalf("the file with the ledger states no time %s", field)
-		}
-		if err := os.WriteFile(filepath.Join(wh.Directory, "swarm.json"), []byte(content), 0666); err != nil {
-			t.Fatal(err)
-		}
-		if wh, err := Init(wh.Directory); err != nil || !wh.LedgerLost() || len(wh.Blockchains()) != 0 {
-			t.Fatalf("time %s that is none: the ledger is not lost: %v", field, err)
-		}
+	content := strings.Replace(before, `"missing": "2026`, `"missing": "x2026`, 1)
+	if content == before {
+		t.Fatalf("the file with the ledger states no time")
+	}
+	if err := os.WriteFile(filepath.Join(wh.Directory, "swarm.json"), []byte(content), 0666); err != nil {
+		t.Fatal(err)
+	}
+	if wh, err := Init(wh.Directory); err != nil || !wh.LedgerLost() || len(wh.Blockchains()) != 0 {
+		t.Fatalf("time that is none: the ledger is not lost: %v", err)
 	}
 }
 
-// TestUpdateRecords checks UpdateRecords: the function is called with each file record of the blockchain, and the version, the block and the times that it returns are stored, with one write of the file with the ledger.
+// TestUpdateRecords checks UpdateRecords: the function is called with each file record of the blockchain, and the version, the block and the time that it returns are stored, with one write of the file with the ledger.
 // A record that it does not keep is removed, and a file without a record leaves the ledger and stays in the warehouse. If the file is not written, nothing changes.
 func TestUpdateRecords(t *testing.T) {
 	wh := testWarehouse(t)
@@ -1320,7 +1324,7 @@ func TestUpdateRecords(t *testing.T) {
 		case bytes.Equal(hash, hash2):
 			record.Missing = now
 		case bytes.Equal(hash, hash3):
-			record.Gone = now.Add(time.Hour)
+			record.Missing = now.Add(time.Hour)
 		default:
 			record.Blockchain, record.FileID = keyB, id4
 		}
@@ -1330,16 +1334,19 @@ func TestUpdateRecords(t *testing.T) {
 		return record, true
 	})
 
-	entry1.records[0].Version, entry1.records[2].Block, entry2.records[0].Missing, entry3.records[0].Gone = 4, 2, now, now.Add(time.Hour)
+	entry1.records[0].Version, entry1.records[2].Block, entry2.records[0].Missing, entry3.records[0].Missing = 4, 2, now, now.Add(time.Hour)
 
 	if len(unlisted) != 0 || flushes != 1 {
 		t.Fatalf("values changed: %d files left the ledger, %d flushes of the file with the ledger", len(unlisted), flushes)
 	}
 	testSwarmExpectFiles(t, "values changed", wh, entry1, entry2, entry3, entry4, entry5)
 
-	blockchains := wh.MissingBlockchains()
+	blockchains := wh.MissingBlockchains(now)
 	if len(blockchains) != 1 || !bytes.Equal(blockchains[0], keyA) {
 		t.Fatalf("values changed: %d blockchains with a file record that is missing", len(blockchains))
+	}
+	if blockchains := wh.MissingBlockchains(now.Add(-time.Second)); len(blockchains) != 0 {
+		t.Fatalf("values changed: %d blockchains with a file record that is missing since a second before", len(blockchains))
 	}
 
 	// A change that is not written is not stored, and no file leaves the ledger.
@@ -1391,7 +1398,7 @@ func TestUpdateRecords(t *testing.T) {
 	entry1.records = []FileRecord{entry1.records[0]}
 	testSwarmExpectFiles(t, "last file records removed", wh, entry1, entry4)
 
-	if wh.HasBlockchain(keyA) || wh.CountRecords(keyA) != 0 || len(wh.MissingBlockchains()) != 0 {
+	if wh.HasBlockchain(keyA) || wh.CountRecords(keyA) != 0 || len(wh.MissingBlockchains(now.Add(2*time.Hour))) != 0 {
 		t.Fatalf("last file records removed: blockchain A has a file")
 	}
 
@@ -1413,9 +1420,9 @@ func TestUpdateRecords(t *testing.T) {
 	}
 	testSwarmExpectFiles(t, "opened again", wh, entry1, entry4)
 
-	// File records that are gone in one blockchain and missing in another.
+	// File records that are missing in two blockchains, in one of them since an hour before.
 	testSwarmUpdate(t, wh, keyB, func(hash []byte, record FileRecord) (FileRecord, bool) {
-		record.Gone = now
+		record.Missing = now.Add(-time.Hour)
 		return record, true
 	})
 	testSwarmAdd(t, wh, hash3, keyA)
@@ -1424,12 +1431,19 @@ func TestUpdateRecords(t *testing.T) {
 		return record, true
 	})
 
-	blockchains = wh.MissingBlockchains()
+	blockchains = wh.MissingBlockchains(now)
 	slices.SortFunc(blockchains, bytes.Compare)
 	expected = [][]byte{keyA, keyB}
 	slices.SortFunc(expected, bytes.Compare)
 	if !slices.EqualFunc(blockchains, expected, bytes.Equal) {
-		t.Fatalf("the blockchains %x with a file record that is missing or gone, expected %x", blockchains, expected)
+		t.Fatalf("the blockchains %x with a file record that is missing, expected %x", blockchains, expected)
+	}
+
+	if blockchains = wh.MissingBlockchains(now.Add(-time.Minute)); len(blockchains) != 1 || !bytes.Equal(blockchains[0], keyB) {
+		t.Fatalf("the blockchains %x with a file record that is missing since a minute, expected %x", blockchains, keyB)
+	}
+	if blockchains = wh.MissingBlockchains(now.Add(-2 * time.Hour)); len(blockchains) != 0 {
+		t.Fatalf("the blockchains %x with a file record that is missing since two hours, expected none", blockchains)
 	}
 }
 
@@ -1564,9 +1578,9 @@ func TestRebuildLedger(t *testing.T) {
 	added, err = wh.RebuildLedger(func(add func(hash []byte, record FileRecord)) {
 		called++
 
-		add(hash1, FileRecord{Blockchain: keyA, FileID: id1, Version: 3, Block: 17, Missing: now, Gone: now})
+		add(hash1, FileRecord{Blockchain: keyA, FileID: id1, Version: 3, Block: 17, Missing: now})
 		add(hash5, FileRecord{Blockchain: keyA, FileID: id5, Version: 3, Block: 17})
-		add(hash2, FileRecord{Blockchain: keyA, FileID: id3, Version: 3, Block: 18, Missing: now, Gone: now})
+		add(hash2, FileRecord{Blockchain: keyA, FileID: id3, Version: 3, Block: 18, Missing: now})
 		add(hash1, FileRecord{Blockchain: keyB, FileID: id2, Version: 1, Block: 0})
 		add(hash1, FileRecord{Blockchain: keyA, FileID: id1, Version: 3, Block: 17})
 		add(hash3, FileRecord{Blockchain: keyA, FileID: id4, Version: 3, Block: 19})

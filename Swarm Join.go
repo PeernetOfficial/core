@@ -254,7 +254,7 @@ func (backend *Backend) swarmCacheJoins(blockchainPublicKey ed25519.PublicKey) b
 // swarmClosest returns the peers that a Join for the blockchain goes to: the gamma peers closest to the Peer ID of the blockchain that answered a lookup for it,
 // and the beta closest peers that answered on the second path of the lookup, each peer once. They are peers of the peer list. It returns when the lookup ends.
 // The lookup reports the owner of the blockchain with its blockchain record if the owner joined its swarm in the last 24 hours. A higher version in it than the one of a file record
-// that a file in the warehouse was downloaded for has that file record searched for again, see fileRecordsMissing: the peer learns of a new version while the owner is not in its peer list.
+// that a file in the warehouse was downloaded for makes that file record missing, see fileRecordsMissing: the peer learns of a new version while the owner is not in its peer list.
 func (backend *Backend) swarmClosest(blockchainPublicKey ed25519.PublicKey) (peers []*PeerInfo) {
 	search, err := backend.nodesDHT.FindBlockchain(blockchainPublicKey)
 	if err != nil {
@@ -267,7 +267,7 @@ func (backend *Backend) swarmClosest(blockchainPublicKey ed25519.PublicKey) (pee
 		select {
 		case result := <-search.Storing:
 			if record := result.StoringNode.Info.(*BlockchainStoring); record.Peer.PublicKey.Equal(blockchainPublicKey) {
-				backend.fileRecordsMissing(blockchainPublicKey, time.Now(), func(recordVersion, blockNumber uint64) bool {
+				backend.fileRecordsMissing(blockchainPublicKey, time.Now(), record.Version, func(recordVersion, blockNumber uint64) bool {
 					return recordVersion < record.Version
 				})
 			}
