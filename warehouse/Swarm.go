@@ -89,6 +89,7 @@ type swarmJSONRecord struct {
 func (wh *Warehouse) swarmRead() (err error) {
 	wh.swarmFiles = make(map[[hashSize]byte]*swarmFile)
 	wh.swarmBlockchains = make(map[[blockchainKeySize]byte]map[[hashSize]byte]struct{})
+	wh.swarmRecords = make(map[[blockchainKeySize]byte]uint64)
 
 	data, err := os.ReadFile(filepath.Join(wh.Directory, swarmFileName))
 	if err != nil && os.IsNotExist(err) {
@@ -159,6 +160,7 @@ func (wh *Warehouse) swarmSet(hash [hashSize]byte, record FileRecord) (added, ch
 		wh.swarmBlockchains[blockchain] = make(map[[hashSize]byte]struct{})
 	}
 	wh.swarmBlockchains[blockchain][hash] = struct{}{}
+	wh.swarmRecords[blockchain]++
 
 	return true, true
 }
@@ -175,6 +177,9 @@ func (wh *Warehouse) swarmUnset(hash [hashSize]byte) (removed bool) {
 
 		if delete(wh.swarmBlockchains[blockchain], hash); len(wh.swarmBlockchains[blockchain]) == 0 {
 			delete(wh.swarmBlockchains, blockchain)
+		}
+		if wh.swarmRecords[blockchain]--; wh.swarmRecords[blockchain] == 0 {
+			delete(wh.swarmRecords, blockchain)
 		}
 	}
 	delete(wh.swarmFiles, hash)
@@ -406,6 +411,44 @@ func (wh *Warehouse) HasBlockchain(blockchainPublicKey []byte) bool {
 	return len(wh.swarmBlockchains[[blockchainKeySize]byte(blockchainPublicKey)]) > 0
 }
 
+// CountRecords returns the count of file records of the blockchain with the Peer ID that a file was downloaded for, of files that are stored whole or in fragments.
+func (wh *Warehouse) CountRecords(blockchainPublicKey []byte) (count uint64) {
+	if len(blockchainPublicKey) != blockchainKeySize {
+		return 0
+	}
+
+	wh.swarmMutex.Lock()
+	defer wh.swarmMutex.Unlock()
+
+	return wh.swarmRecords[[blockchainKeySize]byte(blockchainPublicKey)]
+}
+
+// CountWhole returns the count of file records of the blockchain with the Peer ID that a file was downloaded for which the warehouse stores whole.
+// A file record is counted if the function returns true for it; it is called while the ledger is locked.
+func (wh *Warehouse) CountWhole(blockchainPublicKey []byte, counts func(record FileRecord) bool) (count uint64) {
+	if len(blockchainPublicKey) != blockchainKeySize {
+		return 0
+	}
+
+	wh.swarmMutex.Lock()
+	defer wh.swarmMutex.Unlock()
+
+	for hash := range wh.swarmBlockchains[[blockchainKeySize]byte(blockchainPublicKey)] {
+		entry := wh.swarmFiles[hash]
+		if !entry.whole {
+			continue
+		}
+
+		for _, record := range entry.records {
+			if bytes.Equal(record.Blockchain, blockchainPublicKey) && counts(record) {
+				count++
+			}
+		}
+	}
+
+	return count
+}
+
 // swarmDeleted removes a file that data was deleted of from the ledger, if the warehouse stores no data of the file any more. The caller holds the lock of the fragments.
 func (wh *Warehouse) swarmDeleted(hash []byte, hashA string) (status int, err error) {
 	if wh.storesData(hash, hashA) {
@@ -437,6 +480,7 @@ func (wh *Warehouse) swarmClear() (err error) {
 
 	wh.swarmFiles = make(map[[hashSize]byte]*swarmFile)
 	wh.swarmBlockchains = make(map[[blockchainKeySize]byte]map[[hashSize]byte]struct{})
+	wh.swarmRecords = make(map[[blockchainKeySize]byte]uint64)
 
 	return wh.swarmWrite()
 }

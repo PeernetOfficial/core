@@ -29,6 +29,7 @@ type Warehouse struct {
 	swarmMutex       sync.Mutex                                              // Synchronizes the access to the ledger. It is locked after the lock of the fragments.
 	swarmFiles       map[[hashSize]byte]*swarmFile                           // The ledger: the files that were downloaded, by their hash, each with the file records that it was downloaded for, see AddRecord.
 	swarmBlockchains map[[blockchainKeySize]byte]map[[hashSize]byte]struct{} // The files of the ledger by the blockchain of their file records.
+	swarmRecords     map[[blockchainKeySize]byte]uint64                      // Count of file records of the ledger for each blockchain.
 }
 
 // Init initializes the warehouse. It returns an error if the file with the ledger, see AddRecord, is not read.

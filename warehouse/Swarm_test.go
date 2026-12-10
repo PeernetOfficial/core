@@ -178,6 +178,25 @@ func testSwarmExpectFiles(t *testing.T, name string, wh *Warehouse, files ...tes
 		expected.Files = append(expected.Files, testSwarmJSON(file.hash, file.whole, file.records))
 	}
 
+	// The count of file records of each blockchain.
+	records := make(map[string]uint64)
+	for _, file := range files {
+		for _, record := range file.records {
+			records[string(record.Blockchain)]++
+		}
+	}
+	for key, expectedCount := range records {
+		if count := wh.CountRecords([]byte(key)); count != expectedCount {
+			t.Fatalf("%s: %d file records counted for blockchain %x, expected %d", name, count, key, expectedCount)
+		}
+	}
+
+	wh.swarmMutex.Lock()
+	if len(wh.swarmRecords) != len(records) {
+		t.Errorf("%s: file records counted for %d blockchains, expected %d", name, len(wh.swarmRecords), len(records))
+	}
+	wh.swarmMutex.Unlock()
+
 	blockchains := wh.Blockchains()
 	if len(blockchains) != len(counts) {
 		t.Fatalf("%s: %d blockchains, expected %d", name, len(blockchains), len(counts))
@@ -1056,4 +1075,74 @@ func TestDeleteFileUnlisted(t *testing.T) {
 	if _, _, status, _ := wh.FileExists(hash1); status != StatusFileNotFound {
 		t.Fatalf("file that is no longer listed: it is stored")
 	}
+}
+
+// TestCountWhole checks the count of file records of a blockchain whose file the warehouse stores whole: each file record of the blockchain that the function counts, of the files that are stored whole.
+func TestCountWhole(t *testing.T) {
+	wh := testWarehouse(t)
+	keyA, keyB := testSwarmKey(), testSwarmKey()
+	id1, id2, id3, id4 := uuid.NewV7(), uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
+
+	// File 1 and file 3 are stored whole, file 2 in a fragment.
+	hash1 := testSwarmCreate(t, wh, 1000)
+	data2, hash2 := testSwarmFragment(t, wh)
+	hash3 := testSwarmCreate(t, wh, 3000)
+
+	for _, add := range []struct {
+		hash   []byte
+		record FileRecord
+	}{
+		{hash1, testSwarmRec(keyA, id1, 3, 17)}, {hash1, testSwarmRec(keyA, id2, 3, 18)}, {hash1, testSwarmRec(keyB, id1, 1, 0)},
+		{hash2, testSwarmRec(keyA, id3, 3, 19)}, {hash3, testSwarmRec(keyA, id4, 4, 17)},
+	} {
+		if added, status, err := wh.AddRecord(add.hash, add.record); !added || status != StatusOK {
+			t.Fatalf("adding a file record: added %t, status %d: %v", added, status, err)
+		}
+	}
+
+	expect := func(name string, key []byte, expected uint64, counts func(record FileRecord) bool) {
+		t.Helper()
+
+		count := wh.CountWhole(key, func(record FileRecord) bool {
+			if !bytes.Equal(record.Blockchain, key) {
+				t.Errorf("%s: called with a file record of blockchain %x", name, record.Blockchain)
+			}
+			return counts(record)
+		})
+		if count != expected {
+			t.Fatalf("%s: %d file records counted, expected %d", name, count, expected)
+		}
+	}
+
+	all := func(record FileRecord) bool { return true }
+
+	expect("blockchain A", keyA, 3, all)
+	expect("blockchain A, version 3", keyA, 2, func(record FileRecord) bool { return record.Version == 3 })
+	expect("blockchain A, block 17", keyA, 2, func(record FileRecord) bool { return record.Block == 17 })
+	expect("blockchain A, File ID 2", keyA, 1, func(record FileRecord) bool { return record.FileID == id2 })
+	expect("blockchain A, none", keyA, 0, func(record FileRecord) bool { return false })
+	expect("blockchain B", keyB, 1, all)
+	expect("blockchain that no file was downloaded for", testSwarmKey(), 0, all)
+
+	if count := wh.CountWhole(keyA[:31], all); count != 0 || wh.CountRecords(keyA[:31]) != 0 || wh.CountRecords(testSwarmKey()) != 0 {
+		t.Fatalf("Peer ID of 31 bytes: %d file records counted", count)
+	}
+	if countA, countB := wh.CountRecords(keyA), wh.CountRecords(keyB); countA != 4 || countB != 1 {
+		t.Fatalf("%d file records of blockchain A and %d of blockchain B, expected 4 and 1", countA, countB)
+	}
+
+	// The fragments that complete file 2 are stored: its file record counts.
+	for number := 1; number < 3; number++ {
+		if _, status, err := wh.WriteFragment(hash2, 3*testFragmentSize, uint64(number*testFragmentSize), data2[number*testFragmentSize:(number+1)*testFragmentSize]); status != StatusOK {
+			t.Fatalf("writing fragment %d: status %d: %v", number, status, err)
+		}
+	}
+	expect("blockchain A, file 2 stored whole", keyA, 4, all)
+
+	// File 1 is deleted.
+	if status, err := wh.DeleteFile(hash1); status != StatusOK {
+		t.Fatalf("deleting file 1: status %d: %v", status, err)
+	}
+	expect("blockchain A, file 1 deleted", keyA, 2, all)
+	expect("blockchain B, file 1 deleted", keyB, 0, all)
 }

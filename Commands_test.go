@@ -151,7 +151,7 @@ func TestAnnouncementResponseAddresses(t *testing.T) {
 		{protocol.ResponseASelf, 3, false, 0, 0, 0},
 		{protocol.ResponseAPeer, 3, false, 0, 0, 0},
 		{protocol.ResponseBBlockchain, 0, true, 0, 1, protocol.BlockchainFlagCompleteBlocks | protocol.BlockchainFlagCompleteFiles},
-		{protocol.ResponseBBlockchain, 0, true, 1, 5, protocol.BlockchainFlagCompleteBlocks},
+		{protocol.ResponseBBlockchain, 0, true, 1, 5, protocol.BlockchainFlagCompleteBlocks | protocol.BlockchainFlagCompleteFiles},
 	}
 
 	if len(records) != len(expected) {

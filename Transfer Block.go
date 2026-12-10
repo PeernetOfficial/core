@@ -16,6 +16,7 @@ import (
 	"github.com/PeernetOfficial/core/blockchain"
 	"github.com/PeernetOfficial/core/pdt"
 	"github.com/PeernetOfficial/core/protocol"
+	"github.com/PeernetOfficial/core/warehouse"
 )
 
 // blockchainFlagsOwn are the flags of the blockchain record of the own blockchain: the peer stores the blocks 0 to height-1, and every file of its file records is considered as stored, without checking.
@@ -23,7 +24,8 @@ import (
 const blockchainFlagsOwn = protocol.BlockchainFlagCompleteBlocks | protocol.BlockchainFlagCompleteFiles
 
 // storedBlockchain returns what the peer stores of the blockchain if it stores a block of it: the version, the count of blocks, and the flags of its blockchain record.
-// COMPLETE_BLOCKS is set if the blocks stored are the blocks 0 to count-1. The peer stores its own blockchain, see blockchainFlagsOwn, and blocks of other blockchains in the blockchain cache.
+// COMPLETE_BLOCKS is set if the blocks stored are the blocks 0 to count-1. The peer stores its own blockchain, see blockchainFlagsOwn, and blocks of other blockchains in the blockchain cache:
+// COMPLETE_FILES is set for them if the warehouse stores every file of their file records, see storedFiles.
 func (backend *Backend) storedBlockchain(publicKey ed25519.PublicKey) (version, count uint64, flags uint8, found bool) {
 	if publicKey.Equal(backend.peerPublicKey) {
 		_, height, version := backend.UserBlockchain.Header()
@@ -43,8 +45,28 @@ func (backend *Backend) storedBlockchain(publicKey ed25519.PublicKey) (version, 
 	if header.Height == header.Count {
 		flags = protocol.BlockchainFlagCompleteBlocks
 	}
+	if backend.storedFiles(header) {
+		flags |= protocol.BlockchainFlagCompleteFiles
+	}
 
 	return header.Version, header.Count, flags, header.Count > 0
+}
+
+// storedFiles returns whether the warehouse stores, whole, the file of every file record in the blocks that the blockchain cache stores of the blockchain. It compares two counts and reads no block:
+// the count of file records in the blocks stored, which the header of the blockchain file holds, and the count of file records of the ledger of the warehouse for the blockchain,
+// see warehouse.AddRecord, whose block is stored in the version stored and whose file the warehouse stores whole. Blocks without a file record have every file stored.
+// A file record of a blockchain counts once: the same content under two File IDs is stored for both once the file was downloaded for both.
+// The file records of the ledger are counted only if the ledger has as many for the blockchain as the blocks stored hold: a peer that stores a few files of a blockchain counts none.
+func (backend *Backend) storedFiles(header *blockchain.MultiBlockchainHeader) bool {
+	if header.Stats.CountFileRecords == 0 {
+		return true
+	} else if backend.UserWarehouse == nil || backend.UserWarehouse.CountRecords(header.PublicKey) < header.Stats.CountFileRecords {
+		return false
+	}
+
+	return backend.UserWarehouse.CountWhole(header.PublicKey, func(record warehouse.FileRecord) bool {
+		return record.Version == header.Version && header.IsStored(record.Block)
+	}) == header.Stats.CountFileRecords
 }
 
 // storedBlocks returns the blocks that the peer stores of the blockchain in the given version, as block ranges in ascending order, and a function that returns the block with the number.
