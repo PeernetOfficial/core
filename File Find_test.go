@@ -147,7 +147,8 @@ func testFileFind(t *testing.T, uri *URI, sources ...*testFileSource) (file bloc
 		list = append(list, &source.blockSource)
 	}
 
-	file, version, blockNumber, folder, err := (&Backend{}).fileFindSources(uri.PeerID, nil, list, target)
+	found, err := (&Backend{}).fileFindSources(uri.PeerID, nil, list, target)
+	file, version, blockNumber, folder := found.file, found.version, found.blockNumber, found.folder
 
 	if err == nil && !folder && !slices.ContainsFunc(sources, func(source *testFileSource) bool {
 		return source.version == version && blockNumber < uint64(len(source.blocks)) && testBlockHasFile(source.blocks[blockNumber], uri.PeerID, file.ID)
@@ -880,7 +881,7 @@ func TestFindFileStopped(t *testing.T) {
 		target, _ := newFileTarget(uri)
 		source := testFileSourceNew(0, blocks)
 
-		if _, _, _, _, err := (&Backend{}).fileFindSources(chain.publicKey, stop, []*blockSource{&source.blockSource}, target); err != ErrFindFileStopped || len(source.reads) != 0 {
+		if _, err := (&Backend{}).fileFindSources(chain.publicKey, stop, []*blockSource{&source.blockSource}, target); err != ErrFindFileStopped || len(source.reads) != 0 {
 			t.Fatalf("URI %s: %d blocks read: %v", uri, len(source.reads), err)
 		}
 	}
@@ -917,7 +918,7 @@ func TestFindFileStoppedRead(t *testing.T) {
 			return read(blockNumber)
 		}
 
-		if _, _, _, _, err := (&Backend{}).fileFindSources(chain.publicKey, stop, []*blockSource{&source.blockSource}, target); err != ErrFindFileStopped || len(source.reads) != 2 {
+		if _, err := (&Backend{}).fileFindSources(chain.publicKey, stop, []*blockSource{&source.blockSource}, target); err != ErrFindFileStopped || len(source.reads) != 2 {
 			t.Fatalf("URI %s: blocks read %v: %v", uri, source.reads, err)
 		}
 	}
@@ -1430,7 +1431,8 @@ func TestFindFileAsk(t *testing.T) {
 	}
 }
 
-// TestFindFileReported checks that a peer that several peers report as storing the blockchain is asked once which blocks it stores.
+// TestFindFileReported checks that a peer that several peers report as storing the blockchain is asked once which blocks it stores,
+// and that the blockchain record of the owner of the blockchain is returned: the one with the latest time.
 func TestFindFileReported(t *testing.T) {
 	testRootPeers(t)
 
@@ -1445,20 +1447,36 @@ func TestFindFileReported(t *testing.T) {
 
 	// Each peer that the lookup asks reports the publisher twice: as the peer of the peer list, and as a peer with an address.
 	asked := 0
+	recordTime := time.Now().Add(-time.Hour)
 	backend.nodesDHT.SendRequest = func(request *dht.InformationRequest) {
 		for _, node := range request.Nodes {
 			asked++
 			request.QueueResult(&dht.NodeMessage{SenderID: node.ID, SenderInfo: node.Info, Storing: []*dht.Node{
-				{ID: key, Info: &BlockchainStoring{Peer: peer}},
-				{ID: key, Info: &BlockchainStoring{Peer: &PeerInfo{Backend: backend, PublicKey: key, isVirtual: true}}},
+				{ID: key, Info: &BlockchainStoring{Peer: peer, Version: 1, Count: 5, Time: recordTime.Add(time.Minute)}},
+				{ID: key, Info: &BlockchainStoring{Peer: &PeerInfo{Backend: backend, PublicKey: key, isVirtual: true}, Version: 2, Count: 6, Time: recordTime.Add(2 * time.Minute)}},
+				{ID: key, Info: &BlockchainStoring{Peer: peer, Version: 3, Count: 7, Time: recordTime}},
 			}})
 			request.Done()
 		}
 	}
 
-	sources, err := backend.fileFindPeers(key, nil)
+	sources, ownerRecord, err := backend.fileFindPeers(key, nil)
 	if err != nil || len(sources) != 1 || sources[0].peer != peer || !slices.Equal(sources[0].stored, testRanges(0, 5)) {
 		t.Fatalf("%d sources: %v", len(sources), err)
+	}
+	if ownerRecord == nil || ownerRecord.Version != 2 || ownerRecord.Count != 6 {
+		t.Fatalf("blockchain record of the owner: %+v", ownerRecord)
+	}
+
+	// A blockchain whose owner is not reported: the peers report the publisher as a peer that stores it.
+	if _, ownerRecord, err := backend.fileFindPeers(other.peerPublicKey, nil); err != nil || ownerRecord != nil {
+		t.Fatalf("blockchain whose owner is not reported: blockchain record %+v: %v", ownerRecord, err)
+	}
+	packets.reset()
+	asked = 0
+
+	if _, _, err := backend.fileFindPeers(key, nil); err != nil {
+		t.Fatal(err)
 	}
 	if _, _, swarms, _ := packets.reset(); asked != 2 || swarms != 1 {
 		t.Fatalf("%d peers asked by the lookup, %d Swarm messages sent", asked, swarms)

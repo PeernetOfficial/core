@@ -33,6 +33,7 @@ func Init(UserAgent string, ConfigFilename string, Filters *Filters, ConfigOut i
 		Stdout:         newMultiWriter(),
 	}
 	backend.swarms.wake = make(chan struct{}, 1)
+	backend.fileRecords = make(chan struct{}, 1)
 
 	if Filters != nil {
 		backend.Filters = *Filters
@@ -87,9 +88,10 @@ func Init(UserAgent string, ConfigFilename string, Filters *Filters, ConfigOut i
 // Connect starts bootstrapping and local peer discovery.
 func (backend *Backend) Connect() {
 	go func() {
-		// The swarm of the own blockchain is joined and its keywords are announced after the routing table refresh at startup.
+		// The swarm of the own blockchain is joined and its keywords are announced after the routing table refresh at startup. The file records that are missing are searched for from then on.
 		backend.bootstrapKademlia()
 		go backend.autoAnnounceKeywords()
+		go backend.autoFileRecords()
 		backend.autoSwarmJoin()
 	}()
 	go backend.bootstrap()
@@ -119,6 +121,7 @@ type Backend struct {
 	listings              blockchainListings       // Listings of DHT B: peers that joined the swarm of a blockchain.
 	swarms                swarms                   // Swarms that this peer joined.
 	downloads             fileDownloads            // Downloads of files that are running, see FileDownload.
+	fileRecords           chan struct{}            // Signals that file records were marked as missing, see fileRecordsWake: they are searched for at once.
 	keywords              keywordListings          // Keyword listings of DHT C: peers that announced a keyword of their blockchain.
 	keywordsOwn           keywordsOwn              // Keywords of the own blockchain that are announced in DHT C.
 

@@ -17,7 +17,9 @@ in the file "swarm.json" in its directory:
           "blockchain": "<Peer ID of the blockchain, 64 hex characters>",
           "file": "<File ID, UUID text form>",
           "version": 3,
-          "block": 17
+          "block": 17,
+          "missing": "2026-12-10T18:00:00Z",
+          "gone": "2026-12-10T19:00:00Z"
         }
       ]
     }
@@ -25,6 +27,8 @@ in the file "swarm.json" in its directory:
 }
 
 A record names the file record by the blockchain and the File ID, and the block that holds it by the version of the blockchain and the block number.
+"missing" is the time since which the file record is searched for again: the blocks that were stored of the blockchain were deleted for a new version. "gone" is the time of the first search
+that showed that the blockchain has no such file record. A record has neither while its file record is in the block named.
 The file is read when the warehouse is initialized and held in memory, by file and by blockchain. It is written whole with each change: to a new file, which is flushed to disk and then takes its place.
 */
 
@@ -39,6 +43,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 	"uuid"
 )
 
@@ -57,6 +62,8 @@ type FileRecord struct {
 	FileID     uuid.UUID // File ID of the file record
 	Version    uint64    // Version of the blockchain that the block is of
 	Block      uint64    // Number of the block that holds the file record
+	Missing    time.Time // Time since which the file record is searched for again, in seconds. Zero for a file record that is in the block named.
+	Gone       time.Time // Time of the first search that showed that the blockchain has no such file record, in seconds. Zero for a file record that no search showed as gone.
 }
 
 // swarmFile is a file of the ledger.
@@ -79,10 +86,39 @@ type swarmJSONFile struct {
 
 // swarmJSONRecord is a file record that a file was downloaded for.
 type swarmJSONRecord struct {
-	Blockchain string `json:"blockchain"` // Peer ID of the blockchain, in hex
-	File       string `json:"file"`       // File ID, in UUID text form
-	Version    uint64 `json:"version"`    // Version of the blockchain
-	Block      uint64 `json:"block"`      // Number of the block that holds the file record
+	Blockchain string `json:"blockchain"`        // Peer ID of the blockchain, in hex
+	File       string `json:"file"`              // File ID, in UUID text form
+	Version    uint64 `json:"version"`           // Version of the blockchain
+	Block      uint64 `json:"block"`             // Number of the block that holds the file record
+	Missing    string `json:"missing,omitempty"` // Time since which the file record is searched for again, RFC 3339 in UTC
+	Gone       string `json:"gone,omitempty"`    // Time of the first search that showed the file record as gone, RFC 3339 in UTC
+}
+
+// swarmTime returns a time of a record as the file with the ledger states it: in seconds, in UTC. It is empty for the zero time.
+func swarmTime(value time.Time) string {
+	if value.IsZero() {
+		return ""
+	}
+
+	return value.UTC().Format(time.RFC3339)
+}
+
+// swarmTimeParse returns the time that the file with the ledger states for a record. The zero time is returned for an empty text.
+func swarmTimeParse(text string) (value time.Time, err error) {
+	if text == "" {
+		return value, nil
+	}
+
+	return time.Parse(time.RFC3339, text)
+}
+
+// swarmSeconds returns the time in seconds, as a record stores it.
+func swarmSeconds(value time.Time) time.Time {
+	if value.IsZero() {
+		return value
+	}
+
+	return time.Unix(value.Unix(), 0).UTC()
 }
 
 // swarmRead reads the file with the ledger. A warehouse without the file has no file in the ledger. The caller holds the lock of the ledger.
@@ -120,7 +156,17 @@ func (wh *Warehouse) swarmRead() (err error) {
 				return fmt.Errorf("%s: invalid File ID '%s'", swarmFileName, recordA.File)
 			}
 
-			wh.swarmSet([hashSize]byte(hash), FileRecord{Blockchain: blockchain, FileID: fileID, Version: recordA.Version, Block: recordA.Block})
+			missing, err := swarmTimeParse(recordA.Missing)
+			if err != nil {
+				return fmt.Errorf("%s: invalid time '%s'", swarmFileName, recordA.Missing)
+			}
+
+			gone, err := swarmTimeParse(recordA.Gone)
+			if err != nil {
+				return fmt.Errorf("%s: invalid time '%s'", swarmFileName, recordA.Gone)
+			}
+
+			wh.swarmSet([hashSize]byte(hash), FileRecord{Blockchain: blockchain, FileID: fileID, Version: recordA.Version, Block: recordA.Block, Missing: missing, Gone: gone})
 		}
 
 		if entry := wh.swarmFiles[[hashSize]byte(hash)]; entry != nil {
@@ -132,7 +178,7 @@ func (wh *Warehouse) swarmRead() (err error) {
 }
 
 // swarmSet sets the file record as one that the file was downloaded for. A file has each file record once, by its blockchain and File ID:
-// a record that the file has is set to the version and the block given. It returns whether the record is new for the file, and whether the ledger changed.
+// a record that the file has is set to the version, the block and the times given. It returns whether the record is new for the file, and whether the ledger changed.
 // The caller holds the lock of the ledger.
 func (wh *Warehouse) swarmSet(hash [hashSize]byte, record FileRecord) (added, changed bool) {
 	entry := wh.swarmFiles[hash]
@@ -141,13 +187,15 @@ func (wh *Warehouse) swarmSet(hash [hashSize]byte, record FileRecord) (added, ch
 		wh.swarmFiles[hash] = entry
 	}
 
+	record.Missing, record.Gone = swarmSeconds(record.Missing), swarmSeconds(record.Gone)
+
 	for n := range entry.records {
 		if existing := &entry.records[n]; bytes.Equal(existing.Blockchain, record.Blockchain) && existing.FileID == record.FileID {
-			if existing.Version == record.Version && existing.Block == record.Block {
+			if existing.Version == record.Version && existing.Block == record.Block && existing.Missing.Equal(record.Missing) && existing.Gone.Equal(record.Gone) {
 				return false, false
 			}
 
-			existing.Version, existing.Block = record.Version, record.Block
+			existing.Version, existing.Block, existing.Missing, existing.Gone = record.Version, record.Block, record.Missing, record.Gone
 			return false, true
 		}
 	}
@@ -195,7 +243,7 @@ func (wh *Warehouse) swarmWrite() (err error) {
 	for hash, entry := range wh.swarmFiles {
 		file := swarmJSONFile{Hash: hex.EncodeToString(hash[:]), Whole: entry.whole, Records: make([]swarmJSONRecord, 0, len(entry.records))}
 		for _, record := range entry.records {
-			file.Records = append(file.Records, swarmJSONRecord{Blockchain: hex.EncodeToString(record.Blockchain), File: record.FileID.String(), Version: record.Version, Block: record.Block})
+			file.Records = append(file.Records, swarmJSONRecord{Blockchain: hex.EncodeToString(record.Blockchain), File: record.FileID.String(), Version: record.Version, Block: record.Block, Missing: swarmTime(record.Missing), Gone: swarmTime(record.Gone)})
 		}
 
 		content.Files = append(content.Files, file)
@@ -278,6 +326,7 @@ func (wh *Warehouse) swarmInit() (err error) {
 
 // AddRecord stores that the file was downloaded for the file record, which is named by its blockchain and its File ID, with the version and the number of the block that holds it.
 // A file may be downloaded for several file records, of one blockchain or of several. added is false if the file has the file record already: it is then set to the version and the block given.
+// The file record was found in that block: it is neither missing nor gone, whatever the record states.
 // The warehouse has to store data of the file: the file whole, or a fragment of it. Otherwise StatusFileNotFound is returned.
 // The file records of a file are removed when the file is deleted, see DeleteFile, DeleteFragments and DeleteWarehouse, and at start if the warehouse stores no data of the file.
 // Return status codes: StatusInvalidHash, StatusInvalidBlockchain, StatusFileNotFound, StatusErrorWriteFile, StatusOK
@@ -290,6 +339,7 @@ func (wh *Warehouse) AddRecord(hash []byte, record FileRecord) (added bool, stat
 	}
 
 	hashKey := [hashSize]byte(hash)
+	record.Missing, record.Gone = time.Time{}, time.Time{}
 
 	// The lock of the fragments is held from the check of the file on: the file is not deleted in between.
 	wh.fragmentsMutex.Lock()
@@ -409,6 +459,116 @@ func (wh *Warehouse) HasBlockchain(blockchainPublicKey []byte) bool {
 	defer wh.swarmMutex.Unlock()
 
 	return len(wh.swarmBlockchains[[blockchainKeySize]byte(blockchainPublicKey)]) > 0
+}
+
+// UpdateRecords calls the function with each file record of the blockchain with the Peer ID that a file was downloaded for, and stores what it returns: the version, the block and the times of the record.
+// A record that the function does not keep is removed. A file whose last record is removed leaves the ledger: its hash is returned, and the warehouse stores the file as before.
+// The function is called while the ledger is locked. The ledger is written once if a record changed; if it is not written, no change is stored.
+func (wh *Warehouse) UpdateRecords(blockchainPublicKey []byte, update func(hash []byte, record FileRecord) (updated FileRecord, keep bool)) (unlisted [][]byte, err error) {
+	if len(blockchainPublicKey) != blockchainKeySize {
+		return nil, errors.New("invalid Peer ID of the blockchain")
+	}
+
+	wh.swarmMutex.Lock()
+	defer wh.swarmMutex.Unlock()
+
+	// The files of the blockchain as they are listed. Those that change are set again if the ledger is not written.
+	var hashes [][hashSize]byte
+	for hash := range wh.swarmBlockchains[[blockchainKeySize]byte(blockchainPublicKey)] {
+		hashes = append(hashes, hash)
+	}
+
+	before := make(map[[hashSize]byte]*swarmFile)
+
+	for _, hash := range hashes {
+		entry := wh.swarmFiles[hash]
+		changed := false
+		var records []FileRecord
+
+		for _, record := range entry.records {
+			if !bytes.Equal(record.Blockchain, blockchainPublicKey) {
+				records = append(records, record)
+				continue
+			}
+
+			given := record
+			given.Blockchain = bytes.Clone(record.Blockchain)
+
+			updated, keep := update(bytes.Clone(hash[:]), given)
+			if !keep {
+				changed = true
+				continue
+			}
+
+			updated.Missing, updated.Gone = swarmSeconds(updated.Missing), swarmSeconds(updated.Gone)
+			if updated.Version != record.Version || updated.Block != record.Block || !updated.Missing.Equal(record.Missing) || !updated.Gone.Equal(record.Gone) {
+				record.Version, record.Block, record.Missing, record.Gone = updated.Version, updated.Block, updated.Missing, updated.Gone
+				changed = true
+			}
+			records = append(records, record)
+		}
+
+		if !changed {
+			continue
+		}
+
+		before[hash] = entry
+		wh.swarmReplace(hash, entry.whole, records)
+
+		if len(records) == 0 {
+			unlisted = append(unlisted, bytes.Clone(hash[:]))
+		}
+	}
+
+	if len(before) == 0 {
+		return nil, nil
+	}
+
+	if err = wh.swarmWrite(); err != nil {
+		for hash, entry := range before {
+			wh.swarmReplace(hash, entry.whole, entry.records)
+		}
+
+		return nil, err
+	}
+
+	return unlisted, nil
+}
+
+// swarmReplace sets the file records of the file to the given ones. A file without a file record is removed from the ledger. The caller holds the lock of the ledger.
+func (wh *Warehouse) swarmReplace(hash [hashSize]byte, whole bool, records []FileRecord) {
+	wh.swarmUnset(hash)
+
+	for _, record := range records {
+		wh.swarmSet(hash, record)
+	}
+
+	if entry := wh.swarmFiles[hash]; entry != nil {
+		entry.whole = whole
+	}
+}
+
+// MissingBlockchains returns the blockchains with a file record that is searched for again: one that is missing or gone. Each one is returned once by its Peer ID, in any order.
+func (wh *Warehouse) MissingBlockchains() (blockchains [][]byte) {
+	wh.swarmMutex.Lock()
+	defer wh.swarmMutex.Unlock()
+
+	var found [][blockchainKeySize]byte
+
+	for _, entry := range wh.swarmFiles {
+		for _, record := range entry.records {
+			if record.Missing.IsZero() && record.Gone.IsZero() {
+				continue
+			}
+
+			if blockchain := [blockchainKeySize]byte(record.Blockchain); !slices.Contains(found, blockchain) {
+				found = append(found, blockchain)
+				blockchains = append(blockchains, bytes.Clone(record.Blockchain))
+			}
+		}
+	}
+
+	return blockchains
 }
 
 // CountRecords returns the count of file records of the blockchain with the Peer ID that a file was downloaded for, of files that are stored whole or in fragments.

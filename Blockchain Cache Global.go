@@ -51,7 +51,8 @@ const blockchainCacheFlush = 5 * time.Minute
 // The blocks of a blockchain are kept while a reason is set for it. The cache sets the reasons, see cacheReasonX. Each reason is switched on or off in the settings, with the time in hours
 // for which it keeps a blockchain; a time of 0 keeps it without an end. A reason asks for the copy of the blockchain, which the cache downloads from block 0 on,
 // or it keeps the blocks that are stored, see storeBlock. The reason File has no settings: it is set with a file that is downloaded for a file record of the blockchain,
-// and is removed once the warehouse stores no such file, see downloaded. The blockchain file of a blockchain that no reason is left for is deleted.
+// and is removed once the warehouse stores no such file, see downloaded. After a new version of the blockchain the file records of those files are searched for again, see Backend.fileRecordsSearch.
+// The blockchain file of a blockchain that no reason is left for is deleted.
 // A blockchain file that is marked as permanent is kept without a reason and without an end, and the mark asks for the copy of the blockchain as a reason does.
 type BlockchainCache struct {
 	BlockchainDirectory string // The directory of the blockchain files.
@@ -431,16 +432,21 @@ func (cache *BlockchainCache) expireBlockchain(publicKey ed25519.PublicKey, now 
 // SeenBlockchainVersion shall be called with information about another peer's blockchain. It updates what the cache stores of the blockchain if a reason is set to keep it.
 // If the reported version number is newer, all existing blocks are immediately deleted.
 // If a reason asks for the copy, it requests the blocks below the height the peer reports that the cache does not hold yet, while the copy and the cache have room for them.
+// A file record that a file in the warehouse was downloaded for is searched for again if its block is of another version, or at or above the height, see Backend.fileRecordsMissing.
 func (cache *BlockchainCache) SeenBlockchainVersion(peer *PeerInfo) {
 	cache.peerLock.Lock(string(peer.PublicKey))
 	defer cache.peerLock.Unlock(string(peer.PublicKey))
+
+	version, height := peer.BlockchainVersion, peer.BlockchainHeight
+
+	cache.backend.fileRecordsMissing(peer.PublicKey, time.Now(), func(recordVersion, blockNumber uint64) bool {
+		return recordVersion != version || blockNumber >= height
+	})
 
 	isKept, isCopy := cache.isKept(peer.PublicKey)
 	if !isKept {
 		return
 	}
-
-	version, height := peer.BlockchainVersion, peer.BlockchainHeight
 
 	header, found, err := cache.Store.ReadBlockchainHeader(peer.PublicKey)
 	if err != nil {
@@ -492,6 +498,7 @@ func (cache *BlockchainCache) deleteBlockchain(header *blockchain.MultiBlockchai
 // A block is stored if the setting of the reason is on, or while another reason is set for the blockchain, and while the blockchain file of the blockchain and the cache have room for a block of the maximum size.
 // If the setting of the reason is on, the reason is set with the block that is stored: it keeps the blocks that are stored.
 // A block of a higher version than the blocks stored replaces them. A block of a lower version is refused.
+// A block of a higher version than the one of a file record that a file in the warehouse was downloaded for has that file record searched for again, see Backend.fileRecordsMissing.
 // It waits for a running update of the copy to end.
 func (cache *BlockchainCache) storeBlock(publicKey ed25519.PublicKey, raw []byte, number uint8) (err error) {
 	cache.peerLock.Lock(string(publicKey))
@@ -519,6 +526,10 @@ func (cache *BlockchainCache) storeBlock(publicKey ed25519.PublicKey, raw []byte
 
 	if !found {
 		header = blockchain.NewBlockchainHeader(publicKey, block.BlockchainVersion)
+
+		cache.backend.fileRecordsMissing(publicKey, time.Now(), func(recordVersion, blockNumber uint64) bool {
+			return recordVersion < block.BlockchainVersion
+		})
 	}
 
 	if cache.reserve(header, 1) == 0 {
