@@ -451,6 +451,7 @@ Just like with the add file function, the file must be already stored in the War
 The files are identified by their IDs. If an ID is not set, this function fails with HTTP 400. The size field is ignored; it will be automatically set to the file size identified by the hash (via the Warehouse).
 
 Note as this replaces the previous file record on the blockchain, all details (including special metadata fields) must be included.
+The file record is replaced where it is: it stays in its block and keeps its date, and the blockchain gets a new version. A file whose ID the blockchain does not have is added.
 
 ```
 Request:    POST /blockchain/file/update with JSON structure apiBlockAddFiles

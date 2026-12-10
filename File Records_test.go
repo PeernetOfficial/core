@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -941,4 +942,82 @@ func TestFileRecordsRebuild(t *testing.T) {
 
 	backend.GlobalBlockchainCache, backend.UserWarehouse = cache, nil
 	backend.fileRecordsRebuild()
+}
+
+// TestFileRecordsRenamed checks the search for the file records of downloaded files after the publisher gave one of its files another name, which is a new version of its blockchain:
+// each file record is found again in its block, also the one that was replaced, and none is gone.
+func TestFileRecordsRenamed(t *testing.T) {
+	testRootPeers(t)
+
+	owner, networkOwner := testFindBackend(t)
+	key := owner.peerPublicKey
+	chain := owner.UserBlockchain
+
+	backend, network := testRecordsBackend(t)
+	cache := testBlockchainCache(t, backend)
+	if err := cache.downloaded(key); err != nil {
+		t.Fatal(err)
+	}
+
+	// The publisher has 10 file records, one per block from block 1 on, with the File IDs that its blockchain sets. The peer downloaded the files 0, 4 and 9.
+	testFileBlock(t, chain)
+
+	var published []blockchain.BlockRecordFile
+	hashes := make(map[int][]byte)
+
+	for n := 0; n < 10; n++ {
+		file := testFileRecord(uuid.Nil(), "Files", fmt.Sprintf("file %d", n))
+		if n == 0 || n == 4 || n == 9 {
+			hashes[n] = testRecordsFile(t, backend)
+			file.Hash = hashes[n]
+		}
+
+		list := []blockchain.BlockRecordFile{file}
+		if _, _, status := chain.AddFiles(list); status != blockchain.StatusOK {
+			t.Fatalf("adding file %d: status %d", n, status)
+		}
+		published = append(published, list[0])
+
+		if hash, ok := hashes[n]; ok {
+			testRecordsAdd(t, backend, hash, key, list[0].ID, 0, uint64(n+1))
+		}
+
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	testFindConnect(backend, network, owner, networkOwner)
+
+	// The files 0 and 9 get another name, one after the other. After each one the file records are missing, and the search finds each one in its block of the new version.
+	for round, n := range []int{0, 9} {
+		version := uint64(round + 1)
+
+		published[n].Tags = []blockchain.BlockRecordFileTag{blockchain.TagFromText(blockchain.TagName, fmt.Sprintf("renamed %d", n))}
+		if height, newVersion, status := chain.ReplaceFiles([]blockchain.BlockRecordFile{published[n]}); status != blockchain.StatusOK || height != 11 || newVersion != version {
+			t.Fatalf("file %d renamed: status %d, height %d, version %d", n, status, height, newVersion)
+		}
+
+		now := time.Unix(time.Now().Unix(), 0).UTC()
+		backend.fileRecordsMissing(key, now, func(recordVersion, blockNumber uint64) bool { return recordVersion < version })
+
+		for number, hash := range hashes {
+			if record, found := testRecordsGet(backend, hash, key, published[number].ID); !found || !record.Missing.Equal(now) {
+				t.Fatalf("file %d renamed: file record of file %d listed %t, missing since %s", n, number, found, record.Missing)
+			}
+		}
+
+		backend.fileRecordsSearch(key, now)
+
+		for number, hash := range hashes {
+			record, found := testRecordsGet(backend, hash, key, published[number].ID)
+			if !found || !record.Missing.IsZero() || !record.Gone.IsZero() || record.Version != version || record.Block != uint64(number+1) {
+				t.Fatalf("file %d renamed: file record of file %d listed %t, %+v, expected block %d of version %d", n, number, found, record, number+1, version)
+			} else if !testRecordsStored(backend, hash) {
+				t.Fatalf("file %d renamed: file %d is deleted", n, number)
+			}
+		}
+	}
+
+	if len(backend.UserWarehouse.MissingBlockchains()) != 0 {
+		t.Fatalf("a file record is missing after the search")
+	}
 }

@@ -7,6 +7,7 @@ Author:     Peter Kleissner
 package core
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
@@ -1522,4 +1523,55 @@ func TestFindFileStop(t *testing.T) {
 		t.Fatalf("search did not return within 5 seconds after it was stopped")
 	}
 	t.Logf("search stopped after %s", time.Since(started).Round(time.Millisecond))
+}
+
+// TestFindFileReplaced checks that each file record of a blockchain is found by its File ID after one of them was replaced, which the update of a file is: in the same block, in the new version.
+func TestFindFileReplaced(t *testing.T) {
+	testRootPeers(t)
+
+	backend, _ := testFindBackend(t)
+	chain := backend.UserBlockchain
+	self := backend.peerPublicKey
+
+	// A block without a file record, then 12 blocks with one file record each. The File IDs are those that the blockchain sets.
+	testFileBlock(t, chain)
+
+	var files []blockchain.BlockRecordFile
+	for n := 0; n < 12; n++ {
+		file := testFileRecord(uuid.Nil(), "Files", fmt.Sprintf("file %d", n))
+		list := []blockchain.BlockRecordFile{file}
+		if _, _, status := chain.AddFiles(list); status != blockchain.StatusOK {
+			t.Fatalf("adding file %d: status %d", n, status)
+		}
+		files = append(files, list[0])
+
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// expect finds each file record by its File ID.
+	expect := func(name string, expectVersion uint64) {
+		t.Helper()
+
+		for n, file := range files {
+			found, version, blockNumber, _, err := testFindFileBlock(t, backend, &URI{PeerID: self, Type: URIFileID, FileID: file.ID})
+			if err != nil || found.ID != file.ID || version != expectVersion || blockNumber != uint64(n+1) {
+				t.Fatalf("%s: file %d found in block %d of version %d, expected block %d of version %d: %v", name, n, blockNumber, version, n+1, expectVersion, err)
+			} else if !slices.EqualFunc(found.Tags, file.Tags, func(a, b blockchain.BlockRecordFileTag) bool { return a.Type == b.Type && bytes.Equal(a.Data, b.Data) }) {
+				t.Fatalf("%s: file %d found with other tags", name, n)
+			}
+		}
+	}
+
+	expect("as added", 0)
+
+	// The first, a middle and the last file get another name, one after the other.
+	for round, n := range []int{0, 5, 11} {
+		files[n].Tags = []blockchain.BlockRecordFileTag{blockchain.TagFromText(blockchain.TagName, fmt.Sprintf("renamed %d", n)), blockchain.TagFromText(blockchain.TagFolder, "Files")}
+
+		if height, version, status := chain.ReplaceFiles([]blockchain.BlockRecordFile{files[n]}); status != blockchain.StatusOK || height != 13 || version != uint64(round+1) {
+			t.Fatalf("replacing file %d: status %d, height %d, version %d", n, status, height, version)
+		}
+
+		expect(fmt.Sprintf("file %d replaced", n), uint64(round+1))
+	}
 }
