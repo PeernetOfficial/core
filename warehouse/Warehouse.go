@@ -30,9 +30,11 @@ type Warehouse struct {
 	swarmFiles       map[[hashSize]byte]*swarmFile                           // The ledger: the files that were downloaded, by their hash, each with the file records that it was downloaded for, see AddRecord.
 	swarmBlockchains map[[blockchainKeySize]byte]map[[hashSize]byte]struct{} // The files of the ledger by the blockchain of their file records.
 	swarmRecords     map[[blockchainKeySize]byte]uint64                      // Count of file records of the ledger for each blockchain.
+	swarmLost        bool                                                    // Whether the file with the ledger was missing or not decoded at start, see LedgerLost.
 }
 
-// Init initializes the warehouse. It returns an error if the file with the ledger, see AddRecord, is not read.
+// Init initializes the warehouse. A warehouse whose file with the ledger, see AddRecord, is missing or not decoded starts with a ledger that lists no file, see LedgerLost.
+// It returns an error if the file is not read for another reason.
 func Init(Directory string) (wh *Warehouse, err error) {
 	// The temp folder will always be a sub-folder named "_Temp"
 	wh = &Warehouse{Directory: Directory, Temp: filepath.Join(Directory, "_Temp")}

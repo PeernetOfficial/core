@@ -10,6 +10,8 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -792,4 +794,151 @@ func TestFileRecordsDeleted(t *testing.T) {
 			t.Fatalf("file record %d: listed %t, record %+v", n+1, found, record)
 		}
 	}
+}
+
+// TestFileRecordsRebuild checks that a ledger of the warehouse that was lost is set anew at start from the blocks that the blockchain cache stores:
+// each file that the warehouse stores data of is listed with the file records that have its hash, in the version and the block stored.
+func TestFileRecordsRebuild(t *testing.T) {
+	backend, _ := testRecordsBackend(t)
+	cache := testBlockchainCache(t, backend)
+
+	// The files of the warehouse. File 1 has a file record in each of two blockchains, file 2 has two in one. The file record of file 3 is in a block that is not stored.
+	// File 4 has no file record. A file record names a file that the warehouse does not store.
+	hash1, hash2, hash3, hash4 := testRecordsFile(t, backend), testRecordsFile(t, backend), testRecordsFile(t, backend), testRecordsFile(t, backend)
+	directory := backend.UserWarehouse.Directory
+
+	record := func(hash []byte) (file blockchain.BlockRecordFile) {
+		file = testFileRecord(uuid.NewV7(), "Files", "file")
+		file.Hash = hash
+		return file
+	}
+
+	chainA, chainB, chainC := testFileChainNew(t), testFileChainNew(t), testFileChainNew(t)
+	record1A, record2A, record2A2, record3A, recordNone := record(hash1), record(hash2), record(hash2), record(hash3), record(protocol.HashData(hash1))
+	record1B := record(hash1)
+
+	chainA.add()
+	chainA.add(record1A, recordNone)
+	chainA.add(record2A)
+	chainA.add(record3A)
+	chainA.add()
+	chainA.add(record2A2)
+	chainB.add(record1B)
+	chainC.add()
+
+	// A version above 0 for blockchain A: a file record in a further block is deleted.
+	deleted := record(hash4)
+	chainA.add(deleted)
+	if _, version, _, status := chainA.chain.DeleteFiles([]uuid.UUID{deleted.ID}); status != blockchain.StatusOK || version != 1 {
+		t.Fatalf("deleting a file record: status %d, version %d", status, version)
+	}
+
+	// store stores the blocks with the numbers of the blockchain in the blockchain cache.
+	store := func(chain *testFileChain, numbers ...uint64) {
+		t.Helper()
+
+		version, blocks := chain.blocks()
+		header := blockchain.NewBlockchainHeader(chain.publicKey, version)
+
+		for _, number := range numbers {
+			if _, err := cache.Store.IngestBlock(header, blocks[number]); err != nil {
+				t.Fatalf("storing block %d: %v", number, err)
+			}
+		}
+	}
+
+	store(chainA, 0, 1, 2, 4, 5)
+	store(chainB, 0)
+	store(chainC, 0)
+
+	// reopen opens the warehouse again, after its file with the ledger was set to the content. Without a content the file is removed.
+	reopen := func(content string) {
+		t.Helper()
+
+		path := filepath.Join(directory, "swarm.json")
+		if content == "" {
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+		} else if err := os.WriteFile(path, []byte(content), 0666); err != nil {
+			t.Fatal(err)
+		}
+
+		var err error
+		if backend.UserWarehouse, err = warehouse.Init(directory); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// expect checks the file records that the ledger lists for a file.
+	expect := func(name string, hash []byte, expected ...warehouse.FileRecord) {
+		t.Helper()
+
+		records, whole, listed := backend.UserWarehouse.FileRecords(hash)
+		if listed != (len(expected) > 0) || listed && !whole || len(records) != len(expected) {
+			t.Fatalf("%s: file %x listed %t, whole %t, with %d file records, expected %d", name, hash[:4], listed, whole, len(records), len(expected))
+		}
+
+		for _, record := range expected {
+			if stored, found := testRecordsGet(backend, hash, record.Blockchain, record.FileID); !found || stored.Version != record.Version || stored.Block != record.Block || !stored.Missing.IsZero() || !stored.Gone.IsZero() {
+				t.Fatalf("%s: file %x has the file record %+v, found %t, expected %+v", name, hash[:4], stored, found, record)
+			}
+		}
+	}
+
+	expectAll := func(name string) {
+		t.Helper()
+
+		expect(name, hash1, warehouse.FileRecord{Blockchain: chainA.publicKey, FileID: record1A.ID, Version: 1, Block: 1}, warehouse.FileRecord{Blockchain: chainB.publicKey, FileID: record1B.ID, Version: 0, Block: 0})
+		expect(name, hash2, warehouse.FileRecord{Blockchain: chainA.publicKey, FileID: record2A.ID, Version: 1, Block: 2}, warehouse.FileRecord{Blockchain: chainA.publicKey, FileID: record2A2.ID, Version: 1, Block: 5})
+		expect(name, hash3)
+		expect(name, hash4)
+
+		if blockchains := backend.UserWarehouse.Blockchains(); len(blockchains) != 2 || backend.UserWarehouse.LedgerLost() {
+			t.Fatalf("%s: the ledger lists %d blockchains, lost %t", name, len(blockchains), backend.UserWarehouse.LedgerLost())
+		}
+		for _, hash := range [][]byte{hash1, hash2, hash3, hash4} {
+			if !testRecordsStored(backend, hash) {
+				t.Fatalf("%s: file %x is deleted", name, hash[:4])
+			}
+		}
+	}
+
+	// The file with the ledger is missing.
+	reopen("")
+	backend.fileRecordsRebuild()
+	expectAll("file with the ledger missing")
+
+	// The ledger is read from the file that was written.
+	content, err := os.ReadFile(filepath.Join(directory, "swarm.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopen(string(content))
+	expectAll("opened again")
+
+	// A ledger that is not lost is left as it is: the file record of blockchain B is removed, and stays removed.
+	if _, err := backend.UserWarehouse.UpdateRecords(chainB.publicKey, func(hash []byte, record warehouse.FileRecord) (warehouse.FileRecord, bool) {
+		return record, false
+	}); err != nil {
+		t.Fatal(err)
+	}
+	backend.fileRecordsRebuild()
+	expect("ledger that is not lost", hash1, warehouse.FileRecord{Blockchain: chainA.publicKey, FileID: record1A.ID, Version: 1, Block: 1})
+
+	// The file with the ledger is not decoded.
+	reopen("{\"files\": [")
+	backend.fileRecordsRebuild()
+	expectAll("file with the ledger not decoded")
+
+	// Without a blockchain cache the ledger stays lost, and without a warehouse nothing is done.
+	reopen("")
+	backend.GlobalBlockchainCache = nil
+	backend.fileRecordsRebuild()
+	if !backend.UserWarehouse.LedgerLost() || len(backend.UserWarehouse.Blockchains()) != 0 {
+		t.Fatalf("without a blockchain cache: the ledger is not lost")
+	}
+
+	backend.GlobalBlockchainCache, backend.UserWarehouse = cache, nil
+	backend.fileRecordsRebuild()
 }

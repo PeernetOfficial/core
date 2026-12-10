@@ -75,7 +75,7 @@ type BlockchainCache struct {
 	backend *Backend
 }
 
-// initBlockchainCache opens the blockchain cache. The search index must be initialized before.
+// initBlockchainCache opens the blockchain cache. The search index and the warehouse must be initialized before.
 func (backend *Backend) initBlockchainCache() {
 	if backend.Config.BlockchainGlobal == "" {
 		return
@@ -102,6 +102,9 @@ func (backend *Backend) initBlockchainCache() {
 	backend.GlobalBlockchainCache.Store.FilterStatisticUpdate = backend.Filters.GlobalBlockchainCacheStatistic
 	backend.GlobalBlockchainCache.Store.FilterBlockchainDelete = backend.Filters.GlobalBlockchainCacheDelete
 	backend.GlobalBlockchainCache.Store.FilterBlockchainRebuilt = backend.GlobalBlockchainCache.rebuilt
+
+	// A ledger of the warehouse that was lost is set anew before the reasons are checked: the reason File ends for a blockchain that the ledger lists no file of.
+	backend.fileRecordsRebuild()
 
 	go backend.GlobalBlockchainCache.autoExpire()
 	go backend.GlobalBlockchainCache.autoFlush()

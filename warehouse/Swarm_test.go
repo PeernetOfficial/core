@@ -485,7 +485,7 @@ func TestSwarmInit(t *testing.T) {
 	}
 }
 
-// TestSwarmRead checks how the file with the blockchains of the files is read. A file that is not decoded, or that states a hash or a Peer ID that is none, is an error: the warehouse is not initialized,
+// TestSwarmRead checks how the file with the blockchains of the files is read. A file that is not decoded, or that states a hash or a Peer ID that is none, is lost: the ledger lists no file,
 // and the file is left as it is. A file that is listed twice has the blockchains of both entries.
 func TestSwarmRead(t *testing.T) {
 	directory := t.TempDir()
@@ -554,17 +554,11 @@ func TestSwarmRead(t *testing.T) {
 		}
 
 		wh, err := Init(directory)
-		if !test.valid {
-			if err == nil || wh != nil {
-				t.Errorf("%s: the warehouse is initialized", test.name)
-			}
-			if content, _ := testSwarmFile(t, directory); content != test.content {
-				t.Errorf("%s: the file with the blockchains of the files changed", test.name)
-			}
-			continue
-		} else if err != nil {
+		if err != nil {
 			t.Errorf("%s: %v", test.name, err)
 			continue
+		} else if wh.LedgerLost() == test.valid {
+			t.Errorf("%s: ledger lost %t", test.name, wh.LedgerLost())
 		}
 
 		// The file on disk is as it was: no file was removed. The blockchains are compared with those of the file.
@@ -1239,7 +1233,7 @@ func TestSwarmMissing(t *testing.T) {
 		t.Fatalf("file record added again: %d blockchains with a file record that is missing", len(blockchains))
 	}
 
-	// A time that is none: the warehouse is not initialized.
+	// A time that is none: the ledger is lost.
 	for _, field := range []string{"missing", "gone"} {
 		content := strings.Replace(before, `"`+field+`": "2026`, `"`+field+`": "x2026`, 1)
 		if content == before {
@@ -1248,8 +1242,8 @@ func TestSwarmMissing(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(wh.Directory, "swarm.json"), []byte(content), 0666); err != nil {
 			t.Fatal(err)
 		}
-		if wh, err := Init(wh.Directory); err == nil || wh != nil {
-			t.Fatalf("time %s that is none: the warehouse is initialized", field)
+		if wh, err := Init(wh.Directory); err != nil || !wh.LedgerLost() || len(wh.Blockchains()) != 0 {
+			t.Fatalf("time %s that is none: the ledger is not lost: %v", field, err)
 		}
 	}
 }
@@ -1430,5 +1424,173 @@ func TestUpdateRecords(t *testing.T) {
 	slices.SortFunc(expected, bytes.Compare)
 	if !slices.EqualFunc(blockchains, expected, bytes.Equal) {
 		t.Fatalf("the blockchains %x with a file record that is missing or gone, expected %x", blockchains, expected)
+	}
+}
+
+// TestLedgerLost checks a warehouse whose file with the ledger is missing or not decoded: the ledger is lost and lists no file. The file is left as it is until the ledger changes.
+func TestLedgerLost(t *testing.T) {
+	directory := t.TempDir()
+
+	// A new warehouse has no file with the ledger.
+	wh, err := Init(directory)
+	if err != nil || !wh.LedgerLost() {
+		t.Fatalf("new warehouse: the ledger is not lost: %v", err)
+	}
+
+	hash := testSwarmCreate(t, wh, 1000)
+	keyA := testSwarmKey()
+	testSwarmAdd(t, wh, hash, keyA)
+
+	// The file is written with the file record: the warehouse that is opened again reads it.
+	if wh, err = Init(directory); err != nil || wh.LedgerLost() {
+		t.Fatalf("file with the ledger written: the ledger is lost: %v", err)
+	}
+	testSwarmExpect(t, "file with the ledger written", wh, testSwarmLink{hash, [][]byte{keyA}})
+
+	// The file is not decoded: the ledger lists no file, and a file record that is added is written.
+	path := filepath.Join(directory, "swarm.json")
+	if err := os.WriteFile(path, []byte("{\"files\": ["), 0666); err != nil {
+		t.Fatal(err)
+	}
+	if wh, err = Init(directory); err != nil || !wh.LedgerLost() {
+		t.Fatalf("file that is not decoded: the ledger is not lost: %v", err)
+	}
+	if wh.HasBlockchain(keyA) || len(wh.Blockchains()) != 0 || wh.CountRecords(keyA) != 0 {
+		t.Fatalf("file that is not decoded: the ledger lists a file")
+	}
+
+	keyB := testSwarmKey()
+	testSwarmAdd(t, wh, hash, keyB)
+	testSwarmExpect(t, "file record added to a lost ledger", wh, testSwarmLink{hash, [][]byte{keyB}})
+	if !wh.LedgerLost() {
+		t.Fatalf("file record added to a lost ledger: the ledger is not lost")
+	}
+
+	// The file is missing.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if wh, err = Init(directory); err != nil || !wh.LedgerLost() || len(wh.Blockchains()) != 0 {
+		t.Fatalf("file that is missing: the ledger is not lost: %v", err)
+	}
+
+	// A file that is not read for another reason: the warehouse is not initialized.
+	if err := os.Mkdir(path, 0777); err != nil {
+		t.Fatal(err)
+	}
+	if wh, err := Init(directory); err == nil || wh != nil {
+		t.Fatalf("file with the ledger that is a directory: the warehouse is initialized")
+	}
+}
+
+// TestRebuildLedger checks that a ledger that was lost is set anew from the file records that the caller knows: each one whose file the warehouse stores data of is added, with the version and the block given,
+// and the file is written once.
+func TestRebuildLedger(t *testing.T) {
+	wh := testWarehouse(t)
+	keyA, keyB := testSwarmKey(), testSwarmKey()
+	id1, id2, id3, id4, id5 := uuid.NewV7(), uuid.NewV7(), uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
+	now := time.Now()
+
+	flushes := 0
+	swarmFileSync = func(file *os.File) error {
+		flushes++
+		return file.Sync()
+	}
+	t.Cleanup(func() { swarmFileSync = (*os.File).Sync })
+
+	// A warehouse without a file: the file records are not asked for, and the file with the ledger is written.
+	added, err := wh.RebuildLedger(func(add func(hash []byte, record FileRecord)) {
+		t.Errorf("warehouse without a file: the file records are asked for")
+	})
+	if err != nil || added != 0 || wh.LedgerLost() || flushes != 1 {
+		t.Fatalf("warehouse without a file: %d file records added, ledger lost %t, %d flushes: %v", added, wh.LedgerLost(), flushes, err)
+	}
+	if content, _ := testSwarmFile(t, wh.Directory); content != "{\n  \"files\": []\n}\n" {
+		t.Fatalf("warehouse without a file: the file with the ledger is\n%s", content)
+	}
+
+	// File 1 is stored whole and file 2 with a fragment. Of file 3 the hash tree alone is stored, and file 4 is stored whole: no file record is known for it. File 5 is not stored.
+	hash1 := testSwarmCreate(t, wh, 1000)
+	_, hash2 := testSwarmFragment(t, wh)
+	data3, hash3 := testData(3 * testFragmentSize)
+	testWriteTree(t, wh, hash3, data3)
+	hash4 := testSwarmCreate(t, wh, 2000)
+	_, hash5 := testData(3000)
+
+	if err := os.Remove(filepath.Join(wh.Directory, "swarm.json")); err != nil {
+		t.Fatal(err)
+	}
+	if wh, err = Init(wh.Directory); err != nil || !wh.LedgerLost() {
+		t.Fatalf("file with the ledger removed: the ledger is not lost: %v", err)
+	}
+
+	flushes, called := 0, 0
+	added, err = wh.RebuildLedger(func(add func(hash []byte, record FileRecord)) {
+		called++
+
+		add(hash1, FileRecord{Blockchain: keyA, FileID: id1, Version: 3, Block: 17, Missing: now, Gone: now})
+		add(hash5, FileRecord{Blockchain: keyA, FileID: id5, Version: 3, Block: 17})
+		add(hash2, FileRecord{Blockchain: keyA, FileID: id3, Version: 3, Block: 18, Missing: now, Gone: now})
+		add(hash1, FileRecord{Blockchain: keyB, FileID: id2, Version: 1, Block: 0})
+		add(hash1, FileRecord{Blockchain: keyA, FileID: id1, Version: 3, Block: 17})
+		add(hash3, FileRecord{Blockchain: keyA, FileID: id4, Version: 3, Block: 19})
+		add(hash1, FileRecord{Blockchain: keyA, FileID: id2, Version: 3, Block: 20})
+
+		// A hash and a Peer ID that are none.
+		add(hash1[:31], FileRecord{Blockchain: keyA, FileID: id4, Version: 3, Block: 21})
+		add(hash1, FileRecord{Blockchain: keyA[:31], FileID: id4, Version: 3, Block: 21})
+	})
+	if err != nil || added != 4 || called != 1 || wh.LedgerLost() || flushes != 1 {
+		t.Fatalf("%d file records added, asked for %d times, ledger lost %t, %d flushes: %v", added, called, wh.LedgerLost(), flushes, err)
+	}
+
+	entry1 := testSwarmEntry{hash1, true, []FileRecord{testSwarmRec(keyA, id1, 3, 17), testSwarmRec(keyB, id2, 1, 0), testSwarmRec(keyA, id2, 3, 20)}}
+	entry2 := testSwarmEntry{hash2, false, []FileRecord{testSwarmRec(keyA, id3, 3, 18)}}
+	testSwarmExpectFiles(t, "ledger set anew", wh, entry1, entry2)
+
+	if _, _, status, _ := wh.FileExists(hash4); status != StatusOK {
+		t.Fatalf("ledger set anew: file 4 is deleted")
+	}
+
+	// The warehouse is opened again: the ledger is read.
+	if wh, err = Init(wh.Directory); err != nil || wh.LedgerLost() {
+		t.Fatalf("opened again: the ledger is lost: %v", err)
+	}
+	testSwarmExpectFiles(t, "opened again", wh, entry1, entry2)
+
+	// The file records of a ledger that is not lost stay, and a file record that is known is added. Without a change the file is written as well.
+	flushes = 0
+	if added, err = wh.RebuildLedger(func(add func(hash []byte, record FileRecord)) {
+		add(hash4, FileRecord{Blockchain: keyB, FileID: id5, Version: 1, Block: 4})
+		add(hash2, FileRecord{Blockchain: keyA, FileID: id3, Version: 3, Block: 18})
+	}); err != nil || added != 1 || flushes != 1 {
+		t.Fatalf("ledger that is not lost: %d file records added, %d flushes: %v", added, flushes, err)
+	}
+
+	entry4 := testSwarmEntry{hash4, true, []FileRecord{testSwarmRec(keyB, id5, 1, 4)}}
+	testSwarmExpectFiles(t, "ledger that is not lost", wh, entry1, entry2, entry4)
+
+	// A ledger that is not written stays lost. The file records are listed in memory.
+	if err := os.Remove(filepath.Join(wh.Directory, "swarm.json")); err != nil {
+		t.Fatal(err)
+	}
+	if wh, err = Init(wh.Directory); err != nil || !wh.LedgerLost() {
+		t.Fatalf("file with the ledger removed again: the ledger is not lost: %v", err)
+	}
+
+	blocked := filepath.Join(wh.Directory, "swarm.json.new")
+	if err := os.Mkdir(blocked, 0777); err != nil {
+		t.Fatal(err)
+	}
+	if added, err = wh.RebuildLedger(func(add func(hash []byte, record FileRecord)) {
+		add(hash1, FileRecord{Blockchain: keyA, FileID: id1, Version: 3, Block: 17})
+	}); err == nil || added != 1 || !wh.LedgerLost() {
+		t.Fatalf("ledger that is not written: %d file records added, ledger lost %t: %v", added, wh.LedgerLost(), err)
+	}
+	if records, whole, listed := wh.FileRecords(hash1); !listed || !whole || len(records) != 1 {
+		t.Fatalf("ledger that is not written: file 1 listed %t, whole %t, %d file records", listed, whole, len(records))
+	}
+	if err := os.Remove(blocked); err != nil {
+		t.Fatal(err)
 	}
 }

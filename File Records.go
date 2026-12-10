@@ -23,6 +23,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/PeernetOfficial/core/blockchain"
 	"github.com/PeernetOfficial/core/warehouse"
 )
 
@@ -32,6 +33,51 @@ const fileRecordSearch = time.Hour
 // fileRecordGrace is the time after which a file record that is gone from its blockchain is removed from the ledger: the file is then deleted if no other file record names it.
 // It starts with the first search that showed the file record as gone.
 const fileRecordGrace = 3 * 24 * time.Hour
+
+// fileRecordsRebuild sets the ledger of the warehouse anew if its file was missing or not decoded at start, see warehouse.LedgerLost: from the file records in the blocks that the blockchain cache stores.
+// Each block of each blockchain with a file record is read once. A file that the warehouse stores data of is listed with each file record that has its hash, in the version and the block stored.
+// A downloaded file whose file record is in no block stored is not listed again: it stays in the warehouse.
+// It is called at start once the blockchain cache is open, before the reasons to keep its blockchains are checked: the reason File is kept for a blockchain that the ledger lists a file of.
+func (backend *Backend) fileRecordsRebuild() {
+	wh, cache := backend.UserWarehouse, backend.GlobalBlockchainCache
+	if wh == nil || cache == nil || !wh.LedgerLost() {
+		return
+	}
+
+	added, err := wh.RebuildLedger(func(add func(hash []byte, record warehouse.FileRecord)) {
+		cache.Store.IterateBlockchains(func(header *blockchain.MultiBlockchainHeader) {
+			if header.Stats.CountFileRecords == 0 {
+				return
+			}
+
+			for _, blocks := range header.Blocks {
+				for number := blocks.Offset; number-blocks.Offset < blocks.Limit; number++ {
+					raw, found := cache.Store.ReadBlock(header.PublicKey, header.Version, number)
+					if !found {
+						continue
+					}
+
+					block, _, err := blockchain.DecodeBlockRaw(raw, header.PublicKey)
+					if err != nil {
+						continue
+					}
+
+					for _, record := range block.RecordsDecoded {
+						if file, ok := record.(blockchain.BlockRecordFile); ok {
+							add(file.Hash, warehouse.FileRecord{Blockchain: header.PublicKey, FileID: file.ID, Version: header.Version, Block: number})
+						}
+					}
+				}
+			}
+		})
+	})
+
+	if err != nil {
+		backend.LogError("fileRecordsRebuild", "setting the ledger of the warehouse anew, %d file records added: %s\n", added, err.Error())
+	} else if added > 0 {
+		backend.LogError("fileRecordsRebuild", "the ledger of the warehouse was missing or not decoded. It was set anew from the blockchain cache: %d file records\n", added)
+	}
+}
 
 // fileRecordsWake ends the wait for the next search for the file records that are missing: they are searched for at once.
 func (backend *Backend) fileRecordsWake() {

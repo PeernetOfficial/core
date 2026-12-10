@@ -43,6 +43,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 	"uuid"
 )
@@ -121,19 +122,35 @@ func swarmSeconds(value time.Time) time.Time {
 	return time.Unix(value.Unix(), 0).UTC()
 }
 
-// swarmRead reads the file with the ledger. A warehouse without the file has no file in the ledger. The caller holds the lock of the ledger.
-func (wh *Warehouse) swarmRead() (err error) {
+// swarmReset sets the ledger to one that lists no file. The caller holds the lock of the ledger.
+func (wh *Warehouse) swarmReset() {
 	wh.swarmFiles = make(map[[hashSize]byte]*swarmFile)
 	wh.swarmBlockchains = make(map[[blockchainKeySize]byte]map[[hashSize]byte]struct{})
 	wh.swarmRecords = make(map[[blockchainKeySize]byte]uint64)
+}
+
+// swarmRead reads the file with the ledger. lost is true if the warehouse has no such file, or if the file is not decoded: the ledger lists no file then, and the file is left as it is.
+// The caller holds the lock of the ledger.
+func (wh *Warehouse) swarmRead() (lost bool, err error) {
+	wh.swarmReset()
 
 	data, err := os.ReadFile(filepath.Join(wh.Directory, swarmFileName))
 	if err != nil && os.IsNotExist(err) {
-		return nil
+		return true, nil
 	} else if err != nil {
-		return err
+		return false, err
 	}
 
+	if err = wh.swarmDecode(data); err != nil {
+		wh.swarmReset()
+		return true, nil
+	}
+
+	return false, nil
+}
+
+// swarmDecode sets the ledger to the files that the content of the file with the ledger lists. The caller holds the lock of the ledger.
+func (wh *Warehouse) swarmDecode(data []byte) (err error) {
 	var content swarmJSON
 	if err = json.Unmarshal(data, &content); err != nil {
 		return fmt.Errorf("%s: %w", swarmFileName, err)
@@ -303,7 +320,7 @@ func (wh *Warehouse) swarmInit() (err error) {
 	wh.swarmMutex.Lock()
 	defer wh.swarmMutex.Unlock()
 
-	if err = wh.swarmRead(); err != nil {
+	if wh.swarmLost, err = wh.swarmRead(); err != nil {
 		return err
 	}
 
@@ -322,6 +339,88 @@ func (wh *Warehouse) swarmInit() (err error) {
 	}
 
 	return nil
+}
+
+// LedgerLost returns whether the file with the ledger was missing or not decoded when the warehouse was initialized. The ledger lists the files that were downloaded since then,
+// until RebuildLedger sets it anew. A new warehouse has no such file.
+func (wh *Warehouse) LedgerLost() bool {
+	wh.swarmMutex.Lock()
+	defer wh.swarmMutex.Unlock()
+
+	return wh.swarmLost
+}
+
+// RebuildLedger sets the ledger anew from the file records that the caller knows, after its file was lost, see LedgerLost. records is called once and calls add for each file record that it knows,
+// with the hash of its file: a file record whose file the warehouse stores data of is added to the ledger as one that the file was downloaded for, as AddRecord does it. Each other one is ignored.
+// records is not called if the warehouse stores no file. The file with the ledger is then written, once, and the ledger is no longer lost.
+// It returns the count of file records that were added. The warehouse is locked while records runs.
+func (wh *Warehouse) RebuildLedger(records func(add func(hash []byte, record FileRecord))) (added int, err error) {
+	wh.fragmentsMutex.Lock()
+	defer wh.fragmentsMutex.Unlock()
+	wh.swarmMutex.Lock()
+	defer wh.swarmMutex.Unlock()
+
+	stored, err := wh.storedHashes()
+	if err != nil {
+		return 0, err
+	}
+
+	if len(stored) > 0 {
+		records(func(hash []byte, record FileRecord) {
+			if len(hash) != hashSize || len(record.Blockchain) != blockchainKeySize {
+				return
+			} else if _, ok := stored[[hashSize]byte(hash)]; !ok {
+				return
+			}
+
+			record.Missing, record.Gone = time.Time{}, time.Time{}
+
+			if isNew, _ := wh.swarmSet([hashSize]byte(hash), record); isNew {
+				added++
+			}
+		})
+	}
+
+	for hash, entry := range wh.swarmFiles {
+		_, _, status, _ := wh.FileExists(hash[:])
+		entry.whole = status == StatusOK
+	}
+
+	if err = wh.swarmWrite(); err != nil {
+		return added, err
+	}
+
+	wh.swarmLost = false
+
+	return added, nil
+}
+
+// storedHashes returns the hashes of the files that the warehouse stores data of: the files that are stored whole, and those that a fragment is stored of. The caller holds the lock of the fragments.
+func (wh *Warehouse) storedHashes() (stored map[[hashSize]byte]struct{}, err error) {
+	stored = make(map[[hashSize]byte]struct{})
+
+	if err = wh.IterateFiles(func(hash []byte, size int64) bool {
+		stored[[hashSize]byte(hash)] = struct{}{}
+		return true
+	}); err != nil {
+		return nil, err
+	}
+
+	entries, err := os.ReadDir(filepath.Join(wh.Directory, fragmentsDirectory))
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+
+	for _, entry := range entries {
+		hashA, isRanges := strings.CutSuffix(entry.Name(), fragmentsRangesExt)
+		if hash, err := hex.DecodeString(hashA); isRanges && err == nil && len(hash) == hashSize {
+			if _, ranges, _ := wh.storedRanges(hash, hashA); len(ranges) > 0 {
+				stored[[hashSize]byte(hash)] = struct{}{}
+			}
+		}
+	}
+
+	return stored, nil
 }
 
 // AddRecord stores that the file was downloaded for the file record, which is named by its blockchain and its File ID, with the version and the number of the block that holds it.
