@@ -94,7 +94,7 @@ func testSwarmJoined(backend *Backend, blockchainPublicKey ed25519.PublicKey) *s
 	return backend.swarms.joined[publicKey2Array(blockchainPublicKey)]
 }
 
-// TestSwarmJoinOwn checks the Join for the own blockchain: one Join with a valid blockchain record of the own blockchain
+// TestSwarmJoinOwn checks the Join for the own blockchain: one Join with a valid blockchain record of the own blockchain, with COMPLETE_BLOCKS and COMPLETE_FILES,
 // to each of the 20 closest peers to the own Peer ID that answer a lookup for it, to all peers if there are fewer. The swarm of a blockchain of height 0 is not joined.
 func TestSwarmJoinOwn(t *testing.T) {
 	for _, test := range []struct {
@@ -155,7 +155,7 @@ func TestSwarmJoinOwn(t *testing.T) {
 			}
 
 			record := message.msg.Record
-			if !record.PublicKey.Equal(self) || record.Version != 0 || record.Count != uint64(test.height) || record.Flags != protocol.BlockchainFlagCompleteBlocks {
+			if !record.PublicKey.Equal(self) || record.Version != 0 || record.Count != uint64(test.height) || record.Flags != protocol.BlockchainFlagCompleteBlocks|protocol.BlockchainFlagCompleteFiles {
 				t.Fatalf("height %d, %d peers: blockchain record of version %d, count %d, flags %#x", test.height, test.peers, record.Version, record.Count, record.Flags)
 			}
 			if !protocol.BlockchainRecordValid(self, &record, now) || record.Time != uint32(now.Unix()) {
@@ -193,8 +193,8 @@ func TestSwarmJoinDue(t *testing.T) {
 		if joined == nil || !joined.time.Equal(start.Add(expectedLast)) {
 			t.Fatalf("%s: unexpected time of the last Join", name)
 		}
-		if joined.version != expectedVersion || joined.count != expectedHeight || joined.flags != protocol.BlockchainFlagCompleteBlocks {
-			t.Fatalf("%s: last Join of version %d, count %d, expected version %d, count %d", name, joined.version, joined.count, expectedVersion, expectedHeight)
+		if joined.version != expectedVersion || joined.count != expectedHeight || joined.flags != protocol.BlockchainFlagCompleteBlocks|protocol.BlockchainFlagCompleteFiles {
+			t.Fatalf("%s: last Join of version %d, count %d, flags %#x, expected version %d, count %d", name, joined.version, joined.count, joined.flags, expectedVersion, expectedHeight)
 		}
 		if last := (*out)[len(*out)-1].msg; last.Control != protocol.SwarmControlJoin || last.Record.Version != expectedVersion || last.Record.Count != expectedHeight {
 			t.Fatalf("%s: last Swarm message with control %d, version %d, count %d, expected a Join of version %d, count %d", name, last.Control, last.Record.Version, last.Record.Count, expectedVersion, expectedHeight)
@@ -467,8 +467,8 @@ func TestSwarmJoinListed(t *testing.T) {
 	}
 
 	storing := storingPeers[0]
-	if !storing.PublicKey.Equal(sender.peerPublicKey) || storing.Record.Version != 0 || storing.Record.Count != 2 || storing.Record.Flags != protocol.BlockchainFlagCompleteBlocks || len(storing.IPv4) != 1 || storing.IPv4[0].IP.String() != "203.0.113.1" {
-		t.Fatalf("unexpected storing peer: version %d, count %d, %d IPv4 addresses", storing.Record.Version, storing.Record.Count, len(storing.IPv4))
+	if !storing.PublicKey.Equal(sender.peerPublicKey) || storing.Record.Version != 0 || storing.Record.Count != 2 || storing.Record.Flags != protocol.BlockchainFlagCompleteBlocks|protocol.BlockchainFlagCompleteFiles || len(storing.IPv4) != 1 || storing.IPv4[0].IP.String() != "203.0.113.1" {
+		t.Fatalf("unexpected storing peer: version %d, count %d, flags %#x, %d IPv4 addresses", storing.Record.Version, storing.Record.Count, storing.Record.Flags, len(storing.IPv4))
 	}
 	if !testRecordValid(storing.PublicKey, sender.peerPublicKey, &storing.Record, time.Now()) {
 		t.Fatal("blockchain record of the storing peer is not valid")

@@ -174,7 +174,7 @@ func (backend *Backend) swarmLeave(blockchainPublicKey ed25519.PublicKey, now ti
 }
 
 // swarmOwnDue joins the swarm of the own blockchain if a Join is due at the time now, see swarmJoinDue. The Join goes to the peers that a lookup for the own Peer ID finds, see swarmClosest.
-// The count of blocks of the blockchain record is the height, with COMPLETE_BLOCKS. It leaves the swarm if the blockchain has no block.
+// The count of blocks of the blockchain record is the height, with COMPLETE_BLOCKS and COMPLETE_FILES, see blockchainFlagsOwn. It leaves the swarm if the blockchain has no block.
 func (backend *Backend) swarmOwnDue(now time.Time) {
 	_, height, version := backend.UserBlockchain.Header()
 
@@ -183,11 +183,11 @@ func (backend *Backend) swarmOwnDue(now time.Time) {
 		return
 	}
 
-	if !backend.swarmJoinDue(backend.peerPublicKey, version, height, protocol.BlockchainFlagCompleteBlocks, now) {
+	if !backend.swarmJoinDue(backend.peerPublicKey, version, height, blockchainFlagsOwn, now) {
 		return
 	}
 
-	backend.swarmJoin(backend.peerPublicKey, version, height, protocol.BlockchainFlagCompleteBlocks, backend.swarmClosest(backend.peerPublicKey), now)
+	backend.swarmJoin(backend.peerPublicKey, version, height, blockchainFlagsOwn, backend.swarmClosest(backend.peerPublicKey), now)
 }
 
 // swarmsWake ends the wait for the next check of whether a Join or a Leave is due, see swarmsWait: it is checked at once.

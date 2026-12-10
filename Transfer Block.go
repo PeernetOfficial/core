@@ -18,12 +18,16 @@ import (
 	"github.com/PeernetOfficial/core/protocol"
 )
 
+// blockchainFlagsOwn are the flags of the blockchain record of the own blockchain: the peer stores the blocks 0 to height-1, and every file of its file records is considered as stored, without checking.
+// The caller stores a file in the warehouse before it adds the file record of it, and deletes a published file by deleting its file record.
+const blockchainFlagsOwn = protocol.BlockchainFlagCompleteBlocks | protocol.BlockchainFlagCompleteFiles
+
 // storedBlockchain returns what the peer stores of the blockchain if it stores a block of it: the version, the count of blocks, and the flags of its blockchain record.
-// COMPLETE_BLOCKS is set if the blocks stored are the blocks 0 to count-1. The peer stores its own blockchain, and blocks of other blockchains in the blockchain cache.
+// COMPLETE_BLOCKS is set if the blocks stored are the blocks 0 to count-1. The peer stores its own blockchain, see blockchainFlagsOwn, and blocks of other blockchains in the blockchain cache.
 func (backend *Backend) storedBlockchain(publicKey ed25519.PublicKey) (version, count uint64, flags uint8, found bool) {
 	if publicKey.Equal(backend.peerPublicKey) {
 		_, height, version := backend.UserBlockchain.Header()
-		return version, height, protocol.BlockchainFlagCompleteBlocks, height > 0
+		return version, height, blockchainFlagsOwn, height > 0
 	}
 
 	cache := backend.GlobalBlockchainCache

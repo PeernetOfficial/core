@@ -13,7 +13,7 @@ import (
 	"uuid"
 )
 
-// AddFiles adds files to the blockchain. Status is StatusX.
+// AddFiles adds files to the blockchain. Status is StatusX. The caller stores each file in the warehouse before it adds the file record of it: every file of the file records of the own blockchain is reported as stored.
 // A file without a File ID gets a UUID version 7, which is set in files.
 func (blockchain *Blockchain) AddFiles(files []BlockRecordFile) (newHeight, newVersion uint64, status int) {
 	encodeFilesAppend := func(files []BlockRecordFile) (newHeight, newVersion uint64, status int) {

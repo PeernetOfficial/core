@@ -99,7 +99,7 @@ func testFindKeys(limit uint8, keys ...[]byte) (list []protocol.FindKey) {
 // TestAnnouncementResponseAddresses checks the addresses in the peer records of the response to an announcement:
 // up to 3 per family in A_RESPONSE_SELF and A_RESPONSE_PEER. B_RESPONSE_BLOCKCHAIN carries no peers close to the key.
 // A peer known only by link-local and loopback addresses is not reported.
-// The peer lists itself as storing peer for the own blockchain, and for the blockchain of another peer that the blockchain cache holds a copy of.
+// The peer lists itself as storing peer for the own blockchain, with COMPLETE_BLOCKS and COMPLETE_FILES, and for the blockchain of another peer that the blockchain cache holds a copy of, with COMPLETE_BLOCKS.
 func TestAnnouncementResponseAddresses(t *testing.T) {
 	self, selfPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
 
@@ -146,11 +146,12 @@ func TestAnnouncementResponseAddresses(t *testing.T) {
 		storing      bool
 		version      uint64
 		height       uint64
+		flags        uint8
 	}{
-		{protocol.ResponseASelf, 3, false, 0, 0},
-		{protocol.ResponseAPeer, 3, false, 0, 0},
-		{protocol.ResponseBBlockchain, 0, true, 0, 1},
-		{protocol.ResponseBBlockchain, 0, true, 1, 5},
+		{protocol.ResponseASelf, 3, false, 0, 0, 0},
+		{protocol.ResponseAPeer, 3, false, 0, 0, 0},
+		{protocol.ResponseBBlockchain, 0, true, 0, 1, protocol.BlockchainFlagCompleteBlocks | protocol.BlockchainFlagCompleteFiles},
+		{protocol.ResponseBBlockchain, 0, true, 1, 5, protocol.BlockchainFlagCompleteBlocks},
 	}
 
 	if len(records) != len(expected) {
@@ -170,8 +171,8 @@ func TestAnnouncementResponseAddresses(t *testing.T) {
 			if !storing.PublicKey.Equal(self) || len(storing.IPv4) != 0 || len(storing.IPv6) != 0 {
 				t.Errorf("record %d: storing peer with %d IPv4 and %d IPv6 addresses", n, len(storing.IPv4), len(storing.IPv6))
 			}
-			if storing.Record.Version != expected[n].version || storing.Record.Count != expected[n].height || storing.Record.Flags != protocol.BlockchainFlagCompleteBlocks {
-				t.Errorf("record %d: storing peer of version %d, height %d, expected version %d, height %d", n, storing.Record.Version, storing.Record.Count, expected[n].version, expected[n].height)
+			if storing.Record.Version != expected[n].version || storing.Record.Count != expected[n].height || storing.Record.Flags != expected[n].flags {
+				t.Errorf("record %d: storing peer of version %d, height %d, flags %#x, expected version %d, height %d, flags %#x", n, storing.Record.Version, storing.Record.Count, storing.Record.Flags, expected[n].version, expected[n].height, expected[n].flags)
 			}
 
 			// Its blockchain record is signed by it at the current time.
