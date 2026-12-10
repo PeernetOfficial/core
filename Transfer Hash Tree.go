@@ -51,7 +51,7 @@ func (backend *Backend) storedHashTree(hash []byte, offset uint64) (fileSize, si
 // In both cases the valid nodes received are stored, and a further call continues after them, with this peer or another one. A peer that does not store the hash tree answers Not available.
 // It returns ErrHashTreeFileSize if the warehouse stores the file, a fragment or a node of its hash tree with another size of the file.
 func (peer *PeerInfo) HashTreeDownload(hash []byte, fileSize uint64) (err error) {
-	_, err = peer.hashTreeDownload(hash, fileSize, nil)
+	_, err = peer.hashTreeDownload(hash, fileSize, nil, nil)
 
 	return err
 }
@@ -59,7 +59,8 @@ func (peer *PeerInfo) HashTreeDownload(hash []byte, fileSize uint64) (err error)
 // hashTreeDownload requests the hash tree of a file from the remote peer and stores it in the warehouse, as HashTreeDownload describes it. The transfer ends when cancel is closed.
 // status is the status of the warehouse that ended the download: StatusErrorHashMismatch with ErrHashTreeInvalid, StatusErrorFileSize with ErrHashTreeFileSize, and the status of an error of the warehouse.
 // It is StatusOK otherwise: with the whole hash tree stored, and with an error of the transfer.
-func (peer *PeerInfo) hashTreeDownload(hash []byte, fileSize uint64, cancel <-chan struct{}) (status int, err error) {
+// stored, if it is set, is called after each step in which nodes were stored: with the count of their bytes, and with whether the hash tree is complete with them.
+func (peer *PeerInfo) hashTreeDownload(hash []byte, fileSize uint64, cancel <-chan struct{}, stored func(size uint64, complete bool)) (status int, err error) {
 	wh := peer.Backend.UserWarehouse
 	if wh == nil {
 		return warehouse.StatusOK, errors.New("hash tree: no warehouse")
@@ -102,7 +103,12 @@ func (peer *PeerInfo) hashTreeDownload(hash []byte, fileSize uint64, cancel <-ch
 			return status, ErrHashTreeFileSize
 		} else if status != warehouse.StatusOK {
 			return status, err
-		} else if complete {
+		}
+
+		if stored != nil {
+			stored(uint64(len(nodes)), complete)
+		}
+		if complete {
 			return warehouse.StatusOK, nil
 		}
 
