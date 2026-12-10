@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	mathrand "math/rand"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1387,19 +1388,19 @@ func TestHashTreeDownloadStatus(t *testing.T) {
 	network.backendA.UserWarehouse = whA
 
 	for n := 0; n < 2; n++ {
-		if status, err := network.peerB.hashTreeDownload(network.hash, size, nil); status != warehouse.StatusOK || err != nil {
+		if status, err := network.peerB.hashTreeDownload(network.hash, size, nil, nil); status != warehouse.StatusOK || err != nil {
 			t.Fatalf("download %d of the hash tree: status %d: %v", n, status, err)
 		}
 	}
-	if status, err := network.peerB.hashTreeDownload(network.hash, size-1, nil); status != warehouse.StatusErrorFileSize || err != ErrHashTreeFileSize {
+	if status, err := network.peerB.hashTreeDownload(network.hash, size-1, nil, nil); status != warehouse.StatusErrorFileSize || err != ErrHashTreeFileSize {
 		t.Fatalf("download of the hash tree with another file size: status %d: %v", status, err)
 	}
-	if status, err := network.peerB.hashTreeDownload(network.hash[:31], size, nil); status != warehouse.StatusOK || err == nil {
+	if status, err := network.peerB.hashTreeDownload(network.hash[:31], size, nil, nil); status != warehouse.StatusOK || err == nil {
 		t.Fatalf("download of the hash tree with a hash of 31 bytes: status %d: %v", status, err)
 	}
 
 	// A file of one fragment has no hash tree.
-	if status, err := network.peerB.hashTreeDownload(protocol.HashData([]byte{1}), 1, nil); status != warehouse.StatusOK || err != nil {
+	if status, err := network.peerB.hashTreeDownload(protocol.HashData([]byte{1}), 1, nil, nil); status != warehouse.StatusOK || err != nil {
 		t.Fatalf("download of the hash tree of a file of one fragment: status %d: %v", status, err)
 	}
 }
@@ -1774,5 +1775,385 @@ func TestFileDownloadBlockchains(t *testing.T) {
 	}
 	if blockchains := download.whA.FileBlockchains(download.hash); blockchains != nil {
 		t.Fatalf("fragment after fragments that were deleted, blockchain not written: the file with the blockchains %x", blockchains)
+	}
+}
+
+// TestFileDownloadOrder downloads with one transfer at a time from a peer that sent the hash tree and waits, and from two peers that answer the request for stored data after it:
+// a peer that was not requested yet is requested before a peer that finished a piece.
+func TestFileDownloadOrder(t *testing.T) {
+	download := testDownloadNew(t, 20*testFragment+5000)
+
+	var answers int32
+	download.backendA.Filters.MessageIn = func(peer *PeerInfo, raw *protocol.MessageRaw, message interface{}) {
+		if _, isSwarm := message.(*protocol.MessageSwarm); isSwarm {
+			atomic.AddInt32(&answers, 1)
+		}
+	}
+
+	// The first peer stores the hash tree and every fragment but the last one.
+	_, first := download.storing(false, testNumbers(0, 19)...)
+
+	// The two other peers store the file. They answer the request for stored data once the hash tree is stored, and the request for the last fragment once both wait for a transfer.
+	swarm, proof := make(chan struct{}), make(chan struct{})
+	releaseSwarm, releaseProof := sync.OnceFunc(func() { close(swarm) }), sync.OnceFunc(func() { close(proof) })
+	t.Cleanup(releaseSwarm)
+	t.Cleanup(releaseProof)
+
+	var others []*PeerInfo
+	for n := 0; n < 2; n++ {
+		backend, peer := download.storing(true)
+		others = append(others, peer)
+
+		backend.Filters.PacketIn = func(packet *protocol.PacketRaw, senderPublicKey ed25519.PublicKey, connection *Connection) {
+			if testIsSwarm(packet) {
+				<-swarm
+			} else if msg := testIsTransfer(packet); msg != nil && msg.Control == protocol.TransferControlRequestStart && msg.Offset == 20*testFragment {
+				<-proof
+			}
+		}
+	}
+
+	result := download.start(download.size, download.peers, 1, nil)
+
+	download.wait("hash tree from the first peer", func() bool {
+		_, _, complete := download.whA.HashTreeStored(download.hash)
+		return complete && atomic.LoadInt32(&first.transfers) == 0
+	})
+	time.Sleep(50 * time.Millisecond)
+
+	tree := []testDownloadRequest{{tree: true, offset: 0, limit: 20 * hashtree.NodeSize}}
+	if requests := download.sentAll(); !slices.Equal(requests, tree) {
+		t.Fatalf("requests before a peer stores the last fragment: %v, expected %v", requests, tree)
+	}
+
+	releaseSwarm()
+	download.wait("answers to the requests for stored data", func() bool { return atomic.LoadInt32(&answers) == 3 })
+	time.Sleep(50 * time.Millisecond)
+	releaseProof()
+
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("download: %v", err)
+		}
+	case <-time.After(time.Minute):
+		t.Fatalf("the download did not return")
+	}
+	download.expectWhole("file downloaded with one transfer at a time")
+
+	// The last fragment is requested from one of the two peers. The other fragments are then requested from the other one, which was not requested yet: the first peer and the peer of the last fragment finished a piece.
+	if requests := download.sent(first); !slices.Equal(requests, tree) {
+		t.Fatalf("requests to the peer that sent the hash tree: %v, expected %v", requests, tree)
+	}
+
+	last, rest := []testDownloadRequest{{offset: 20 * testFragment, limit: 5000}}, []testDownloadRequest{{offset: 0, limit: 20 * testFragment}}
+	requests0, requests1 := download.sent(others[0]), download.sent(others[1])
+	if !(slices.Equal(requests0, last) && slices.Equal(requests1, rest)) && !(slices.Equal(requests0, rest) && slices.Equal(requests1, last)) {
+		t.Fatalf("requests to the two peers that store the file: %v and %v, expected %v and %v", requests0, requests1, last, rest)
+	}
+}
+
+// TestFileSourceOrder checks the order in which the peers that wait are requested: the peers that were not requested yet, then the peers that finished a piece by the time of their last piece,
+// then the peers that were requested and finished none. Peers that are equal by that stay in the order in which they started to wait.
+func TestFileSourceOrder(t *testing.T) {
+	download := &fileDownload{}
+
+	sources := map[string]*fileSource{
+		"new 1": {}, "new 2": {},
+		"fast": {requested: true, last: time.Millisecond}, "2 seconds, 1": {requested: true, last: 2 * time.Second}, "2 seconds, 2": {requested: true, last: 2 * time.Second}, "slow": {requested: true, last: time.Minute},
+		"none 1": {requested: true}, "none 2": {requested: true},
+	}
+	list := func(names ...string) (waiting []*fileSource) {
+		for _, name := range names {
+			waiting = append(waiting, sources[name])
+		}
+		return waiting
+	}
+
+	waiting := list("none 1", "slow", "new 1", "2 seconds, 1", "none 2", "fast", "2 seconds, 2", "new 2")
+	download.order(waiting)
+
+	if expected := list("new 1", "new 2", "fast", "2 seconds, 1", "2 seconds, 2", "slow", "none 1", "none 2"); !slices.Equal(waiting, expected) {
+		var names []string
+		for _, source := range waiting {
+			for name, other := range sources {
+				if other == source {
+					names = append(names, name)
+				}
+			}
+		}
+		t.Fatalf("order of the peers that wait: %v", names)
+	}
+
+	// Random peers.
+	seed := time.Now().UnixNano()
+	random := mathrand.New(mathrand.NewSource(seed))
+
+	rank := func(source *fileSource) int {
+		if !source.requested {
+			return 0
+		} else if source.last > 0 {
+			return 1
+		}
+		return 2
+	}
+
+	for round := 0; round < 200; round++ {
+		waiting := make([]*fileSource, random.Intn(30))
+		position := make(map[*fileSource]int)
+
+		for n := range waiting {
+			switch waiting[n] = new(fileSource); random.Intn(3) {
+			case 1:
+				waiting[n].requested, waiting[n].last = true, time.Duration(1+random.Intn(6))*time.Second
+			case 2:
+				waiting[n].requested = true
+			}
+			position[waiting[n]] = n
+		}
+
+		download.order(waiting)
+
+		for n := 1; n < len(waiting); n++ {
+			before, after := waiting[n-1], waiting[n]
+
+			if rank(before) > rank(after) || rank(before) == rank(after) && (before.last > after.last || before.last == after.last && position[before] > position[after]) {
+				t.Fatalf("seed %d, round %d: the peer %d, requested %t with the time %s, is before the peer %d, requested %t with the time %s", seed, round, position[before], before.requested, before.last, position[after], after.requested, after.last)
+			}
+		}
+	}
+}
+
+// TestFileTransferPieces checks the time that is taken of the pieces of a transfer: the time of the last piece that a peer finished is the time from the end of the piece before it, or from the request.
+// A piece is a fragment that is stored, each 262,144 bytes of the hash tree that are stored, and the end of the hash tree.
+func TestFileTransferPieces(t *testing.T) {
+	download := &fileDownload{fragments: make([]uint8, 3), missing: 3}
+	start := time.Now()
+
+	expect := func(name string, run *fileTransferRun, last time.Duration, started time.Time) {
+		t.Helper()
+
+		if run.source.last != last || !run.started.Equal(started) {
+			t.Fatalf("%s: the last piece took %s, expected %s. The piece that is read started %s after the request, expected %s", name, run.source.last, last, run.started.Sub(start), started.Sub(start))
+		}
+	}
+
+	run := &fileTransferRun{source: &fileSource{requested: true}, started: start}
+	download.pieceEnd(run, start.Add(3*time.Second))
+	expect("first piece", run, 3*time.Second, start.Add(3*time.Second))
+	download.pieceEnd(run, start.Add(4*time.Second))
+	expect("second piece", run, time.Second, start.Add(4*time.Second))
+
+	// A fragment that is stored is a piece. One that is not stored is none.
+	run = &fileTransferRun{source: &fileSource{requested: true}, started: start.Add(-time.Minute)}
+	download.fragments[1] = fragmentReading
+
+	download.fragmentEnd(run, 1, false)
+	expect("fragment that is not stored", run, 0, start.Add(-time.Minute))
+	if download.fragments[1] != fragmentMissing || download.missing != 3 {
+		t.Fatalf("fragment that is not stored: state %d, %d fragments missing", download.fragments[1], download.missing)
+	}
+
+	download.fragmentEnd(run, 1, true)
+	if last := run.source.last; last < time.Minute || last > 2*time.Minute || run.started.Before(start) || download.fragments[1] != fragmentStored || download.missing != 2 {
+		t.Fatalf("fragment that is stored: the piece took %s and the next one started %s after the test, state %d, %d fragments missing", last, run.started.Sub(start), download.fragments[1], download.missing)
+	}
+
+	// The hash tree in steps of 65,536 bytes: every fourth step ends a piece.
+	run = &fileTransferRun{source: &fileSource{requested: true}, started: start}
+	for step := 1; step <= 9; step++ {
+		download.hashTreeStored(run, 65536, false, start.Add(time.Duration(step)*time.Second))
+
+		if pieces := step / 4; pieces == 0 {
+			expect("steps of the first piece of the hash tree", run, 0, start)
+		} else {
+			expect("steps of the hash tree", run, 4*time.Second, start.Add(time.Duration(pieces)*4*time.Second))
+		}
+	}
+
+	// The end of the hash tree ends a piece.
+	download.hashTreeStored(run, 6400, true, start.Add(11*time.Second))
+	expect("end of the hash tree", run, 3*time.Second, start.Add(11*time.Second))
+
+	// Steps of another size: a piece ends with the step that completes 262,144 bytes, and the bytes above them are of the next piece.
+	run = &fileTransferRun{source: &fileSource{requested: true}, started: start}
+	download.hashTreeStored(run, 200000, false, start.Add(time.Second))
+	expect("step of 200,000 bytes", run, 0, start)
+	download.hashTreeStored(run, 200000, false, start.Add(2*time.Second))
+	expect("second step of 200,000 bytes", run, 2*time.Second, start.Add(2*time.Second))
+	download.hashTreeStored(run, 124287, false, start.Add(3*time.Second))
+	expect("step that ends a byte before the second piece", run, 2*time.Second, start.Add(2*time.Second))
+	download.hashTreeStored(run, 1, false, start.Add(5*time.Second))
+	expect("step that ends the second piece", run, 3*time.Second, start.Add(5*time.Second))
+
+	// A hash tree that is shorter than a piece is one piece.
+	run = &fileTransferRun{source: &fileSource{requested: true}, started: start}
+	download.hashTreeStored(run, 1024, false, start.Add(time.Second))
+	expect("step of a short hash tree", run, 0, start)
+	download.hashTreeStored(run, 256, true, start.Add(2*time.Second))
+	expect("end of a short hash tree", run, 2*time.Second, start.Add(2*time.Second))
+}
+
+// TestFileDownloadFastest downloads with one transfer at a time from two peers that each finished a piece: the hash tree from the first one, the last fragment from the second one.
+// The other fragments are requested from the peer whose piece took the shorter time.
+func TestFileDownloadFastest(t *testing.T) {
+	for _, slowTree := range []bool{true, false} {
+		download := testDownloadNew(t, 20*testFragment+5000)
+
+		// The first peer stores the hash tree and every fragment but the last one. The second peer stores the file, and answers the request for stored data once the hash tree is stored.
+		// One of the two handles its Transfer request a second after it arrived: the first peer the one for the hash tree, or the second peer the one for the last fragment.
+		backendFirst, first := download.storing(false, testNumbers(0, 19)...)
+		backendSecond, second := download.storing(true)
+
+		swarm, arrived, delayed := make(chan struct{}), make(chan struct{}, 1), make(chan struct{})
+		releaseSwarm, releaseDelayed := sync.OnceFunc(func() { close(swarm) }), sync.OnceFunc(func() { close(delayed) })
+		t.Cleanup(releaseSwarm)
+		t.Cleanup(releaseDelayed)
+
+		backendFirst.Filters.PacketIn = func(packet *protocol.PacketRaw, senderPublicKey ed25519.PublicKey, connection *Connection) {
+			if msg := testIsTransfer(packet); slowTree && msg != nil && msg.Control == protocol.TransferControlRequestHashTree {
+				arrived <- struct{}{}
+				<-delayed
+			}
+		}
+		backendSecond.Filters.PacketIn = func(packet *protocol.PacketRaw, senderPublicKey ed25519.PublicKey, connection *Connection) {
+			if testIsSwarm(packet) {
+				<-swarm
+			} else if msg := testIsTransfer(packet); !slowTree && msg != nil && msg.Control == protocol.TransferControlRequestStart && msg.Offset == 20*testFragment {
+				arrived <- struct{}{}
+				<-delayed
+			}
+		}
+
+		delay := func() {
+			t.Helper()
+
+			select {
+			case <-arrived:
+			case <-time.After(20 * time.Second):
+				t.Fatalf("hash tree delayed %t: the Transfer request did not arrive", slowTree)
+			}
+			time.Sleep(time.Second)
+			releaseDelayed()
+		}
+
+		result := download.start(download.size, download.peers, 1, nil)
+
+		if slowTree {
+			delay()
+		}
+		download.wait("hash tree from the first peer", func() bool {
+			_, _, complete := download.whA.HashTreeStored(download.hash)
+			return complete && atomic.LoadInt32(&first.transfers) == 0
+		})
+		time.Sleep(50 * time.Millisecond)
+
+		releaseSwarm()
+		if !slowTree {
+			delay()
+		}
+
+		select {
+		case err := <-result:
+			if err != nil {
+				t.Fatalf("hash tree delayed %t: download: %v", slowTree, err)
+			}
+		case <-time.After(time.Minute):
+			t.Fatalf("hash tree delayed %t: the download did not return", slowTree)
+		}
+		download.expectWhole("file downloaded from the peer that is faster")
+
+		expectedFirst := []testDownloadRequest{{tree: true, offset: 0, limit: 20 * hashtree.NodeSize}}
+		expectedSecond := []testDownloadRequest{{offset: 20 * testFragment, limit: 5000}}
+		if rest := (testDownloadRequest{offset: 0, limit: 20 * testFragment}); slowTree {
+			expectedSecond = append(expectedSecond, rest)
+		} else {
+			expectedFirst = append(expectedFirst, rest)
+		}
+
+		if requestsFirst, requestsSecond := download.sent(first), download.sent(second); !slices.Equal(requestsFirst, expectedFirst) || !slices.Equal(requestsSecond, expectedSecond) {
+			t.Fatalf("hash tree delayed %t: requests to the first peer %v, expected %v, and to the second peer %v, expected %v", slowTree, requestsFirst, expectedFirst, requestsSecond, expectedSecond)
+		}
+	}
+}
+
+// TestHashTreeDownloadSteps checks what a download of a hash tree reports of each step in which nodes were stored: the count of their bytes, and whether the hash tree is complete with them.
+func TestHashTreeDownloadSteps(t *testing.T) {
+	previous := hashTreeWriteSize
+	hashTreeWriteSize = 2 * hashtree.NodeSize
+	t.Cleanup(func() { hashTreeWriteSize = previous })
+
+	// A file of 6 fragments has a hash tree of 5 nodes.
+	network := testFilePeers(t, 5*testFragment+123, 0)
+
+	whA, err := warehouse.Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	network.backendA.UserWarehouse = whA
+
+	type step struct {
+		size     uint64
+		complete bool
+	}
+	var steps []step
+
+	status, err := network.peerB.hashTreeDownload(network.hash, uint64(len(network.file)), nil, func(size uint64, complete bool) {
+		steps = append(steps, step{size, complete})
+	})
+	if status != warehouse.StatusOK || err != nil {
+		t.Fatalf("download of the hash tree: status %d: %v", status, err)
+	}
+
+	if expected := []step{{2 * hashtree.NodeSize, false}, {2 * hashtree.NodeSize, false}, {hashtree.NodeSize, true}}; !slices.Equal(steps, expected) {
+		t.Fatalf("steps of the download of the hash tree: %v, expected %v", steps, expected)
+	}
+
+	// A download of a hash tree that is stored has no step.
+	steps = nil
+	if status, err = network.peerB.hashTreeDownload(network.hash, uint64(len(network.file)), nil, func(size uint64, complete bool) {
+		steps = append(steps, step{size, complete})
+	}); status != warehouse.StatusOK || err != nil || len(steps) != 0 {
+		t.Fatalf("download of a hash tree that is stored: status %d, steps %v: %v", status, steps, err)
+	}
+}
+
+// TestFileTransferStart checks a transfer that is started: its peer is marked as requested, its first piece starts with the request, and it reports how it ended.
+func TestFileTransferStart(t *testing.T) {
+	test := testDownloadNew(t, 3*testFragment+5000)
+	_, peer := test.storing(true)
+	testFragments(t, test.whA, test.file)
+
+	// A transfer for the fragment 2 of a download whose file size is proven.
+	download := &fileDownload{backend: test.backendA, blockchainPublicKey: test.key, hash: test.hash, fileSize: test.size, total: 4, cancel: make(chan struct{}), proven: true, missing: 4}
+	download.fragments = []uint8{fragmentMissing, fragmentMissing, fragmentReading, fragmentMissing}
+	t.Cleanup(func() { close(download.cancel) })
+
+	source := &fileSource{peer: peer, stored: []protocol.ByteRange{{Offset: 0, Size: test.size}}}
+	transfer := fileTransfer{first: 2, count: 1}
+	ended := make(chan fileTransferEnd, 1)
+
+	before := time.Now()
+	download.start(source, transfer, ended)
+
+	if !source.requested {
+		t.Fatalf("the peer of a transfer that is started is not marked as requested")
+	}
+
+	var end fileTransferEnd
+	select {
+	case end = <-ended:
+	case <-time.After(20 * time.Second):
+		t.Fatalf("the transfer did not end")
+	}
+
+	if end.run.source != source || end.run.transfer != transfer || !end.stored || end.invalid || end.err != nil {
+		t.Fatalf("transfer that ended: %+v of the transfer %+v", end, end.run)
+	}
+	test.expectStored("transfer that was started", test.size, 2)
+
+	// The fragment is a piece that started with the request.
+	if last, elapsed := source.last, time.Since(before); last <= 0 || last > elapsed {
+		t.Fatalf("the fragment took %s, in a test of %s", last, elapsed)
 	}
 }
