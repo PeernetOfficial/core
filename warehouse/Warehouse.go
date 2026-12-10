@@ -34,7 +34,7 @@ type Warehouse struct {
 }
 
 // Init initializes the warehouse. A warehouse whose file with the ledger, see AddRecord, is missing or not decoded starts with a ledger that lists no file, see LedgerLost.
-// It returns an error if the file is not read for another reason.
+// It returns an error if the file is not read for another reason, and if a file that is not decoded is not kept under its other name.
 func Init(Directory string) (wh *Warehouse, err error) {
 	// The temp folder will always be a sub-folder named "_Temp"
 	wh = &Warehouse{Directory: Directory, Temp: filepath.Join(Directory, "_Temp")}

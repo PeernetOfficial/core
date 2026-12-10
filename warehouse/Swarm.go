@@ -51,6 +51,9 @@ import (
 // swarmFileName is the name of the file with the ledger, in the directory of the warehouse.
 const swarmFileName = "swarm.json"
 
+// swarmFileDamaged is the name under which a file with the ledger that is not decoded is kept, in the directory of the warehouse.
+const swarmFileDamaged = "swarm.json.damaged"
+
 // blockchainKeySize is the size of the Peer ID of a blockchain in bytes.
 const blockchainKeySize = 32
 
@@ -129,12 +132,15 @@ func (wh *Warehouse) swarmReset() {
 	wh.swarmRecords = make(map[[blockchainKeySize]byte]uint64)
 }
 
-// swarmRead reads the file with the ledger. lost is true if the warehouse has no such file, or if the file is not decoded: the ledger lists no file then, and the file is left as it is.
+// swarmRead reads the file with the ledger. lost is true if the warehouse has no such file, or if the file is not decoded: the ledger lists no file then.
+// A file that is not decoded is kept under the name swarmFileDamaged, in place of one that was kept before: the ledger that is written next does not overwrite it.
 // The caller holds the lock of the ledger.
 func (wh *Warehouse) swarmRead() (lost bool, err error) {
 	wh.swarmReset()
 
-	data, err := os.ReadFile(filepath.Join(wh.Directory, swarmFileName))
+	path := filepath.Join(wh.Directory, swarmFileName)
+
+	data, err := os.ReadFile(path)
 	if err != nil && os.IsNotExist(err) {
 		return true, nil
 	} else if err != nil {
@@ -143,6 +149,11 @@ func (wh *Warehouse) swarmRead() (lost bool, err error) {
 
 	if err = wh.swarmDecode(data); err != nil {
 		wh.swarmReset()
+
+		if err = os.Rename(path, filepath.Join(wh.Directory, swarmFileDamaged)); err != nil {
+			return false, err
+		}
+
 		return true, nil
 	}
 
@@ -342,7 +353,7 @@ func (wh *Warehouse) swarmInit() (err error) {
 }
 
 // LedgerLost returns whether the file with the ledger was missing or not decoded when the warehouse was initialized. The ledger lists the files that were downloaded since then,
-// until RebuildLedger sets it anew. A new warehouse has no such file.
+// until RebuildLedger sets it anew. A new warehouse has no such file. A file that was not decoded is kept as "swarm.json.damaged" in the directory of the warehouse.
 func (wh *Warehouse) LedgerLost() bool {
 	wh.swarmMutex.Lock()
 	defer wh.swarmMutex.Unlock()

@@ -486,7 +486,7 @@ func TestSwarmInit(t *testing.T) {
 }
 
 // TestSwarmRead checks how the file with the blockchains of the files is read. A file that is not decoded, or that states a hash or a Peer ID that is none, is lost: the ledger lists no file,
-// and the file is left as it is. A file that is listed twice has the blockchains of both entries.
+// and the file is kept under another name. A file that is listed twice has the blockchains of both entries.
 func TestSwarmRead(t *testing.T) {
 	directory := t.TempDir()
 	wh, err := Init(directory)
@@ -561,8 +561,14 @@ func TestSwarmRead(t *testing.T) {
 			t.Errorf("%s: ledger lost %t", test.name, wh.LedgerLost())
 		}
 
-		// The file on disk is as it was: no file was removed. The blockchains are compared with those of the file.
-		if content, _ := testSwarmFile(t, directory); content != test.content {
+		// A file that is not decoded is kept under another name, in place of the one kept before, and the warehouse has no file with the ledger.
+		// A file that is decoded is as it was: no file was removed. The blockchains are compared with those of the file.
+		content, found := testSwarmFile(t, directory)
+		damaged, _ := os.ReadFile(filepath.Join(directory, "swarm.json.damaged"))
+
+		if !test.valid && (found || string(damaged) != test.content) {
+			t.Errorf("%s: file with the ledger found %t, the file kept is\n%s", test.name, found, damaged)
+		} else if test.valid && content != test.content {
 			t.Errorf("%s: the file with the blockchains of the files changed", test.name)
 		}
 
@@ -1427,7 +1433,7 @@ func TestUpdateRecords(t *testing.T) {
 	}
 }
 
-// TestLedgerLost checks a warehouse whose file with the ledger is missing or not decoded: the ledger is lost and lists no file. The file is left as it is until the ledger changes.
+// TestLedgerLost checks a warehouse whose file with the ledger is missing or not decoded: the ledger is lost and lists no file. A file that is not decoded is kept under another name.
 func TestLedgerLost(t *testing.T) {
 	directory := t.TempDir()
 
@@ -1459,11 +1465,41 @@ func TestLedgerLost(t *testing.T) {
 		t.Fatalf("file that is not decoded: the ledger lists a file")
 	}
 
+	pathDamaged := filepath.Join(directory, "swarm.json.damaged")
+	if damaged, _ := os.ReadFile(pathDamaged); string(damaged) != "{\"files\": [" {
+		t.Fatalf("file that is not decoded: the file kept is\n%s", damaged)
+	} else if _, found := testSwarmFile(t, directory); found {
+		t.Fatalf("file that is not decoded: the warehouse has a file with the ledger")
+	}
+
 	keyB := testSwarmKey()
 	testSwarmAdd(t, wh, hash, keyB)
 	testSwarmExpect(t, "file record added to a lost ledger", wh, testSwarmLink{hash, [][]byte{keyB}})
 	if !wh.LedgerLost() {
 		t.Fatalf("file record added to a lost ledger: the ledger is not lost")
+	}
+	if damaged, _ := os.ReadFile(pathDamaged); string(damaged) != "{\"files\": [" {
+		t.Fatalf("file record added to a lost ledger: the file kept is\n%s", damaged)
+	}
+
+	// A file that is not decoded and that is not kept: the warehouse is not initialized, and the file is as it was.
+	if err := os.Remove(pathDamaged); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(pathDamaged, "directory"), 0777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{\"files\": 5}"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	if wh, err := Init(directory); err == nil || wh != nil {
+		t.Fatalf("file that is not kept: the warehouse is initialized")
+	}
+	if content, _ := testSwarmFile(t, directory); content != "{\"files\": 5}" {
+		t.Fatalf("file that is not kept: the file with the ledger is\n%s", content)
+	}
+	if err := os.RemoveAll(pathDamaged); err != nil {
+		t.Fatal(err)
 	}
 
 	// The file is missing.
