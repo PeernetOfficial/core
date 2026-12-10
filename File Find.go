@@ -42,7 +42,7 @@ var (
 )
 
 // FindFile finds the file record that the URI names, in the blockchain of the publisher. Closing stop ends the search: it returns ErrFindFileStopped.
-// The hash and the size of the file record are those that FileDownload takes. folder is true if the URI names a folder; no file record is returned then.
+// It returns the file record with the version of the blockchain and the number of the block that holds it: FileDownload takes the three. folder is true if the URI names a folder; no file record is returned then.
 //
 // The file record is searched for in the blocks that the peer stores: its own blockchain, or the blocks that the blockchain cache stores of the blockchain.
 // If it is not found there and the blockchain is the one of another peer, a lookup for the blockchain follows, see FindBlockchain. Each peer that it reports is asked which blocks it stores,
@@ -61,14 +61,14 @@ var (
 //
 // It returns ErrFindFileNotFound if each block that the search needs was read and none has such a file record, and ErrFindFileUnavailable if a block that it needs was not read.
 // A URI of a peer, which names no file record, returns ErrFindFileURI.
-func (backend *Backend) FindFile(uri *URI, stop <-chan struct{}) (file blockchain.BlockRecordFile, folder bool, err error) {
+func (backend *Backend) FindFile(uri *URI, stop <-chan struct{}) (file blockchain.BlockRecordFile, version, blockNumber uint64, folder bool, err error) {
 	if uri == nil || len(uri.PeerID) != ed25519.PublicKeySize {
-		return file, false, ErrFindFileURI
+		return file, 0, 0, false, ErrFindFileURI
 	}
 
 	target, err := newFileTarget(uri)
 	if err != nil {
-		return file, false, err
+		return file, 0, 0, false, err
 	}
 
 	// The blocks that the peer stores. The own blockchain is stored whole.
@@ -76,17 +76,17 @@ func (backend *Backend) FindFile(uri *URI, stop <-chan struct{}) (file blockchai
 	isOwn := uri.PeerID.Equal(backend.peerPublicKey)
 
 	if local != nil {
-		if file, folder, err = backend.fileFindSources(uri.PeerID, stop, []*blockSource{local}, target); err == nil || err == ErrFindFileStopped || isOwn {
-			return file, folder, err
+		if file, version, blockNumber, folder, err = backend.fileFindSources(uri.PeerID, stop, []*blockSource{local}, target); err == nil || err == ErrFindFileStopped || isOwn {
+			return file, version, blockNumber, folder, err
 		}
 	} else if isOwn {
-		return file, false, ErrFindFileNotFound
+		return file, 0, 0, false, ErrFindFileNotFound
 	}
 
 	// The blocks of the peers that store data of the blockchain, and the blocks that the peer stores.
 	sources, err := backend.fileFindPeers(uri.PeerID, stop)
 	if err != nil {
-		return file, false, err
+		return file, 0, 0, false, err
 	} else if local != nil {
 		sources = append([]*blockSource{local}, sources...)
 	}
@@ -96,8 +96,8 @@ func (backend *Backend) FindFile(uri *URI, stop <-chan struct{}) (file blockchai
 
 // fileFindSources searches for the file record that the target names in the blocks of the sources, which store blocks of the blockchain. The peer itself is the first source, if it is one.
 // The search runs in the highest version that a source stores blocks of. If no source delivers a block of that version, none has shown that the version exists, and the search runs in the version below it.
-// It returns ErrFindFileUnavailable if no source delivers a block.
-func (backend *Backend) fileFindSources(publicKey ed25519.PublicKey, stop <-chan struct{}, sources []*blockSource, target *fileTarget) (file blockchain.BlockRecordFile, folder bool, err error) {
+// It returns ErrFindFileUnavailable if no source delivers a block. version is the version that the search ran in, and blockNumber the number of the block that holds the file record.
+func (backend *Backend) fileFindSources(publicKey ed25519.PublicKey, stop <-chan struct{}, sources []*blockSource, target *fileTarget) (file blockchain.BlockRecordFile, version, blockNumber uint64, folder bool, err error) {
 	sources = slices.Clone(sources)
 	slices.SortStableFunc(sources, func(a, b *blockSource) int {
 		return cmp.Compare(b.version, a.version)
@@ -110,14 +110,14 @@ func (backend *Backend) fileFindSources(publicKey ed25519.PublicKey, stop <-chan
 		}
 
 		find := newFileFind(backend, publicKey, stop, sources[:count])
-		if file, folder, err = find.search(target); err == nil || err == ErrFindFileStopped || find.prove() {
-			return file, folder, err
+		if file, blockNumber, folder, err = find.search(target); err == nil || err == ErrFindFileStopped || find.prove() {
+			return file, find.version, blockNumber, folder, err
 		}
 
 		sources = sources[count:]
 	}
 
-	return file, false, ErrFindFileUnavailable
+	return file, 0, 0, false, ErrFindFileUnavailable
 }
 
 // fileTarget is what a search looks for in the file records of a blockchain: a File ID, or a path of folder and file name.
@@ -470,11 +470,11 @@ func (find *fileFind) prove() bool {
 	return find.proven
 }
 
-// search searches for the file record that the target names in the blocks of the sources.
-func (find *fileFind) search(target *fileTarget) (file blockchain.BlockRecordFile, folder bool, err error) {
+// search searches for the file record that the target names in the blocks of the sources. blockNumber is the number of the block that holds it.
+func (find *fileFind) search(target *fileTarget) (file blockchain.BlockRecordFile, blockNumber uint64, folder bool, err error) {
 	if target.isID && target.id[6]>>4 == 7 {
-		file, err = find.searchTime(target.id)
-		return file, false, err
+		file, blockNumber, err = find.searchTime(target.id)
+		return file, blockNumber, false, err
 	}
 
 	return find.searchBlocks(target)
@@ -484,7 +484,7 @@ func (find *fileFind) search(target *fileTarget) (file blockchain.BlockRecordFil
 // A path is searched for in the blocks that follow each other without a gap: the search ends at the first block that is not read.
 // A File ID is searched for in each block that a source stores.
 // It returns ErrFindFileNotFound if each block up to the highest one that a source stores was read, and ErrFindFileUnavailable otherwise.
-func (find *fileFind) searchBlocks(target *fileTarget) (file blockchain.BlockRecordFile, folder bool, err error) {
+func (find *fileFind) searchBlocks(target *fileTarget) (file blockchain.BlockRecordFile, blockNumber uint64, folder bool, err error) {
 	found := false
 	number, total := uint64(0), uint64(0) // The block that is read next, and the count of blocks that were read.
 
@@ -498,13 +498,14 @@ func (find *fileFind) searchBlocks(target *fileTarget) (file blockchain.BlockRec
 
 		count := find.read(number, math.MaxUint64, func(block *blockchain.BlockDecoded) (more bool) {
 			file, folder, found = target.match(block)
+			blockNumber = block.Number
 			return !found
 		})
 
 		if found {
-			return file, folder, nil
+			return file, blockNumber, folder, nil
 		} else if find.stopped() {
-			return file, false, ErrFindFileStopped
+			return file, 0, false, ErrFindFileStopped
 		} else if count == 0 && !target.isID {
 			break
 		}
@@ -514,10 +515,10 @@ func (find *fileFind) searchBlocks(target *fileTarget) (file blockchain.BlockRec
 	}
 
 	if total != find.end {
-		return file, false, ErrFindFileUnavailable
+		return file, 0, false, ErrFindFileUnavailable
 	}
 
-	return file, false, ErrFindFileNotFound
+	return file, 0, false, ErrFindFileNotFound
 }
 
 // blockTimes are the times of the File IDs of UUID version 7 of a block.
@@ -535,7 +536,7 @@ func fileIDTime(id uuid.UUID) uint64 {
 // A binary search over the blocks that the sources store finds the first block that may hold a File ID of that time; a block without a File ID of UUID version 7 is passed over.
 // The blocks are then read from that one upwards, until one holds a File ID of a later time: File IDs of the same millisecond may be in blocks that follow each other.
 // It returns ErrFindFileNotFound if no block is missing between the block before the first one and the block that ended the search, and ErrFindFileUnavailable otherwise.
-func (find *fileFind) searchTime(id uuid.UUID) (file blockchain.BlockRecordFile, err error) {
+func (find *fileFind) searchTime(id uuid.UUID) (file blockchain.BlockRecordFile, blockNumber uint64, err error) {
 	idTime := fileIDTime(id)
 	known := make(map[uint64]blockTimes) // The times of the blocks that were read, by their block number.
 	found := false
@@ -549,7 +550,7 @@ func (find *fileFind) searchTime(id uuid.UUID) (file blockchain.BlockRecordFile,
 		find.read(number, 1, func(block *blockchain.BlockDecoded) (more bool) {
 			for _, record := range block.RecordsDecoded {
 				if record, ok := record.(blockchain.BlockRecordFile); ok && record.ID == id {
-					file, found = record, true
+					file, blockNumber, found = record, number, true
 				} else if ok && record.ID[6]>>4 == 7 {
 					recordTime := fileIDTime(record.ID)
 					if !result.has || recordTime < result.min {
@@ -586,7 +587,7 @@ search:
 			for ; probe < high; probe++ {
 				var delivered bool
 				if result, delivered = times(blockRangesAt(stored, probe)); found {
-					return file, nil
+					return file, blockNumber, nil
 				} else if !delivered {
 					continue search
 				} else if result.has {
@@ -605,7 +606,7 @@ search:
 		index := low
 		for ; index < total; index++ {
 			if result, delivered := times(blockRangesAt(stored, index)); found {
-				return file, nil
+				return file, blockNumber, nil
 			} else if !delivered {
 				continue search
 			} else if result.has && result.min > idTime {
@@ -624,11 +625,11 @@ search:
 		}
 
 		if last-first != index-low {
-			return file, ErrFindFileUnavailable
+			return file, 0, ErrFindFileUnavailable
 		}
 
-		return file, ErrFindFileNotFound
+		return file, 0, ErrFindFileNotFound
 	}
 
-	return file, ErrFindFileStopped
+	return file, 0, ErrFindFileStopped
 }

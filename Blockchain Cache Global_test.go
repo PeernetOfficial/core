@@ -2182,7 +2182,7 @@ func TestBlockchainCacheFile(t *testing.T) {
 		t.Helper()
 
 		hash = testSwarmDownloaded(t, backend)
-		if err := backend.FileDownload(blockchainPublicKey, hash, 1000, nil, 1, nil); err != nil {
+		if err := backend.FileDownload(testDownloadRecord(blockchainPublicKey, hash, 1000), testDownloadVersion, testDownloadBlock, nil, 1, nil); err != nil {
 			t.Fatalf("download of a file that is stored: %v", err)
 		}
 
@@ -2243,7 +2243,7 @@ func TestBlockchainCacheFile(t *testing.T) {
 	}
 
 	senderKey, _, _ := ed25519.GenerateKey(rand.Reader)
-	fragment := &fileDownload{backend: backend, blockchainPublicKey: ownerKey, hash: hash2}
+	fragment := &fileDownload{backend: backend, blockchainPublicKey: ownerKey, fileID: testDownloadID(ownerKey, hash2), version: testDownloadVersion, blockNumber: testDownloadBlock, hash: hash2}
 	if err := fragment.join(&fileSource{peer: &PeerInfo{Backend: backend, PublicKey: senderKey}}); err != nil {
 		t.Fatalf("further fragment: %v", err)
 	}
@@ -2254,7 +2254,7 @@ func TestBlockchainCacheFile(t *testing.T) {
 	// The reason is not stored, and the file is downloaded for the blockchain again: the reason is set with the call, for the file that is stored.
 	if err := cache.Store.WriteReasons(ownerKey, map[uint8]blockchain.MultiReason{cacheReasonMet: {Since: start, Last: start}}); err != nil {
 		t.Fatal(err)
-	} else if err = backend.FileDownload(ownerKey, hash2, 1000, nil, 1, nil); err != nil {
+	} else if err = backend.FileDownload(testDownloadRecord(ownerKey, hash2, 1000), testDownloadVersion, testDownloadBlock, nil, 1, nil); err != nil {
 		t.Fatalf("second download of the file: %v", err)
 	}
 	expect("downloaded again", ownerKey, 3, cacheReasonMet, cacheReasonFile)

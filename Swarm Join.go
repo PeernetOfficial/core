@@ -222,7 +222,7 @@ func (backend *Backend) swarmParticipant(blockchainPublicKey ed25519.PublicKey, 
 	return true
 }
 
-// swarmFileBlockchains returns the blockchains other than the own one that a file in the warehouse was downloaded for, see warehouse.AddBlockchain.
+// swarmFileBlockchains returns the blockchains other than the own one that a file in the warehouse was downloaded for, see warehouse.AddRecord.
 func (backend *Backend) swarmFileBlockchains() (blockchains map[[ed25519.PublicKeySize]byte]struct{}) {
 	blockchains = make(map[[ed25519.PublicKeySize]byte]struct{})
 

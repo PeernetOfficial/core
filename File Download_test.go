@@ -23,7 +23,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"uuid"
 
+	"github.com/PeernetOfficial/core/blockchain"
 	"github.com/PeernetOfficial/core/hashtree"
 	"github.com/PeernetOfficial/core/protocol"
 	"github.com/PeernetOfficial/core/warehouse"
@@ -148,7 +150,7 @@ func (download *testDownload) start(fileSize uint64, peers []*PeerInfo, transfer
 	result = make(chan error, 1)
 
 	go func() {
-		result <- download.backendA.FileDownload(download.key, download.hash, fileSize, peers, transfers, stop)
+		result <- download.backendA.FileDownload(testDownloadRecord(download.key, download.hash, fileSize), testDownloadVersion, testDownloadBlock, peers, transfers, stop)
 	}()
 
 	return result
@@ -336,6 +338,23 @@ func testNumbers(first, last int) (numbers []int) {
 
 // TestFileDownload downloads a file of 41 fragments from three peers that store it whole, with one transfer and with three transfers at the same time. The hash tree is requested first, then the last fragment.
 // The file stored is the file, with its hash tree, and no more transfers run at the same time than the count given.
+// testDownloadVersion and testDownloadBlock are the version of the blockchain and the number of the block that the tests download a file with.
+const testDownloadVersion, testDownloadBlock = 3, 17
+
+// testDownloadID returns the File ID that the tests download a file of a blockchain with: it is taken from the Peer ID of the blockchain and the hash of the file.
+func testDownloadID(key ed25519.PublicKey, hash []byte) (id uuid.UUID) {
+	for n := 0; n < len(id) && n < len(key) && n < len(hash); n++ {
+		id[n] = key[n] ^ hash[n]
+	}
+
+	return id
+}
+
+// testDownloadRecord returns the file record of the blockchain that the tests download the file with.
+func testDownloadRecord(key ed25519.PublicKey, hash []byte, size uint64) blockchain.BlockRecordFile {
+	return blockchain.BlockRecordFile{Hash: hash, ID: testDownloadID(key, hash), Size: size, OwnerPublicKey: key}
+}
+
 func TestFileDownload(t *testing.T) {
 	for _, transfers := range []int{1, 3} {
 		download := testDownloadNew(t, 40*testFragment+123)
@@ -965,18 +984,18 @@ func TestFileDownloadArguments(t *testing.T) {
 	download := testDownloadNew(t, 1000)
 	backend := download.backendA
 
-	if err := backend.FileDownload(download.key, download.hash[:31], download.size, nil, 3, nil); err == nil {
+	if err := backend.FileDownload(testDownloadRecord(download.key, download.hash[:31], download.size), testDownloadVersion, testDownloadBlock, nil, 3, nil); err == nil {
 		t.Fatalf("hash of 31 bytes accepted")
 	}
-	if err := backend.FileDownload(download.key[:31], download.hash, download.size, nil, 3, nil); err == nil {
+	if err := backend.FileDownload(testDownloadRecord(download.key[:31], download.hash, download.size), testDownloadVersion, testDownloadBlock, nil, 3, nil); err == nil {
 		t.Fatalf("Peer ID of 31 bytes accepted")
 	}
-	if err := backend.FileDownload(download.key, download.hash, download.size, nil, 0, nil); err == nil {
+	if err := backend.FileDownload(testDownloadRecord(download.key, download.hash, download.size), testDownloadVersion, testDownloadBlock, nil, 0, nil); err == nil {
 		t.Fatalf("count of 0 transfers accepted")
 	}
 
 	backend.UserWarehouse = nil
-	if err := backend.FileDownload(download.key, download.hash, download.size, nil, 3, nil); err == nil {
+	if err := backend.FileDownload(testDownloadRecord(download.key, download.hash, download.size), testDownloadVersion, testDownloadBlock, nil, 3, nil); err == nil {
 		t.Fatalf("download without a warehouse accepted")
 	}
 }
@@ -1641,6 +1660,14 @@ func TestFileDownloadBlockchains(t *testing.T) {
 		if blockchains := download.whA.FileBlockchains(hash); !slices.EqualFunc(blockchains, keys, func(a []byte, b ed25519.PublicKey) bool { return bytes.Equal(a, b) }) {
 			t.Fatalf("%s: the file with the blockchains %x, expected %x", name, blockchains, keys)
 		}
+
+		// The file record of each blockchain is stored with its File ID, and with the version and the block that the download was called with.
+		records, _, _ := download.whA.FileRecords(hash)
+		if !slices.EqualFunc(records, keys, func(record warehouse.FileRecord, key ed25519.PublicKey) bool {
+			return bytes.Equal(record.Blockchain, key) && record.FileID == testDownloadID(key, hash) && record.Version == testDownloadVersion && record.Block == testDownloadBlock
+		}) {
+			t.Fatalf("%s: the file with the file records %v", name, records)
+		}
 		if backendA.swarmsWait(50*time.Millisecond) != woken {
 			t.Fatalf("%s: the wait for the next check of the swarms ended %t, expected %t", name, !woken, woken)
 		}
@@ -1656,21 +1683,21 @@ func TestFileDownloadBlockchains(t *testing.T) {
 	expect("fragments stored, second call", download.run(download.size, nil, 3, nil), ErrFileDownloadIncomplete, download.hash, false, download.key)
 
 	// A file record with another size: the size of the fragments is proven, and no blockchain is stored.
-	expect("fragments stored, other size", backendA.FileDownload(key3, download.hash, download.size+1, nil, 3, nil), ErrFileDownloadSize, download.hash, false, download.key)
+	expect("fragments stored, other size", backendA.FileDownload(testDownloadRecord(key3, download.hash, download.size+1), testDownloadVersion, testDownloadBlock, nil, 3, nil), ErrFileDownloadSize, download.hash, false, download.key)
 
 	// The warehouse stores the file whole. It is downloaded for a second blockchain, for the same one again, with another size, and for the own blockchain.
 	testFragments(t, download.whA, download.file, 1, 2)
 	download.expectWhole("fragments written")
 
-	expect("stored whole, second blockchain", backendA.FileDownload(key2, download.hash, download.size, nil, 3, nil), nil, download.hash, true, download.key, key2)
-	expect("stored whole, same blockchain", backendA.FileDownload(key2, download.hash, download.size, nil, 3, nil), nil, download.hash, false, download.key, key2)
-	expect("stored whole, other size", backendA.FileDownload(key3, download.hash, download.size+1, nil, 3, nil), ErrFileDownloadSize, download.hash, false, download.key, key2)
-	expect("stored whole, own blockchain", backendA.FileDownload(backendA.peerPublicKey, download.hash, download.size, nil, 3, nil), nil, download.hash, false, download.key, key2)
+	expect("stored whole, second blockchain", backendA.FileDownload(testDownloadRecord(key2, download.hash, download.size), testDownloadVersion, testDownloadBlock, nil, 3, nil), nil, download.hash, true, download.key, key2)
+	expect("stored whole, same blockchain", backendA.FileDownload(testDownloadRecord(key2, download.hash, download.size), testDownloadVersion, testDownloadBlock, nil, 3, nil), nil, download.hash, false, download.key, key2)
+	expect("stored whole, other size", backendA.FileDownload(testDownloadRecord(key3, download.hash, download.size+1), testDownloadVersion, testDownloadBlock, nil, 3, nil), ErrFileDownloadSize, download.hash, false, download.key, key2)
+	expect("stored whole, own blockchain", backendA.FileDownload(testDownloadRecord(backendA.peerPublicKey, download.hash, download.size), testDownloadVersion, testDownloadBlock, nil, 3, nil), nil, download.hash, false, download.key, key2)
 
 	// A file without data is stored without a peer, with its blockchain.
 	empty := protocol.HashData(nil)
-	expect("file without data", backendA.FileDownload(key2, empty, 0, nil, 3, nil), nil, empty, true, key2)
-	expect("file without data, second blockchain", backendA.FileDownload(key3, empty, 0, nil, 3, nil), nil, empty, true, key2, key3)
+	expect("file without data", backendA.FileDownload(testDownloadRecord(key2, empty, 0), testDownloadVersion, testDownloadBlock, nil, 3, nil), nil, empty, true, key2)
+	expect("file without data, second blockchain", backendA.FileDownload(testDownloadRecord(key3, empty, 0), testDownloadVersion, testDownloadBlock, nil, 3, nil), nil, empty, true, key2, key3)
 
 	// The blockchain is not written: a directory has the name of the new file. The download returns the error, for a file that is stored and with the first fragment that is stored.
 	blocked := func(wh *warehouse.Warehouse) {
@@ -1682,7 +1709,7 @@ func TestFileDownloadBlockchains(t *testing.T) {
 	}
 
 	blocked(download.whA)
-	if err := backendA.FileDownload(key3, download.hash, download.size, nil, 3, nil); err == nil || strings.HasPrefix(err.Error(), "file download:") {
+	if err := backendA.FileDownload(testDownloadRecord(key3, download.hash, download.size), testDownloadVersion, testDownloadBlock, nil, 3, nil); err == nil || strings.HasPrefix(err.Error(), "file download:") {
 		t.Fatalf("stored whole, blockchain not written: %v", err)
 	}
 	expect("stored whole, blockchain not written", nil, nil, download.hash, false, download.key, key2)

@@ -12,11 +12,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"uuid"
 )
 
 // testSwarmKey returns the Peer ID of a blockchain, which is random.
@@ -66,40 +68,114 @@ func testSwarmFragment(t *testing.T, wh *Warehouse) (data, hash []byte) {
 	return data, hash
 }
 
-// testSwarmAdd stores that the file was downloaded for the blockchain. It fails the test unless the blockchain is added.
+// testSwarmRecord returns the file record that the tests store for a blockchain: its File ID, its version and its block number are taken from the Peer ID.
+func testSwarmRecord(key []byte) (record FileRecord) {
+	record.Blockchain = key
+	copy(record.FileID[:], key)
+
+	if len(key) >= 2 {
+		record.Version, record.Block = uint64(key[0]), 1000+uint64(key[1])
+	}
+
+	return record
+}
+
+// testSwarmRec returns a file record.
+func testSwarmRec(key []byte, fileID uuid.UUID, version, block uint64) FileRecord {
+	return FileRecord{Blockchain: key, FileID: fileID, Version: version, Block: block}
+}
+
+// testSwarmAdd stores that the file was downloaded for the file record of the blockchain, see testSwarmRecord. It fails the test unless the file record is added.
 func testSwarmAdd(t *testing.T, wh *Warehouse, hash, key []byte) {
 	t.Helper()
 
-	if added, status, err := wh.AddBlockchain(hash, key); !added || status != StatusOK {
-		t.Fatalf("adding a blockchain: added %t, status %d: %v", added, status, err)
+	if added, status, err := wh.AddRecord(hash, testSwarmRecord(key)); !added || status != StatusOK {
+		t.Fatalf("adding a file record: added %t, status %d: %v", added, status, err)
 	}
 }
 
-// testSwarmLink is a file with the blockchains that it was downloaded for, in the order in which they were added.
+// testSwarmLink is a file with the blockchains that it was downloaded for, in the order in which they were added: it has the file record of each one that testSwarmRecord returns.
 type testSwarmLink struct {
 	hash []byte
 	keys [][]byte
 }
 
-// testSwarmExpect checks the blockchains that the warehouse stores for the files, which are all files that it stores blockchains for, and that the file with them on disk lists the same:
-// the files in the order of their hash, each with its blockchains in the order in which they were added, in lower case hex. No other file is left of writing it.
+// testSwarmJSON returns the file as the file with the ledger lists it.
+func testSwarmJSON(hash []byte, whole bool, records []FileRecord) (file swarmJSONFile) {
+	file = swarmJSONFile{Hash: hex.EncodeToString(hash), Whole: whole}
+	for _, record := range records {
+		file.Records = append(file.Records, swarmJSONRecord{Blockchain: hex.EncodeToString(record.Blockchain), File: record.FileID.String(), Version: record.Version, Block: record.Block})
+	}
+
+	return file
+}
+
+// testSwarmRecordsEqual returns whether two lists of file records are the same, in the same order.
+func testSwarmRecordsEqual(a, b []FileRecord) bool {
+	return slices.EqualFunc(a, b, func(a, b FileRecord) bool {
+		return bytes.Equal(a.Blockchain, b.Blockchain) && a.FileID == b.FileID && a.Version == b.Version && a.Block == b.Block
+	})
+}
+
+// testSwarmExpect checks the ledger of the warehouse against the files, which are all files that it lists, and that the file with the ledger on disk lists the same:
+// the files in the order of their hash, each with its file records in the order in which they were added, in lower case hex. Each file is listed as stored whole if the directory of the warehouse holds it whole.
+// No other file is left of writing it.
 func testSwarmExpect(t *testing.T, name string, wh *Warehouse, links ...testSwarmLink) {
 	t.Helper()
 
-	counts := make(map[string]int)
+	var files []testSwarmEntry
+	for _, link := range links {
+		entry := testSwarmEntry{hash: link.hash}
+		for _, key := range link.keys {
+			entry.records = append(entry.records, testSwarmRecord(key))
+		}
+
+		pathDirectory, fileName := buildPath(wh.Directory, hex.EncodeToString(link.hash))
+		_, err := os.Stat(filepath.Join(pathDirectory, fileName))
+		entry.whole = err == nil
+
+		files = append(files, entry)
+	}
+
+	testSwarmExpectFiles(t, name, wh, files...)
+}
+
+// testSwarmEntry is a file as the ledger is expected to list it.
+type testSwarmEntry struct {
+	hash    []byte
+	whole   bool
+	records []FileRecord
+}
+
+// testSwarmExpectFiles checks the ledger of the warehouse against the files, which are all files that it lists, in memory and in the file on disk.
+func testSwarmExpectFiles(t *testing.T, name string, wh *Warehouse, files ...testSwarmEntry) {
+	t.Helper()
+
+	counts := make(map[string]map[string]struct{}) // The files of each blockchain.
 	var expected swarmJSON
 
-	for _, link := range links {
-		if blockchains := wh.FileBlockchains(link.hash); !slices.EqualFunc(blockchains, link.keys, bytes.Equal) {
-			t.Fatalf("%s: file %x with the blockchains %x, expected %x", name, link.hash, blockchains, link.keys)
+	for _, file := range files {
+		records, whole, listed := wh.FileRecords(file.hash)
+		if !listed || whole != file.whole || !testSwarmRecordsEqual(records, file.records) {
+			t.Fatalf("%s: file %x listed %t, whole %t, with the file records %v, expected whole %t with %v", name, file.hash, listed, whole, records, file.whole, file.records)
 		}
 
-		file := swarmJSONFile{Hash: hex.EncodeToString(link.hash)}
-		for _, key := range link.keys {
-			counts[string(key)]++
-			file.Blockchains = append(file.Blockchains, hex.EncodeToString(key))
+		var keys [][]byte
+		for _, record := range file.records {
+			if counts[string(record.Blockchain)] == nil {
+				counts[string(record.Blockchain)] = make(map[string]struct{})
+			}
+			counts[string(record.Blockchain)][string(file.hash)] = struct{}{}
+
+			if !slices.ContainsFunc(keys, func(key []byte) bool { return bytes.Equal(key, record.Blockchain) }) {
+				keys = append(keys, record.Blockchain)
+			}
 		}
-		expected.Files = append(expected.Files, file)
+		if blockchains := wh.FileBlockchains(file.hash); !slices.EqualFunc(blockchains, keys, bytes.Equal) {
+			t.Fatalf("%s: file %x with the blockchains %x, expected %x", name, file.hash, blockchains, keys)
+		}
+
+		expected.Files = append(expected.Files, testSwarmJSON(file.hash, file.whole, file.records))
 	}
 
 	blockchains := wh.Blockchains()
@@ -107,22 +183,27 @@ func testSwarmExpect(t *testing.T, name string, wh *Warehouse, links ...testSwar
 		t.Fatalf("%s: %d blockchains, expected %d", name, len(blockchains), len(counts))
 	}
 	for _, key := range blockchains {
-		if counts[string(key)] == 0 || !wh.HasBlockchain(key) {
+		if len(counts[string(key)]) == 0 || !wh.HasBlockchain(key) {
 			t.Fatalf("%s: blockchain %x that no file was downloaded for, or it is not found", name, key)
 		}
 	}
 
 	wh.swarmMutex.Lock()
 	countFiles := len(wh.swarmFiles)
-	for key, count := range wh.swarmCounts {
-		if count != counts[string(key[:])] {
-			t.Errorf("%s: %d files counted for blockchain %x, expected %d", name, count, key, counts[string(key[:])])
+	for key, hashes := range wh.swarmBlockchains {
+		if len(hashes) != len(counts[string(key[:])]) {
+			t.Errorf("%s: %d files listed for blockchain %x, expected %d", name, len(hashes), key, len(counts[string(key[:])]))
+		}
+		for hash := range hashes {
+			if _, ok := counts[string(key[:])][string(hash[:])]; !ok {
+				t.Errorf("%s: file %x listed for blockchain %x", name, hash, key)
+			}
 		}
 	}
 	wh.swarmMutex.Unlock()
 
-	if countFiles != len(links) {
-		t.Fatalf("%s: blockchains stored for %d files, expected %d", name, countFiles, len(links))
+	if countFiles != len(files) {
+		t.Fatalf("%s: the ledger lists %d files, expected %d", name, countFiles, len(files))
 	}
 
 	// The file on disk.
@@ -132,21 +213,21 @@ func testSwarmExpect(t *testing.T, name string, wh *Warehouse, links ...testSwar
 
 	content, found := testSwarmFile(t, wh.Directory)
 	if !found {
-		t.Fatalf("%s: no file with the blockchains of the files", name)
+		t.Fatalf("%s: no file with the ledger", name)
 	}
 
 	var stored swarmJSON
 	if err := json.Unmarshal([]byte(content), &stored); err != nil {
-		t.Fatalf("%s: the file with the blockchains of the files is not decoded: %v", name, err)
+		t.Fatalf("%s: the file with the ledger is not decoded: %v", name, err)
 	}
 	if stored.Files == nil || !slices.EqualFunc(stored.Files, expected.Files, func(a, b swarmJSONFile) bool {
-		return a.Hash == b.Hash && slices.Equal(a.Blockchains, b.Blockchains)
+		return a.Hash == b.Hash && a.Whole == b.Whole && slices.Equal(a.Records, b.Records)
 	}) {
-		t.Fatalf("%s: the file with the blockchains of the files lists %v, expected %v", name, stored.Files, expected.Files)
+		t.Fatalf("%s: the file with the ledger lists %v, expected %v", name, stored.Files, expected.Files)
 	}
 
 	if _, err := os.Stat(filepath.Join(wh.Directory, "swarm.json.new")); !os.IsNotExist(err) {
-		t.Fatalf("%s: the new file is left next to the file with the blockchains of the files: %v", name, err)
+		t.Fatalf("%s: the new file is left next to the file with the ledger: %v", name, err)
 	}
 }
 
@@ -166,18 +247,18 @@ func TestAddBlockchain(t *testing.T) {
 	testWriteTree(t, wh, hashTree, dataTree)
 
 	for name, hash := range map[string][]byte{"file that is not stored": hashNone, "file with the hash tree alone": hashTree} {
-		if added, status, _ := wh.AddBlockchain(hash, keyA); added || status != StatusFileNotFound {
+		if added, status, _ := wh.AddRecord(hash, testSwarmRecord(keyA)); added || status != StatusFileNotFound {
 			t.Fatalf("%s: added %t, status %d", name, added, status)
 		}
 	}
 
 	hash1 := testSwarmCreate(t, wh, 1000)
 
-	if added, status, _ := wh.AddBlockchain(hash1[:31], keyA); added || status != StatusInvalidHash {
+	if added, status, _ := wh.AddRecord(hash1[:31], testSwarmRecord(keyA)); added || status != StatusInvalidHash {
 		t.Fatalf("hash of 31 bytes: added %t, status %d", added, status)
 	}
 	for _, key := range [][]byte{keyA[:31], append(slices.Clone(keyA), 0), nil} {
-		if added, status, _ := wh.AddBlockchain(hash1, key); added || status != StatusInvalidBlockchain {
+		if added, status, _ := wh.AddRecord(hash1, testSwarmRecord(key)); added || status != StatusInvalidBlockchain {
 			t.Fatalf("Peer ID of %d bytes: added %t, status %d", len(key), added, status)
 		}
 	}
@@ -190,13 +271,15 @@ func TestAddBlockchain(t *testing.T) {
 	testSwarmAdd(t, wh, hash1, keyA)
 	testSwarmExpect(t, "first blockchain", wh, testSwarmLink{hash1, [][]byte{keyA}})
 
-	text := "{\n  \"files\": [\n    {\n      \"hash\": \"" + hex.EncodeToString(hash1) + "\",\n      \"blockchains\": [\n        \"" + hex.EncodeToString(keyA) + "\"\n      ]\n    }\n  ]\n}\n"
+	recordA := testSwarmRecord(keyA)
+	text := "{\n  \"files\": [\n    {\n      \"hash\": \"" + hex.EncodeToString(hash1) + "\",\n      \"whole\": true,\n      \"records\": [\n        {\n          \"blockchain\": \"" + hex.EncodeToString(keyA) +
+		"\",\n          \"file\": \"" + recordA.FileID.String() + "\",\n          \"version\": " + fmt.Sprint(recordA.Version) + ",\n          \"block\": " + fmt.Sprint(recordA.Block) + "\n        }\n      ]\n    }\n  ]\n}\n"
 	if content, _ := testSwarmFile(t, wh.Directory); content != text {
 		t.Fatalf("first blockchain: the file with the blockchains of the files is\n%s\nexpected\n%s", content, text)
 	}
 
 	// The same blockchain again is not added. A second one follows the first.
-	if added, status, err := wh.AddBlockchain(hash1, keyA); added || status != StatusOK {
+	if added, status, err := wh.AddRecord(hash1, testSwarmRecord(keyA)); added || status != StatusOK {
 		t.Fatalf("same blockchain again: added %t, status %d: %v", added, status, err)
 	}
 	testSwarmExpect(t, "same blockchain again", wh, testSwarmLink{hash1, [][]byte{keyA}})
@@ -394,9 +477,20 @@ func TestSwarmRead(t *testing.T) {
 	keyA, keyB := testSwarmKey(), testSwarmKey()
 	hash1A, hash2A, keyAA, keyBA := hex.EncodeToString(hash1), hex.EncodeToString(hash2), hex.EncodeToString(keyA), hex.EncodeToString(keyB)
 
+	// entry returns a file that is stored whole, with the file record of each blockchain as testSwarmRecord returns it.
 	entry := func(hash string, keys ...string) string {
-		return `{"hash": "` + hash + `", "blockchains": ["` + strings.Join(keys, `", "`) + `"]}`
+		var records []string
+		for _, key := range keys {
+			var record FileRecord
+			if raw, err := hex.DecodeString(key); err == nil && len(raw) >= 16 {
+				record = testSwarmRecord(raw)
+			}
+			records = append(records, fmt.Sprintf(`{"blockchain": "%s", "file": "%s", "version": %d, "block": %d}`, key, record.FileID.String(), record.Version, record.Block))
+		}
+
+		return `{"hash": "` + hash + `", "whole": true, "records": [` + strings.Join(records, ", ") + `]}`
 	}
+	fileID := testSwarmRecord(keyA).FileID.String()
 
 	for _, test := range []struct {
 		name    string
@@ -418,17 +512,21 @@ func TestSwarmRead(t *testing.T) {
 		{"Peer ID that is not hex", `{"files": [` + entry(hash1A, "zz"+keyAA[2:]) + `]}`, false, nil},
 		{"second Peer ID that is none", `{"files": [` + entry(hash1A, keyAA, "") + `]}`, false, nil},
 		{"second file with a hash that is none", `{"files": [` + entry(hash1A, keyAA) + `, ` + entry("", keyBA) + `]}`, false, nil},
+		{"File ID of 35 characters", `{"files": [{"hash": "` + hash1A + `", "whole": true, "records": [{"blockchain": "` + keyAA + `", "file": "` + fileID[:35] + `", "version": 1, "block": 2}]}]}`, false, nil},
+		{"File ID that is not hex", `{"files": [{"hash": "` + hash1A + `", "whole": true, "records": [{"blockchain": "` + keyAA + `", "file": "zz` + fileID[2:] + `", "version": 1, "block": 2}]}]}`, false, nil},
+		{"record without a File ID", `{"files": [{"hash": "` + hash1A + `", "whole": true, "records": [{"blockchain": "` + keyAA + `", "version": 1, "block": 2}]}]}`, false, nil},
+		{"version that is no number", `{"files": [{"hash": "` + hash1A + `", "whole": true, "records": [{"blockchain": "` + keyAA + `", "file": "` + fileID + `", "version": "1", "block": 2}]}]}`, false, nil},
 
 		{"object without files", `{}`, true, nil},
 		{"no files", `{"files": []}`, true, nil},
 		{"files null", `{"files": null}`, true, nil},
-		{"file without a blockchain", `{"files": [{"hash": "` + hash1A + `", "blockchains": []}]}`, true, nil},
+		{"file without a file record", `{"files": [{"hash": "` + hash1A + `", "whole": true, "records": []}]}`, true, nil},
 		{"one file", `{"files": [` + entry(hash1A, keyAA) + `]}`, true, []testSwarmLink{{hash1, [][]byte{keyA}}}},
 		{"upper case", `{"files": [` + entry(strings.ToUpper(hash1A), strings.ToUpper(keyAA)) + `]}`, true, []testSwarmLink{{hash1, [][]byte{keyA}}}},
 		{"two files", `{"files": [` + entry(hash2A, keyBA, keyAA) + `, ` + entry(hash1A, keyAA) + `]}`, true, []testSwarmLink{{hash1, [][]byte{keyA}}, {hash2, [][]byte{keyB, keyA}}}},
 		{"blockchain twice", `{"files": [` + entry(hash1A, keyAA, keyBA, keyAA) + `]}`, true, []testSwarmLink{{hash1, [][]byte{keyA, keyB}}}},
 		{"file twice", `{"files": [` + entry(hash1A, keyAA) + `, ` + entry(hash2A, keyBA) + `, ` + entry(hash1A, keyBA, keyAA) + `]}`, true, []testSwarmLink{{hash1, [][]byte{keyA, keyB}}, {hash2, [][]byte{keyB}}}},
-		{"further fields", `{"version": 1, "files": [{"hash": "` + hash1A + `", "name": "a", "blockchains": ["` + keyAA + `"]}]}`, true, []testSwarmLink{{hash1, [][]byte{keyA}}}},
+		{"further fields", `{"version": 1, "files": [{"hash": "` + hash1A + `", "name": "a", "whole": true, "records": [{"blockchain": "` + keyAA + `", "file": "` + strings.ToUpper(fileID) + `", "version": 1, "block": 2, "name": "b"}]}]}`, true, []testSwarmLink{{hash1, [][]byte{keyA}}}},
 	} {
 		if err := os.WriteFile(filepath.Join(directory, "swarm.json"), []byte(test.content), 0666); err != nil {
 			t.Fatal(err)
@@ -523,7 +621,7 @@ func TestSwarmFlush(t *testing.T) {
 	// A flush that fails: the blockchain is not stored, and the file is the one of before.
 	errFlush = errors.New("test: the flush failed")
 	change("flush fails", func() {
-		if added, status, err := wh.AddBlockchain(hash2, keyB); added || status != StatusErrorWriteFile || err != errFlush {
+		if added, status, err := wh.AddRecord(hash2, testSwarmRecord(keyB)); added || status != StatusErrorWriteFile || err != errFlush {
 			t.Fatalf("flush fails: added %t, status %d: %v", added, status, err)
 		}
 	})
@@ -539,7 +637,7 @@ func TestSwarmFlush(t *testing.T) {
 
 	flushes = 0
 	before, _ = testSwarmFile(t, wh.Directory)
-	wh.AddBlockchain(hash3, keyA)
+	wh.AddRecord(hash3, testSwarmRecord(keyA))
 	wh.DeleteFile(testSwarmCreate(t, wh, 4000))
 	wh.DeleteFragments(hash3)
 
@@ -578,14 +676,14 @@ func TestSwarmWriteError(t *testing.T) {
 		wh.swarmMutex.Lock()
 		defer wh.swarmMutex.Unlock()
 
-		if wh.swarmCounts[[32]byte(keyA)] != 1 || wh.swarmCounts[[32]byte(keyB)] != 1 || len(wh.swarmFiles) != 2 {
-			t.Fatalf("%s: %d files counted for blockchain A and %d for B, %d files", name, wh.swarmCounts[[32]byte(keyA)], wh.swarmCounts[[32]byte(keyB)], len(wh.swarmFiles))
+		if len(wh.swarmBlockchains[[32]byte(keyA)]) != 1 || len(wh.swarmBlockchains[[32]byte(keyB)]) != 1 || len(wh.swarmFiles) != 2 {
+			t.Fatalf("%s: %d files listed for blockchain A and %d for B, %d files", name, len(wh.swarmBlockchains[[32]byte(keyA)]), len(wh.swarmBlockchains[[32]byte(keyB)]), len(wh.swarmFiles))
 		}
 	}
 
 	// A second blockchain of a file, the first blockchain of a file, and a blockchain that other files have.
 	for name, add := range map[string][2][]byte{"second blockchain of a file": {hash1, keyB}, "first blockchain of a file": {hash2, testSwarmKey()}, "blockchain of another file": {hash2, keyA}} {
-		if added, status, err := wh.AddBlockchain(add[0], add[1]); added || status != StatusErrorWriteFile || err == nil {
+		if added, status, err := wh.AddRecord(add[0], testSwarmRecord(add[1])); added || status != StatusErrorWriteFile || err == nil {
 			t.Fatalf("%s: added %t, status %d: %v", name, added, status, err)
 		}
 		expect(name)
@@ -649,10 +747,224 @@ func TestSwarmWriteError(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if added, status, err := wh.AddBlockchain(hash5, keyA); added || status != StatusErrorWriteFile || err == nil {
+	if added, status, err := wh.AddRecord(hash5, testSwarmRecord(keyA)); added || status != StatusErrorWriteFile || err == nil {
 		t.Fatalf("new file that does not take the place of the file: added %t, status %d: %v", added, status, err)
 	}
 	if _, err := os.Stat(filepath.Join(wh.Directory, "swarm.json.new")); !os.IsNotExist(err) || wh.FileBlockchains(hash5) != nil {
 		t.Fatalf("new file that does not take the place of the file: it is left, or the blockchain is stored: %v", err)
 	}
+}
+
+// TestSwarmRecords checks the file records of a file: a file record is named by its blockchain and its File ID, and a file has each one once. A file record that the file has is set to the version and the block
+// that it is added with. A file may have several file records of one blockchain, which is then listed once for it.
+func TestSwarmRecords(t *testing.T) {
+	wh := testWarehouse(t)
+	keyA, keyB := testSwarmKey(), testSwarmKey()
+	hash1, hash2 := testSwarmCreate(t, wh, 1000), testSwarmCreate(t, wh, 2000)
+	id1, id2 := uuid.NewV7(), uuid.NewV7()
+
+	add := func(name string, hash []byte, record FileRecord, expectAdded, expectWritten bool) {
+		t.Helper()
+
+		before, _ := testSwarmFile(t, wh.Directory)
+		added, status, err := wh.AddRecord(hash, record)
+		after, _ := testSwarmFile(t, wh.Directory)
+
+		if added != expectAdded || status != StatusOK || (before != after) != expectWritten {
+			t.Fatalf("%s: added %t, status %d, the file with the ledger changed %t: %v", name, added, status, before != after, err)
+		}
+	}
+
+	add("first file record", hash1, FileRecord{Blockchain: keyA, FileID: id1, Version: 3, Block: 17}, true, true)
+	testSwarmExpectFiles(t, "first file record", wh, testSwarmEntry{hash1, true, []FileRecord{testSwarmRec(keyA, id1, 3, 17)}})
+
+	add("same file record", hash1, FileRecord{Blockchain: keyA, FileID: id1, Version: 3, Block: 17}, false, false)
+
+	// The file record with another version, and with another block: the record of the file is set to them.
+	add("other version", hash1, FileRecord{Blockchain: keyA, FileID: id1, Version: 4, Block: 17}, false, true)
+	testSwarmExpectFiles(t, "other version", wh, testSwarmEntry{hash1, true, []FileRecord{testSwarmRec(keyA, id1, 4, 17)}})
+
+	add("other block", hash1, FileRecord{Blockchain: keyA, FileID: id1, Version: 4, Block: 2}, false, true)
+	testSwarmExpectFiles(t, "other block", wh, testSwarmEntry{hash1, true, []FileRecord{testSwarmRec(keyA, id1, 4, 2)}})
+
+	// A second file record of the blockchain, and the File ID of the first one in another blockchain: each is a file record of its own.
+	add("second file record of the blockchain", hash1, FileRecord{Blockchain: keyA, FileID: id2, Version: 4, Block: 9}, true, true)
+	add("same File ID in another blockchain", hash1, FileRecord{Blockchain: keyB, FileID: id1, Version: 1, Block: 0}, true, true)
+	add("file record of another file", hash2, FileRecord{Blockchain: keyA, FileID: id1, Version: 4, Block: 2}, true, true)
+
+	entry1 := testSwarmEntry{hash1, true, []FileRecord{testSwarmRec(keyA, id1, 4, 2), testSwarmRec(keyA, id2, 4, 9), testSwarmRec(keyB, id1, 1, 0)}}
+	entry2 := testSwarmEntry{hash2, true, []FileRecord{testSwarmRec(keyA, id1, 4, 2)}}
+	testSwarmExpectFiles(t, "three file records", wh, entry1, entry2)
+
+	// The Peer ID that a file record is added with, and the one that is returned, are copies.
+	key := slices.Clone(keyB)
+	add("file record of a second file", hash2, FileRecord{Blockchain: key, FileID: id2, Version: 7, Block: 8}, true, true)
+	key[0] ^= 0xFF
+
+	records, _, _ := wh.FileRecords(hash2)
+	records[1].Blockchain[1] ^= 0xFF
+	records[0].Version = 100
+
+	entry2.records = append(entry2.records, testSwarmRec(keyB, id2, 7, 8))
+	testSwarmExpectFiles(t, "copies", wh, entry1, entry2)
+
+	// The warehouse is opened again.
+	wh, err := Init(wh.Directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testSwarmExpectFiles(t, "opened again", wh, entry1, entry2)
+
+	// A change that is not written is not stored: the file keeps the file records that it had.
+	blocked := filepath.Join(wh.Directory, "swarm.json.new")
+	if err := os.Mkdir(blocked, 0777); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, record := range map[string]FileRecord{"other version": testSwarmRec(keyA, id2, 5, 9), "other block": testSwarmRec(keyB, id1, 1, 1), "further file record": testSwarmRec(keyB, id2, 1, 1)} {
+		if added, status, err := wh.AddRecord(hash1, record); added || status != StatusErrorWriteFile || err == nil {
+			t.Fatalf("%s that is not written: added %t, status %d: %v", name, added, status, err)
+		}
+	}
+
+	if err := os.Remove(blocked); err != nil {
+		t.Fatal(err)
+	}
+	testSwarmExpectFiles(t, "changes that are not written", wh, entry1, entry2)
+
+	// File 1 is deleted: blockchain A stays for file 2.
+	if status, err := wh.DeleteFile(hash1); status != StatusOK {
+		t.Fatalf("deleting file 1: status %d: %v", status, err)
+	}
+	testSwarmExpectFiles(t, "file 1 deleted", wh, entry2)
+
+	if _, _, listed := wh.FileRecords(hash1); listed {
+		t.Fatalf("file 1 deleted: the ledger lists it")
+	}
+}
+
+// TestSwarmWhole checks whether the ledger lists a file as stored whole: a file that fragments are stored of is not, and it is from the fragment on that completes it, and once it is created whole.
+// The value is written to the file with the ledger with that change, and it is set from the warehouse when the warehouse is opened.
+func TestSwarmWhole(t *testing.T) {
+	wh := testWarehouse(t)
+	keyA := testSwarmKey()
+	recordA := testSwarmRecord(keyA)
+	size := uint64(3 * testFragmentSize)
+
+	flushes := 0
+	swarmFileSync = func(file *os.File) error {
+		flushes++
+		return file.Sync()
+	}
+	t.Cleanup(func() { swarmFileSync = (*os.File).Sync })
+
+	fragment := func(name string, hash, data []byte, number int, expectComplete bool, expectFlushes int) {
+		t.Helper()
+
+		flushes = 0
+		complete, status, err := wh.WriteFragment(hash, size, uint64(number*testFragmentSize), data[number*testFragmentSize:(number+1)*testFragmentSize])
+		if complete != expectComplete || status != StatusOK || flushes != expectFlushes {
+			t.Fatalf("%s: complete %t, status %d, %d flushes of the file with the ledger: %v", name, complete, status, flushes, err)
+		}
+	}
+
+	// File 1 has its first fragment stored, and is listed with it.
+	data1, hash1 := testSwarmFragment(t, wh)
+	testSwarmAdd(t, wh, hash1, keyA)
+	testSwarmExpectFiles(t, "first fragment", wh, testSwarmEntry{hash1, false, []FileRecord{recordA}})
+
+	fragment("second fragment", hash1, data1, 1, false, 0)
+	testSwarmExpectFiles(t, "second fragment", wh, testSwarmEntry{hash1, false, []FileRecord{recordA}})
+
+	fragment("fragment that completes the file", hash1, data1, 2, true, 1)
+	testSwarmExpectFiles(t, "fragment that completes the file", wh, testSwarmEntry{hash1, true, []FileRecord{recordA}})
+
+	// File 2 is not listed: the fragment that completes it writes nothing.
+	data2, hash2 := testSwarmFragment(t, wh)
+	fragment("second fragment of a file that is not listed", hash2, data2, 1, false, 0)
+	fragment("fragment that completes a file that is not listed", hash2, data2, 2, true, 0)
+	testSwarmExpectFiles(t, "file that is not listed", wh, testSwarmEntry{hash1, true, []FileRecord{recordA}})
+
+	// File 3 is listed with a fragment and is then created whole. Creating it again, and creating a file that is not listed, writes nothing.
+	data3, hash3 := testSwarmFragment(t, wh)
+	testSwarmAdd(t, wh, hash3, keyA)
+
+	flushes = 0
+	for n, expectFlushes := range []int{1, 1} {
+		if _, status, err := wh.CreateFile(bytes.NewReader(data3)); status != StatusOK || flushes != expectFlushes {
+			t.Fatalf("creating file 3, call %d: status %d, %d flushes of the file with the ledger: %v", n, status, flushes, err)
+		}
+	}
+	testSwarmCreate(t, wh, 500)
+	if flushes != 1 {
+		t.Fatalf("creating a file that is not listed: %d flushes of the file with the ledger", flushes)
+	}
+
+	entry1, entry3 := testSwarmEntry{hash1, true, []FileRecord{recordA}}, testSwarmEntry{hash3, true, []FileRecord{recordA}}
+	testSwarmExpectFiles(t, "file created whole", wh, entry1, entry3)
+
+	// File 4 is listed with a fragment. The file with the ledger is written with the value of each file reversed: the warehouse that is opened sets them from what it stores, and writes the file.
+	_, hash4 := testSwarmFragment(t, wh)
+	testSwarmAdd(t, wh, hash4, keyA)
+	entry4 := testSwarmEntry{hash4, false, []FileRecord{recordA}}
+	testSwarmExpectFiles(t, "file 4", wh, entry1, entry3, entry4)
+
+	reversed := swarmJSON{Files: []swarmJSONFile{testSwarmJSON(hash1, false, entry1.records), testSwarmJSON(hash3, true, entry3.records), testSwarmJSON(hash4, true, entry4.records)}}
+	content, err := json.Marshal(reversed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wh.Directory, "swarm.json"), content, 0666); err != nil {
+		t.Fatal(err)
+	}
+
+	flushes = 0
+	if wh, err = Init(wh.Directory); err != nil {
+		t.Fatal(err)
+	}
+	testSwarmExpectFiles(t, "opened with the values reversed", wh, entry1, entry3, entry4)
+	if flushes != 1 {
+		t.Fatalf("opened with the values reversed: %d flushes of the file with the ledger", flushes)
+	}
+
+	// A file record that is added sets the value from the warehouse as well.
+	wh.swarmMutex.Lock()
+	wh.swarmFiles[[32]byte(hash1)].whole, wh.swarmFiles[[32]byte(hash4)].whole = false, true
+	wh.swarmMutex.Unlock()
+
+	for _, hash := range [][]byte{hash1, hash4} {
+		flushes = 0
+		if added, status, err := wh.AddRecord(hash, recordA); added || status != StatusOK || flushes != 1 {
+			t.Fatalf("file record of a file with the value reversed: added %t, status %d, %d flushes: %v", added, status, flushes, err)
+		}
+	}
+	testSwarmExpectFiles(t, "file record added", wh, entry1, entry3, entry4)
+
+	// The fragment that completes file 5, while the file with the ledger is not written: the file is stored whole, the error is returned, and the ledger lists the file as stored whole.
+	data5, hash5 := testSwarmFragment(t, wh)
+	testSwarmAdd(t, wh, hash5, keyA)
+	fragment("second fragment of file 5", hash5, data5, 1, false, 0)
+
+	blocked := filepath.Join(wh.Directory, "swarm.json.new")
+	if err := os.Mkdir(blocked, 0777); err != nil {
+		t.Fatal(err)
+	}
+
+	if complete, status, err := wh.WriteFragment(hash5, size, 2*testFragmentSize, data5[2*testFragmentSize:]); complete || status != StatusErrorWriteFile || err == nil {
+		t.Fatalf("fragment that completes file 5: complete %t, status %d: %v", complete, status, err)
+	}
+	if _, fileSize, status, _ := wh.FileExists(hash5); status != StatusOK || fileSize != size {
+		t.Fatalf("fragment that completes file 5: the file is not stored whole")
+	}
+	if _, whole, listed := wh.FileRecords(hash5); !whole || !listed {
+		t.Fatalf("fragment that completes file 5: listed %t, whole %t", listed, whole)
+	}
+
+	if err := os.Remove(blocked); err != nil {
+		t.Fatal(err)
+	}
+	if wh, err = Init(wh.Directory); err != nil {
+		t.Fatal(err)
+	}
+	testSwarmExpectFiles(t, "opened after the file was not written", wh, entry1, entry3, entry4, testSwarmEntry{hash5, true, []FileRecord{recordA}})
 }

@@ -15,6 +15,7 @@ import (
 	"sort"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/PeernetOfficial/core/blockchain"
 	"github.com/PeernetOfficial/core/dht"
@@ -1223,7 +1224,7 @@ func testSwarmDownloaded(t *testing.T, backend *Backend, blockchains ...ed25519.
 	}
 
 	for _, blockchainPublicKey := range blockchains {
-		if added, status, err := backend.UserWarehouse.AddBlockchain(hash, blockchainPublicKey); !added || status != warehouse.StatusOK {
+		if added, status, err := backend.UserWarehouse.AddRecord(hash, warehouse.FileRecord{Blockchain: blockchainPublicKey, FileID: uuid.NewV7()}); !added || status != warehouse.StatusOK {
 			t.Fatalf("storing the blockchain of a file: added %t, status %d: %v", added, status, err)
 		}
 	}

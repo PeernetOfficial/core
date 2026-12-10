@@ -42,6 +42,7 @@ const (
 )
 
 // CreateFile creates a new file in the warehouse. The hash tree of a file above the size of a fragment is stored with it.
+// A file that the ledger lists with fragments is listed as stored whole from then on.
 func (wh *Warehouse) CreateFile(data io.Reader) (hash []byte, status int, err error) {
 	// create a temporary file to hold the body content
 	tmpFile, err := wh.tempFile()
@@ -107,6 +108,10 @@ func (wh *Warehouse) CreateFile(data io.Reader) (hash []byte, status int, err er
 			if _, err = os.Stat(pathFull); err != nil {
 				return nil, StatusErrorRenameTempFile, err
 			}
+		}
+
+		if err = wh.swarmWhole(hash); err != nil {
+			return nil, StatusErrorWriteFile, err
 		}
 	}
 
@@ -189,7 +194,7 @@ retryOpenFile:
 	return StatusOK, bytesRead, nil
 }
 
-// DeleteFile deletes a file from the warehouse, with its hash tree, with fragments of the file that are stored next to it, and with the blockchains that it was downloaded for.
+// DeleteFile deletes a file from the warehouse, with its hash tree, with fragments of the file that are stored next to it, and with the file records that it was downloaded for.
 func (wh *Warehouse) DeleteFile(hash []byte) (status int, err error) {
 	path, _, status, err := wh.FileExists(hash)
 	if status != StatusOK {
@@ -232,7 +237,7 @@ func (wh *Warehouse) FileExists(hash []byte) (path string, fileSize uint64, stat
 	return "", 0, StatusFileNotFound, os.ErrNotExist
 }
 
-// DeleteWarehouse deletes all files in the warehouse, all fragments of files, all hash trees, and the blockchains that the files were downloaded for.
+// DeleteWarehouse deletes all files in the warehouse, all fragments of files, all hash trees, and the file records that the files were downloaded for.
 func (wh *Warehouse) DeleteWarehouse() (err error) {
 	if err = wh.swarmClear(); err != nil {
 		return err
