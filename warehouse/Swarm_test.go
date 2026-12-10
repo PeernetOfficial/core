@@ -968,3 +968,92 @@ func TestSwarmWhole(t *testing.T) {
 	}
 	testSwarmExpectFiles(t, "opened after the file was not written", wh, entry1, entry3, entry4, testSwarmEntry{hash5, true, []FileRecord{recordA}})
 }
+
+// TestDeleteFileUnlisted checks that DeleteFileUnlisted deletes what the warehouse stores of a file that the ledger does not list, and leaves a file that the ledger lists.
+func TestDeleteFileUnlisted(t *testing.T) {
+	wh := testWarehouse(t)
+	keyA := testSwarmKey()
+
+	// Files that the ledger lists: file 1 is stored whole, file 2 in a fragment.
+	hash1 := testSwarmCreate(t, wh, 1000)
+	_, hash2 := testSwarmFragment(t, wh)
+	testSwarmAdd(t, wh, hash1, keyA)
+	testSwarmAdd(t, wh, hash2, keyA)
+
+	// Files that it does not list: file 3 is stored whole with its hash tree, file 4 in a fragment, of file 5 the hash tree alone, and file 6 whole with a fragment next to it.
+	data3, hash3 := testData(3 * testFragmentSize)
+	if _, status, err := wh.CreateFile(bytes.NewReader(data3)); status != StatusOK {
+		t.Fatalf("creating file 3: status %d: %v", status, err)
+	}
+	_, hash4 := testSwarmFragment(t, wh)
+	data5, hash5 := testData(3 * testFragmentSize)
+	testWriteTree(t, wh, hash5, data5)
+	data6, hash6 := testSwarmFragment(t, wh)
+	if _, status, err := wh.CreateFile(bytes.NewReader(data6)); status != StatusOK {
+		t.Fatalf("creating file 6: status %d: %v", status, err)
+	}
+
+	before, _ := testSwarmFile(t, wh.Directory)
+
+	if deleted, status, _ := wh.DeleteFileUnlisted(hash1[:31]); deleted || status != StatusInvalidHash {
+		t.Fatalf("hash of 31 bytes: deleted %t, status %d", deleted, status)
+	}
+	if deleted, status, _ := wh.DeleteFileUnlisted(testSwarmKey()); deleted || status != StatusFileNotFound {
+		t.Fatalf("file that is not stored: deleted %t, status %d", deleted, status)
+	}
+
+	for name, hash := range map[string][]byte{"file stored whole that is listed": hash1, "file with a fragment that is listed": hash2} {
+		if deleted, status, err := wh.DeleteFileUnlisted(hash); deleted || status != StatusOK || err != nil {
+			t.Fatalf("%s: deleted %t, status %d: %v", name, deleted, status, err)
+		}
+	}
+	if _, _, status, _ := wh.FileExists(hash1); status != StatusOK {
+		t.Fatalf("file stored whole that is listed: it is deleted")
+	}
+	if _, ranges, _ := wh.StoredRanges(hash2); len(ranges) != 1 {
+		t.Fatalf("file with a fragment that is listed: %d byte ranges stored", len(ranges))
+	}
+
+	for name, hash := range map[string][]byte{"file stored whole": hash3, "file with a fragment": hash4, "hash tree alone": hash5, "file stored whole with a fragment": hash6} {
+		if deleted, status, err := wh.DeleteFileUnlisted(hash); !deleted || status != StatusOK || err != nil {
+			t.Fatalf("%s: deleted %t, status %d: %v", name, deleted, status, err)
+		}
+
+		if _, _, found := wh.StoredRanges(hash); found {
+			t.Fatalf("%s: data of the file is stored", name)
+		}
+		if _, treeSize, _ := wh.HashTreeStored(hash); treeSize != 0 {
+			t.Fatalf("%s: %d bytes of the hash tree are stored", name, treeSize)
+		}
+
+		_, pathRanges, _ := wh.fragmentsPath(hex.EncodeToString(hash))
+		if _, err := os.Stat(pathRanges); !os.IsNotExist(err) {
+			t.Fatalf("%s: the file with the byte ranges is left: %v", name, err)
+		}
+
+		if deleted, status, _ := wh.DeleteFileUnlisted(hash); deleted || status != StatusFileNotFound {
+			t.Fatalf("%s, second call: deleted %t, status %d", name, deleted, status)
+		}
+	}
+
+	// The ledger is as it was, and the file with it was not written.
+	testSwarmExpect(t, "files deleted", wh, testSwarmLink{hash1, [][]byte{keyA}}, testSwarmLink{hash2, [][]byte{keyA}})
+	if content, _ := testSwarmFile(t, wh.Directory); content != before {
+		t.Fatalf("files deleted: the file with the ledger changed")
+	}
+
+	// A file that is no longer listed is deleted.
+	if status, err := wh.DeleteFragments(hash2); status != StatusOK {
+		t.Fatalf("deleting the fragments of file 2: status %d: %v", status, err)
+	}
+	wh.swarmMutex.Lock()
+	wh.swarmUnset([32]byte(hash1))
+	wh.swarmMutex.Unlock()
+
+	if deleted, status, err := wh.DeleteFileUnlisted(hash1); !deleted || status != StatusOK {
+		t.Fatalf("file that is no longer listed: deleted %t, status %d: %v", deleted, status, err)
+	}
+	if _, _, status, _ := wh.FileExists(hash1); status != StatusFileNotFound {
+		t.Fatalf("file that is no longer listed: it is stored")
+	}
+}
