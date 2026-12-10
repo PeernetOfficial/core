@@ -2118,7 +2118,7 @@ func TestHashTreeDownloadSteps(t *testing.T) {
 	}
 }
 
-// TestFileTransferStart checks a transfer that is started: its peer is marked as requested, its first piece starts with the request, and it reports how it ended.
+// TestFileTransferStart checks a transfer that is started: its peer is marked as requested, it reads the first fragment of the transfer, its first piece starts with the request, and it reports how it ended.
 func TestFileTransferStart(t *testing.T) {
 	test := testDownloadNew(t, 3*testFragment+5000)
 	_, peer := test.storing(true)
@@ -2134,10 +2134,10 @@ func TestFileTransferStart(t *testing.T) {
 	ended := make(chan fileTransferEnd, 1)
 
 	before := time.Now()
-	download.start(source, transfer, ended)
+	run := download.start(source, transfer, ended)
 
-	if !source.requested {
-		t.Fatalf("the peer of a transfer that is started is not marked as requested")
+	if !source.requested || run.number != 2 || run.cancel == nil {
+		t.Fatalf("transfer that is started: its peer is marked as requested %t, it reads the fragment %d, channel that ends it %v", source.requested, run.number, run.cancel)
 	}
 
 	var end fileTransferEnd
@@ -2147,7 +2147,7 @@ func TestFileTransferStart(t *testing.T) {
 		t.Fatalf("the transfer did not end")
 	}
 
-	if end.run.source != source || end.run.transfer != transfer || !end.stored || end.invalid || end.err != nil {
+	if end.run != run || run.source != source || run.transfer != transfer || !end.stored || end.invalid || end.err != nil {
 		t.Fatalf("transfer that ended: %+v of the transfer %+v", end, end.run)
 	}
 	test.expectStored("transfer that was started", test.size, 2)
@@ -2155,5 +2155,687 @@ func TestFileTransferStart(t *testing.T) {
 	// The fragment is a piece that started with the request.
 	if last, elapsed := source.last, time.Since(before); last <= 0 || last > elapsed {
 		t.Fatalf("the fragment took %s, in a test of %s", last, elapsed)
+	}
+}
+
+// testGate holds packets that a peer receives until it is opened.
+type testGate struct {
+	arrived chan struct{} // Reports each packet that is held.
+	opened  chan struct{}
+	open    func() // Opens the gate.
+}
+
+// testGateNew returns a gate that is closed. It is opened when the test ends.
+func testGateNew(t *testing.T) (gate *testGate) {
+	gate = &testGate{arrived: make(chan struct{}, 100), opened: make(chan struct{})}
+	gate.open = sync.OnceFunc(func() { close(gate.opened) })
+	t.Cleanup(gate.open)
+
+	return gate
+}
+
+// hold reports a packet as held, and returns once the gate is open.
+func (gate *testGate) hold() {
+	select {
+	case <-gate.opened:
+	default:
+		gate.arrived <- struct{}{}
+		<-gate.opened
+	}
+}
+
+// wait waits until a packet is held at the gate.
+func (gate *testGate) wait(t *testing.T, name string) {
+	t.Helper()
+
+	select {
+	case <-gate.arrived:
+	case <-time.After(20 * time.Second):
+		t.Fatalf("%s: the packet did not arrive", name)
+	}
+}
+
+// testGates sets the gates of a peer that stores data of the file. The requests for stored data are held at swarm. At transfer the Transfer requests are held:
+// those for the hash tree, or those for file data from the offset on. A gate that is nil holds nothing.
+func testGates(backend *Backend, swarm, transfer *testGate, tree bool, offset uint64) {
+	backend.Filters.PacketIn = func(packet *protocol.PacketRaw, senderPublicKey ed25519.PublicKey, connection *Connection) {
+		if testIsSwarm(packet) {
+			if swarm != nil {
+				swarm.hold()
+			}
+		} else if msg := testIsTransfer(packet); msg != nil && transfer != nil {
+			if tree && msg.Control == protocol.TransferControlRequestHashTree || !tree && msg.Control == protocol.TransferControlRequestStart && msg.Offset == offset {
+				transfer.hold()
+			}
+		}
+	}
+}
+
+// stall waits for the Transfer request that is held at the gate of the peer, and lets the peer handle it once the packets of A to the peer are sent to a socket that no peer reads:
+// without an acknowledgment packet the peer sends the first packets of the transfer only, and the transfer of A waits for the data that follows.
+func (download *testDownload) stall(name string, peer *PeerInfo, gate *testGate) {
+	download.t.Helper()
+
+	gate.wait(download.t, name)
+
+	_, unread := testSocket(download.t)
+	peer.connectionLatest.Address = unread
+	gate.open()
+}
+
+// answers counts the answers to requests for stored data that A receives.
+func (download *testDownload) answers() (count *int32) {
+	count = new(int32)
+
+	download.backendA.Filters.MessageIn = func(peer *PeerInfo, raw *protocol.MessageRaw, message interface{}) {
+		if _, isSwarm := message.(*protocol.MessageSwarm); isSwarm {
+			atomic.AddInt32(count, 1)
+		}
+	}
+
+	return count
+}
+
+// returned waits for the result of a download that was started.
+func (download *testDownload) returned(name string, result chan error) (err error) {
+	download.t.Helper()
+
+	select {
+	case err = <-result:
+	case <-time.After(20 * time.Second):
+		download.t.Fatalf("%s: the download did not return within 20 seconds", name)
+	}
+
+	return err
+}
+
+// testTransferSlow sets the time after which a transfer of a download is slow, for the test.
+func testTransferSlow(t *testing.T, slow time.Duration) {
+	previous := fileTransferSlow
+	fileTransferSlow = slow
+	t.Cleanup(func() { fileTransferSlow = previous })
+}
+
+// TestFileDownloadSlow downloads with one transfer at a time from peers that send the first packets of a fragment only. A transfer that is slow continues while no peer waits.
+// It is ended once a peer waits that was not requested yet, and that peer is requested for the fragment and those that follow it. The peer of the transfer that was ended waits again,
+// and is not the better bet for the transfer of the second peer, which is slow as well: that one continues until a third peer waits.
+func TestFileDownloadSlow(t *testing.T) {
+	testTransferSlow(t, 300*time.Millisecond)
+
+	download := testDownloadNew(t, 20*testFragment+5000)
+
+	// The first two peers store the fragments 5 to 9 and the last one, the third peer the file. The first two send the first packets only of the transfer for the fragments from 5 on.
+	// The second and the third one answer the request for stored data when the test lets them.
+	gateFirst, gateSecond, swarmSecond, swarmThird := testGateNew(t), testGateNew(t), testGateNew(t), testGateNew(t)
+
+	backendFirst, first := download.storing(false, append(testNumbers(5, 9), 20)...)
+	testGates(backendFirst, nil, gateFirst, false, 5*testFragment)
+	backendSecond, second := download.storing(false, append(testNumbers(5, 9), 20)...)
+	testGates(backendSecond, swarmSecond, gateSecond, false, 5*testFragment)
+	backendThird, third := download.storing(true)
+	testGates(backendThird, swarmThird, nil, false, 0)
+
+	result := download.start(download.size, download.peers, 1, nil)
+
+	// No peer waits: the transfer with the first peer continues.
+	download.stall("transfer with the first peer", first, gateFirst)
+	time.Sleep(3 * fileTransferSlow)
+
+	fragments := testDownloadRequest{offset: 5 * testFragment, limit: 5 * testFragment}
+	expectedFirst := []testDownloadRequest{{tree: true, offset: 0, limit: 20 * hashtree.NodeSize}, {offset: 20 * testFragment, limit: 5000}, fragments}
+
+	if requests, count := download.sentAll(), atomic.LoadInt32(&first.transfers); !slices.Equal(requests, expectedFirst) || count != 1 {
+		t.Fatalf("slow transfer while no peer waits: requests %v, expected %v, and %d transfers with the peer", requests, expectedFirst, count)
+	}
+
+	// The second peer waits and was not requested yet: the transfer with the first peer is ended, and the second peer is requested for its fragments.
+	swarmSecond.open()
+	download.stall("transfer with the second peer", second, gateSecond)
+	download.wait("end of the transfer with the first peer", func() bool { return atomic.LoadInt32(&first.transfers) == 0 })
+
+	// The first peer waits again. It has finished no fragment since its transfer was ended: the transfer with the second peer continues.
+	time.Sleep(3 * fileTransferSlow)
+
+	if requestsFirst, requestsSecond, count := download.sent(first), download.sent(second), atomic.LoadInt32(&second.transfers); !slices.Equal(requestsFirst, expectedFirst) || !slices.Equal(requestsSecond, []testDownloadRequest{fragments}) || count != 1 {
+		t.Fatalf("slow transfer while a peer waits whose transfer was ended as slow: requests to the first peer %v and to the second peer %v, %d transfers with the second peer", requestsFirst, requestsSecond, count)
+	}
+	download.expectStored("slow transfers", download.size, 20)
+
+	// The third peer waits: the transfer with the second peer is ended. The third peer is requested for the fragment of that transfer and those that follow it, which are not its longest row of fragments,
+	// and then for the other fragments.
+	swarmThird.open()
+
+	if err := download.returned("download with two peers that are slow", result); err != nil {
+		t.Fatalf("download with two peers that are slow: %v", err)
+	}
+	download.expectWhole("file downloaded with two peers that are slow")
+
+	if requestsFirst, requestsSecond, requestsThird := download.sent(first), download.sent(second), download.sent(third); !slices.Equal(requestsFirst, expectedFirst) || !slices.Equal(requestsSecond, []testDownloadRequest{fragments}) || !slices.Equal(requestsThird, []testDownloadRequest{{offset: 5 * testFragment, limit: 15 * testFragment}, {offset: 0, limit: 5 * testFragment}}) {
+		t.Fatalf("requests to the first peer %v, to the second peer %v and to the third peer %v", requestsFirst, requestsSecond, requestsThird)
+	}
+}
+
+// TestFileDownloadSlowLast downloads with two transfers at a time from a peer that stores the first ten fragments and sends the first packets of the first one only, and from a peer that sends the file.
+// The second peer is given a transfer of its own while fragments are missing that no transfer reads. Once the fragment of the slow transfer is the last one missing, the second peer waits:
+// its last fragment took less than half of the time that the slow transfer has spent, so that transfer is ended and the fragment is requested from the second peer.
+func TestFileDownloadSlowLast(t *testing.T) {
+	testTransferSlow(t, 300*time.Millisecond)
+
+	download := testDownloadNew(t, 20*testFragment+5000)
+
+	gate, swarm := testGateNew(t), testGateNew(t)
+
+	backendSlow, slow := download.storing(false, append(testNumbers(0, 9), 20)...)
+	testGates(backendSlow, nil, gate, false, 0)
+	backendFast, fast := download.storing(true)
+	testGates(backendFast, swarm, nil, false, 0)
+
+	result := download.start(download.size, download.peers, 2, nil)
+
+	// The transfer is slow before the second peer answers the request for stored data.
+	download.stall("transfer with the slow peer", slow, gate)
+	time.Sleep(2 * fileTransferSlow)
+	swarm.open()
+
+	if err := download.returned("download with a slow peer", result); err != nil {
+		t.Fatalf("download with a slow peer: %v", err)
+	}
+	download.expectWhole("file downloaded with a slow peer")
+
+	expectedSlow := []testDownloadRequest{{tree: true, offset: 0, limit: 20 * hashtree.NodeSize}, {offset: 20 * testFragment, limit: 5000}, {offset: 0, limit: 10 * testFragment}}
+	if requests := download.sent(slow); !slices.Equal(requests, expectedSlow) {
+		t.Fatalf("requests to the slow peer: %v, expected %v", requests, expectedSlow)
+	}
+
+	// The second half of the fragments that follow the one of the slow transfer, again and again, then that fragment.
+	expectedFast := []testDownloadRequest{{offset: 10 * testFragment, limit: 10 * testFragment}, {offset: 5 * testFragment, limit: 5 * testFragment}, {offset: 3 * testFragment, limit: 2 * testFragment},
+		{offset: 2 * testFragment, limit: testFragment}, {offset: testFragment, limit: testFragment}, {offset: 0, limit: testFragment}}
+	if requests := download.sent(fast); !slices.Equal(requests, expectedFast) {
+		t.Fatalf("requests to the second peer: %v, expected %v", requests, expectedFast)
+	}
+}
+
+// TestFileDownloadSlowTree downloads from a peer that sends the first packets of the hash tree only: its transfer is ended once a second peer waits, which is requested for the nodes that follow the ones stored.
+// The first peer waits again, and is requested when no other peer that waits stores what is missing: for the last fragment, which the second peer does not store.
+func TestFileDownloadSlowTree(t *testing.T) {
+	testTransferSlow(t, 300*time.Millisecond)
+
+	previous := hashTreeWriteSize
+	hashTreeWriteSize = 16 * hashtree.NodeSize
+	t.Cleanup(func() { hashTreeWriteSize = previous })
+
+	// A file of 220 fragments: a peer sends less than its hash tree of 14,016 bytes before the first acknowledgment packet.
+	// The first peer stores the hash tree and the last fragment, the second peer the hash tree and the first ten fragments.
+	download := testDownloadNew(t, 219*testFragment+5000)
+	treeSize := uint64(len(download.tree))
+
+	gateSlow, swarm, gateFast := testGateNew(t), testGateNew(t), testGateNew(t)
+
+	backendSlow, slow := download.storing(false, 219)
+	testGates(backendSlow, nil, gateSlow, true, 0)
+	backendFast, fast := download.storing(false, testNumbers(0, 9)...)
+	testGates(backendFast, swarm, gateFast, true, 0)
+
+	address := slow.connectionLatest.Address
+	result := download.start(download.size, download.peers, 3, nil)
+
+	download.stall("transfer of the hash tree with the slow peer", slow, gateSlow)
+	download.wait("nodes of the slow transfer", func() bool {
+		_, stored, _ := download.whA.HashTreeStored(download.hash)
+		return stored > 0
+	})
+
+	// The second peer waits: the transfer of the hash tree is ended. The second peer handles its request once the packets of A to the first peer are sent to that peer again.
+	swarm.open()
+	gateFast.wait(t, "request for the hash tree to the second peer")
+	download.wait("end of the transfer with the slow peer", func() bool { return atomic.LoadInt32(&slow.transfers) == 0 })
+
+	_, stored, complete := download.whA.HashTreeStored(download.hash)
+	if stored == 0 || stored >= treeSize || complete {
+		t.Fatalf("hash tree stored of the slow transfer: %d bytes of %d, complete %t", stored, treeSize, complete)
+	}
+
+	slow.connectionLatest.Address = address
+	gateFast.open()
+
+	// The first peer stores the last fragment and no other, the second peer the first ten fragments: they are requested in one transfer.
+	if err := download.returned("download with a slow transfer of the hash tree", result); err != ErrFileDownloadIncomplete {
+		t.Fatalf("download with a slow transfer of the hash tree: %v", err)
+	}
+	testExpectHashTree(t, "slow transfer of the hash tree", download.whA, download.hash, download.size, download.tree, true)
+	download.expectStored("slow transfer of the hash tree", download.size, append(testNumbers(0, 9), 219)...)
+
+	expectedSlow := []testDownloadRequest{{tree: true, offset: 0, limit: treeSize}, {offset: 219 * testFragment, limit: 5000}}
+	expectedFast := []testDownloadRequest{{tree: true, offset: stored, limit: treeSize - stored}, {offset: 0, limit: 10 * testFragment}}
+	if requestsSlow, requestsFast := download.sent(slow), download.sent(fast); !slices.Equal(requestsSlow, expectedSlow) || !slices.Equal(requestsFast, expectedFast) {
+		t.Fatalf("requests to the slow peer %v, expected %v, and to the second peer %v, expected %v", requestsSlow, expectedSlow, requestsFast, expectedFast)
+	}
+}
+
+// TestFileDownloadSlowProof downloads from a peer that sends the first packets of the last fragment only. Its transfer continues while a peer waits that does not store the last fragment,
+// and is ended once a peer waits that stores it.
+func TestFileDownloadSlowProof(t *testing.T) {
+	testTransferSlow(t, 300*time.Millisecond)
+
+	// The last fragment has 100,000 bytes: a peer sends less before the first acknowledgment packet.
+	download := testDownloadNew(t, 3*testFragment+100000)
+	answers := download.answers()
+
+	gate, swarmOther, swarmLast := testGateNew(t), testGateNew(t), testGateNew(t)
+
+	// The first peer stores the last fragment, the second peer every fragment but the last one, the third peer the last fragment.
+	backendSlow, slow := download.storing(false, 3)
+	testGates(backendSlow, nil, gate, false, 3*testFragment)
+	backendOther, other := download.storing(false, 0, 1, 2)
+	testGates(backendOther, swarmOther, nil, false, 0)
+	backendLast, last := download.storing(false, 3)
+	testGates(backendLast, swarmLast, nil, false, 0)
+
+	result := download.start(download.size, download.peers, 1, nil)
+
+	download.stall("transfer of the last fragment with the slow peer", slow, gate)
+
+	swarmOther.open()
+	download.wait("answer of the second peer", func() bool { return atomic.LoadInt32(answers) == 2 })
+	time.Sleep(3 * fileTransferSlow)
+
+	expectedSlow := []testDownloadRequest{{tree: true, offset: 0, limit: 3 * hashtree.NodeSize}, {offset: 3 * testFragment, limit: 100000}}
+	if requests, count := download.sentAll(), atomic.LoadInt32(&slow.transfers); !slices.Equal(requests, expectedSlow) || count != 1 {
+		t.Fatalf("slow transfer while a peer waits that does not store the last fragment: requests %v, expected %v, and %d transfers with the slow peer", requests, expectedSlow, count)
+	}
+
+	swarmLast.open()
+
+	if err := download.returned("download with a slow transfer of the last fragment", result); err != nil {
+		t.Fatalf("download with a slow transfer of the last fragment: %v", err)
+	}
+	download.expectWhole("file downloaded with a slow transfer of the last fragment")
+
+	expectedOther, expectedLast := []testDownloadRequest{{offset: 0, limit: 3 * testFragment}}, []testDownloadRequest{{offset: 3 * testFragment, limit: 100000}}
+	if requestsSlow, requestsOther, requestsLast := download.sent(slow), download.sent(other), download.sent(last); !slices.Equal(requestsSlow, expectedSlow) || !slices.Equal(requestsOther, expectedOther) || !slices.Equal(requestsLast, expectedLast) {
+		t.Fatalf("requests to the slow peer %v, to the second peer %v and to the third peer %v", requestsSlow, requestsOther, requestsLast)
+	}
+}
+
+// TestFileDownloadSlowStop stops a download after a transfer of it was ended as slow, and before that transfer has ended: it waits for its first lite packet.
+// The download returns once the transfer has ended, and the peer that waits is not requested.
+func TestFileDownloadSlowStop(t *testing.T) {
+	testTransferSlow(t, 300*time.Millisecond)
+
+	previous := transferTimeoutFirst
+	transferTimeoutFirst = 3 * time.Second
+	t.Cleanup(func() { transferTimeoutFirst = previous })
+
+	download := testDownloadNew(t, 3*testFragment+5000)
+	answers := download.answers()
+
+	// The first peer does not handle the request for the hash tree.
+	gate, swarm := testGateNew(t), testGateNew(t)
+
+	backendSilent, silent := download.storing(true)
+	testGates(backendSilent, nil, gate, true, 0)
+	backendOther, other := download.storing(true)
+	testGates(backendOther, swarm, nil, false, 0)
+
+	stop := make(chan struct{})
+	result := download.start(download.size, download.peers, 3, stop)
+
+	gate.wait(t, "request for the hash tree")
+	started := time.Now()
+
+	swarm.open()
+	download.wait("answer of the second peer", func() bool { return atomic.LoadInt32(answers) == 2 })
+	time.Sleep(3 * fileTransferSlow)
+
+	if count := atomic.LoadInt32(&silent.transfers); count != 1 {
+		t.Fatalf("%d transfers with the first peer before its wait for the first lite packet ended", count)
+	}
+	close(stop)
+
+	if err := download.returned("download that is stopped", result); err != ErrFileDownloadStopped {
+		t.Fatalf("download that is stopped after a transfer was ended as slow: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed < 2500*time.Millisecond {
+		t.Fatalf("the download returned %s after the request for the hash tree, before its transfer has ended", elapsed)
+	}
+
+	if requests, requestsOther, count := download.sent(silent), download.sent(other), atomic.LoadInt32(&silent.transfers); len(requests) != 1 || len(requestsOther) != 0 || count != 0 {
+		t.Fatalf("requests to the first peer %v and to the second peer %v, %d transfers with the first peer", requests, requestsOther, count)
+	}
+}
+
+// TestFileSlowTransfer checks which transfer is ended as slow, and which peer is requested in its place: a transfer whose piece has taken longer than 30 seconds,
+// if a peer waits that stores the piece and that was not requested yet, or whose last piece took less than half of the time that the transfer has spent on its piece.
+// Without such a transfer it checks the time at which there may be one.
+func TestFileSlowTransfer(t *testing.T) {
+	const size = 9*testFragment + 100 // 10 fragments
+	now := time.Now()
+
+	whole := []protocol.ByteRange{{Offset: 0, Size: size}}
+	fragments := func(first, count uint64) []protocol.ByteRange {
+		return []protocol.ByteRange{{Offset: first * testFragment, Size: min(count*testFragment, size-first*testFragment)}}
+	}
+
+	// A transfer for fragments that reads the fragment with the number since the time, and a peer that waits: with the time of its last piece if it was requested.
+	reading := func(number uint64, spent time.Duration) *fileTransferRun {
+		return &fileTransferRun{source: &fileSource{requested: true, last: 7 * time.Second}, transfer: fileTransfer{first: 0, count: 10}, number: number, started: now.Add(-spent)}
+	}
+	fresh := func(stored []protocol.ByteRange) *fileSource { return &fileSource{stored: stored} }
+	finished := func(stored []protocol.ByteRange, last time.Duration) *fileSource {
+		return &fileSource{stored: stored, requested: true, last: last}
+	}
+
+	tree, proof := reading(0, 31*time.Second), reading(9, 31*time.Second)
+	tree.transfer, proof.transfer = fileTransfer{tree: true}, fileTransfer{proof: true, first: 9, count: 1}
+	ended := reading(3, 50*time.Second)
+	ended.slow = true
+
+	const none = -1
+	second := time.Second
+
+	tests := []struct {
+		name    string
+		running []*fileTransferRun
+		waiting []*fileSource
+		slow    int           // Number of the transfer that is ended, or none.
+		source  int           // Number of the peer that is requested in its place.
+		check   time.Duration // Without a transfer that is ended: time from now on at which there may be one. With never there is no such time.
+		never   bool
+	}{
+		{name: "no transfer", waiting: []*fileSource{fresh(whole)}, slow: none, never: true},
+		{name: "no transfer and no peer", slow: none, never: true},
+
+		// The time after which a transfer is slow.
+		{name: "29 seconds, a peer waits that was not requested", running: []*fileTransferRun{reading(3, 29*second)}, waiting: []*fileSource{fresh(whole)}, slow: none, check: second},
+		{name: "30 seconds, a peer waits that was not requested", running: []*fileTransferRun{reading(3, 30*second)}, waiting: []*fileSource{fresh(whole)}, slow: none, check: 0},
+		{name: "a nanosecond above 30 seconds, a peer waits that was not requested", running: []*fileTransferRun{reading(3, 30*second+1)}, waiting: []*fileSource{fresh(whole)}, slow: 0, source: 0},
+		{name: "10 seconds, no peer waits", running: []*fileTransferRun{reading(3, 10*second)}, slow: none, check: 20 * second},
+		{name: "31 seconds, no peer waits", running: []*fileTransferRun{reading(3, 31*second)}, slow: none, never: true},
+		{name: "an hour, no peer waits", running: []*fileTransferRun{reading(3, 3600*second)}, slow: none, never: true},
+
+		// A peer that waits stores the fragment.
+		{name: "peer stores the fragment only", running: []*fileTransferRun{reading(3, 31*second)}, waiting: []*fileSource{fresh(fragments(3, 1))}, slow: 0, source: 0},
+		{name: "peer stores the first fragment of the transfer only", running: []*fileTransferRun{reading(3, 31*second)}, waiting: []*fileSource{fresh(fragments(0, 1))}, slow: none, never: true},
+		{name: "peer stores the fragments before and after", running: []*fileTransferRun{reading(3, 31*second)}, waiting: []*fileSource{fresh([]protocol.ByteRange{{Offset: 0, Size: 3 * testFragment}, {Offset: 4 * testFragment, Size: 2 * testFragment}})}, slow: none, never: true},
+		{name: "peer stores the fragment without its first byte", running: []*fileTransferRun{reading(3, 31*second)}, waiting: []*fileSource{fresh([]protocol.ByteRange{{Offset: 3*testFragment + 1, Size: 4 * testFragment}})}, slow: none, never: true},
+		{name: "peer stores the fragment without its last byte", running: []*fileTransferRun{reading(3, 31*second)}, waiting: []*fileSource{fresh([]protocol.ByteRange{{Offset: 0, Size: 4*testFragment - 1}})}, slow: none, never: true},
+		{name: "last fragment of the file, peer stores it", running: []*fileTransferRun{reading(9, 31*second)}, waiting: []*fileSource{fresh(fragments(9, 1))}, slow: 0, source: 0},
+		{name: "last fragment of the file, peer stores it without its last byte", running: []*fileTransferRun{reading(9, 31*second)}, waiting: []*fileSource{fresh([]protocol.ByteRange{{Offset: 9 * testFragment, Size: 99}})}, slow: none, never: true},
+		{name: "peer stores nothing", running: []*fileTransferRun{reading(3, 31*second)}, waiting: []*fileSource{fresh(nil)}, slow: none, never: true},
+
+		// A peer that waits was requested: the time of its last piece against the time that the transfer has spent.
+		{name: "last piece of the peer 10 seconds, transfer 31 seconds", running: []*fileTransferRun{reading(3, 31*second)}, waiting: []*fileSource{finished(whole, 10*second)}, slow: 0, source: 0},
+		{name: "last piece of the peer 15 seconds, transfer a nanosecond above 30 seconds", running: []*fileTransferRun{reading(3, 30*second+1)}, waiting: []*fileSource{finished(whole, 15*second)}, slow: 0, source: 0},
+		{name: "last piece of the peer 15.5 seconds, transfer 31 seconds", running: []*fileTransferRun{reading(3, 31*second)}, waiting: []*fileSource{finished(whole, 15500*time.Millisecond)}, slow: none, check: 0},
+		{name: "last piece of the peer 15.5 seconds, transfer a nanosecond above 31 seconds", running: []*fileTransferRun{reading(3, 31*second+1)}, waiting: []*fileSource{finished(whole, 15500*time.Millisecond)}, slow: 0, source: 0},
+		{name: "last piece of the peer 20 seconds, transfer 31 seconds", running: []*fileTransferRun{reading(3, 31*second)}, waiting: []*fileSource{finished(whole, 20*second)}, slow: none, check: 9 * second},
+		{name: "last piece of the peer 20 seconds, transfer 41 seconds", running: []*fileTransferRun{reading(3, 41*second)}, waiting: []*fileSource{finished(whole, 20*second)}, slow: 0, source: 0},
+		{name: "last piece of the peer a minute, transfer 31 seconds", running: []*fileTransferRun{reading(3, 31*second)}, waiting: []*fileSource{finished(whole, 60*second)}, slow: none, check: 89 * second},
+		{name: "last piece of the peer 2 seconds, transfer 29 seconds", running: []*fileTransferRun{reading(3, 29*second)}, waiting: []*fileSource{finished(whole, 2*second)}, slow: none, check: second},
+		{name: "last piece of the peer 10 seconds, peer does not store the fragment", running: []*fileTransferRun{reading(3, 31*second)}, waiting: []*fileSource{finished(fragments(4, 6), 10*second)}, slow: none, never: true},
+		{name: "peer was requested and finished no piece", running: []*fileTransferRun{reading(3, 3600*second)}, waiting: []*fileSource{finished(whole, 0)}, slow: none, never: true},
+
+		// Several peers wait: the first one that stores the fragment and is the better bet.
+		{name: "second peer is the better bet", running: []*fileTransferRun{reading(3, 31*second)}, waiting: []*fileSource{finished(whole, 0), fresh(whole), fresh(whole)}, slow: 0, source: 1},
+		{name: "third peer stores the fragment", running: []*fileTransferRun{reading(3, 31*second)}, waiting: []*fileSource{fresh(fragments(0, 3)), finished(fragments(4, 2), second), finished(whole, 3*second), fresh(whole)}, slow: 0, source: 2},
+		{name: "two peers that are not the better bet yet", running: []*fileTransferRun{reading(3, 31*second)}, waiting: []*fileSource{finished(whole, 40*second), finished(whole, 18*second), finished(whole, 0)}, slow: none, check: 5 * second},
+
+		// The hash tree is stored by each peer, the last fragment by the peers that store the end of the file.
+		{name: "hash tree, peer stores one fragment", running: []*fileTransferRun{tree}, waiting: []*fileSource{fresh(fragments(5, 1))}, slow: 0, source: 0},
+		{name: "hash tree, peer finished a piece in 20 seconds", running: []*fileTransferRun{tree}, waiting: []*fileSource{finished(fragments(5, 1), 20*second)}, slow: none, check: 9 * second},
+		{name: "last fragment, peer stores the other fragments", running: []*fileTransferRun{proof}, waiting: []*fileSource{fresh(fragments(0, 9))}, slow: none, never: true},
+		{name: "last fragment, second peer stores it", running: []*fileTransferRun{proof}, waiting: []*fileSource{fresh(fragments(0, 9)), fresh(fragments(9, 1))}, slow: 0, source: 1},
+
+		// Several transfers.
+		{name: "transfer that was ended as slow", running: []*fileTransferRun{ended}, waiting: []*fileSource{fresh(whole)}, slow: none, never: true},
+		{name: "second transfer is slow", running: []*fileTransferRun{ended, reading(1, 25*second), reading(5, 31*second)}, waiting: []*fileSource{fresh(whole)}, slow: 2, source: 0},
+		{name: "first transfer is slow, the peer stores the fragment of the second one", running: []*fileTransferRun{reading(1, 31*second), reading(5, 32*second)}, waiting: []*fileSource{fresh(fragments(5, 1))}, slow: 1, source: 0},
+		{name: "two transfers, the earliest time", running: []*fileTransferRun{reading(1, 10*second), reading(5, 35*second)}, waiting: []*fileSource{finished(whole, 20*second)}, slow: none, check: 5 * second},
+		{name: "two transfers, the second one becomes slow first", running: []*fileTransferRun{reading(1, 10*second), reading(5, 28*second)}, slow: none, check: 2 * second},
+	}
+
+	for _, test := range tests {
+		download := &fileDownload{fileSize: size, total: 10, fragments: make([]uint8, 10)}
+
+		var before []time.Duration
+		for _, run := range test.running {
+			before = append(before, run.source.last)
+		}
+
+		slow, source, check := download.slowTransfer(now, test.running, test.waiting)
+
+		number := slices.Index(test.running, slow)
+		if number != test.slow || number != none && source != test.source {
+			t.Errorf("%s: transfer %d is ended and the peer %d is requested, expected the transfer %d and the peer %d", test.name, number, source, test.slow, test.source)
+		}
+		// With a transfer that is ended the next check is now.
+		if number != none && !check.Equal(now) || number == none && (test.never != check.IsZero() || !test.never && check.Sub(now) != test.check) {
+			t.Errorf("%s: next check at %v, %s from now on, expected %s, never %t", test.name, check, check.Sub(now), test.check, test.never)
+		}
+
+		// The transfer that is ended is marked, and its peer has no time of a last piece from then on. The other ones are as before.
+		for n, run := range test.running {
+			if expected := run == ended || n == test.slow; run.slow != expected || n == test.slow && run.source.last != 0 || n != test.slow && run.source.last != before[n] {
+				t.Errorf("%s: transfer %d is marked as ended %t, expected %t. The last piece of its peer took %s, before %s", test.name, n, run.slow, expected, run.source.last, before[n])
+			}
+			if n == test.slow {
+				run.slow, run.source.last = false, before[n]
+			}
+		}
+	}
+}
+
+// TestFragmentsFrom checks the count of fragments from one on that are missing and that a peer stores.
+func TestFragmentsFrom(t *testing.T) {
+	const m, r, s = fragmentMissing, fragmentReading, fragmentStored
+	const size = 9*testFragment + 100 // 10 fragments
+
+	whole := []protocol.ByteRange{{Offset: 0, Size: size}}
+	missing := []uint8{m, m, m, m, m, m, m, m, m, m}
+
+	tests := []struct {
+		name      string
+		fragments []uint8
+		stored    []protocol.ByteRange
+		number    uint64
+		count     uint64
+	}{
+		{"all missing, from the first one", missing, whole, 0, 10},
+		{"all missing, from the fragment 4", missing, whole, 4, 6},
+		{"all missing, from the last one", missing, whole, 9, 1},
+		{"fragment is stored", []uint8{m, m, s, m, m, m, m, m, m, m}, whole, 2, 0},
+		{"fragment is read by a transfer", []uint8{m, m, r, m, m, m, m, m, m, m}, whole, 2, 0},
+		{"up to a fragment that is stored", []uint8{m, m, m, s, m, m, m, m, m, m}, whole, 0, 3},
+		{"up to a fragment that is read by a transfer", []uint8{m, m, m, m, m, r, m, m, m, m}, whole, 1, 4},
+		{"fragment before one that is stored", []uint8{m, m, m, s, m, m, m, m, m, m}, whole, 2, 1},
+		{"last fragment stored", []uint8{m, m, m, m, m, m, m, m, m, s}, whole, 7, 2},
+
+		{"peer stores nothing", missing, nil, 0, 0},
+		{"peer stores the fragments 2 to 4, from the fragment 2", missing, []protocol.ByteRange{{Offset: 2 * testFragment, Size: 3 * testFragment}}, 2, 3},
+		{"peer stores the fragments 2 to 4, from the fragment 3", missing, []protocol.ByteRange{{Offset: 2 * testFragment, Size: 3 * testFragment}}, 3, 2},
+		{"peer stores the fragments 2 to 4, from the fragment 4", missing, []protocol.ByteRange{{Offset: 2 * testFragment, Size: 3 * testFragment}}, 4, 1},
+		{"peer stores the fragments 2 to 4, from the fragment 1", missing, []protocol.ByteRange{{Offset: 2 * testFragment, Size: 3 * testFragment}}, 1, 0},
+		{"peer stores the fragments 2 to 4, from the fragment 5", missing, []protocol.ByteRange{{Offset: 2 * testFragment, Size: 3 * testFragment}}, 5, 0},
+		{"peer stores the fragments 2 to 4, the fragment 3 is stored", []uint8{m, m, m, s, m, m, m, m, m, m}, []protocol.ByteRange{{Offset: 2 * testFragment, Size: 3 * testFragment}}, 2, 1},
+		{"peer stores two byte ranges, from a fragment of the second one", missing, []protocol.ByteRange{{Offset: 0, Size: 2 * testFragment}, {Offset: 5 * testFragment, Size: 3 * testFragment}}, 6, 2},
+		{"peer stores two byte ranges, from a fragment of the first one", missing, []protocol.ByteRange{{Offset: 0, Size: 2 * testFragment}, {Offset: 5 * testFragment, Size: 3 * testFragment}}, 0, 2},
+		{"peer stores two byte ranges, from a fragment between them", missing, []protocol.ByteRange{{Offset: 0, Size: 2 * testFragment}, {Offset: 5 * testFragment, Size: 3 * testFragment}}, 3, 0},
+		{"peer stores two byte ranges that touch, from the first fragment of the second one", missing, []protocol.ByteRange{{Offset: 0, Size: 2 * testFragment}, {Offset: 2 * testFragment, Size: 3 * testFragment}}, 2, 3},
+		{"peer stores two byte ranges that touch, from the last fragment of the first one", missing, []protocol.ByteRange{{Offset: 0, Size: 2 * testFragment}, {Offset: 2 * testFragment, Size: 3 * testFragment}}, 1, 1},
+		{"peer stores a byte range that starts and ends within a fragment, from the first whole fragment", missing, []protocol.ByteRange{{Offset: 2*testFragment + 1, Size: 3*testFragment - 2}}, 3, 1},
+		{"peer stores a byte range that starts within the fragment", missing, []protocol.ByteRange{{Offset: 2*testFragment + 1, Size: 3*testFragment - 2}}, 2, 0},
+		{"peer stores a byte range that ends within the fragment", missing, []protocol.ByteRange{{Offset: 2*testFragment + 1, Size: 3*testFragment - 2}}, 4, 0},
+		{"peer stores a byte range within the fragment", missing, []protocol.ByteRange{{Offset: 2*testFragment + 1, Size: testFragment - 2}}, 2, 0},
+		{"peer stores the end of the file, from the fragment 8", missing, []protocol.ByteRange{{Offset: 8 * testFragment, Size: testFragment + 100}}, 8, 2},
+		{"peer stores the end of the file, from the last fragment", missing, []protocol.ByteRange{{Offset: 8 * testFragment, Size: testFragment + 100}}, 9, 1},
+		{"peer stores a byte range that ends a byte before the file, from the fragment 8", missing, []protocol.ByteRange{{Offset: 8 * testFragment, Size: testFragment + 99}}, 8, 1},
+		{"peer stores a byte range that ends a byte before the file, from the last fragment", missing, []protocol.ByteRange{{Offset: 8 * testFragment, Size: testFragment + 99}}, 9, 0},
+	}
+
+	for _, test := range tests {
+		if count := fragmentsFrom(test.fragments, test.stored, size, test.number); count != test.count {
+			t.Errorf("%s: %d fragments, expected %d", test.name, count, test.count)
+		}
+	}
+}
+
+// TestFileNextInstead checks the transfer that is requested from a peer in place of a transfer that was ended as slow: for the fragment that the transfer read and those that follow it,
+// or the transfer that is requested next from the peer if that fragment is stored, read by another transfer, or not stored by the peer. In place of a transfer for the hash tree or for the last fragment it is the latter.
+func TestFileNextInstead(t *testing.T) {
+	const m, r, s = fragmentMissing, fragmentReading, fragmentStored
+	const size = 9*testFragment + 100 // 10 fragments
+
+	whole := []protocol.ByteRange{{Offset: 0, Size: size}}
+	slow := &fileTransferRun{transfer: fileTransfer{first: 1, count: 8}, number: 3}
+
+	tests := []struct {
+		name         string
+		fragments    []uint8
+		stored       []protocol.ByteRange
+		found        bool
+		first, count uint64
+	}{
+		{"fragment and those that follow it", []uint8{s, s, s, m, m, m, r, m, m, s}, whole, true, 3, 3},
+		{"fragment, the next one is stored", []uint8{s, s, s, m, s, m, m, m, m, s}, whole, true, 3, 1},
+		{"fragment and those that follow it, a longer row before it", []uint8{m, m, m, m, m, s, s, s, s, s}, whole, true, 3, 2},
+		{"fragment and those that the peer stores", []uint8{s, s, s, m, m, m, m, m, m, s}, []protocol.ByteRange{{Offset: 2 * testFragment, Size: 3 * testFragment}}, true, 3, 2},
+		{"fragment is stored: the longest row of the peer", []uint8{s, s, s, s, m, m, s, m, m, s}, whole, true, 7, 2},
+		{"fragment is read by another transfer: the second half of the row after it", []uint8{s, s, s, r, m, m, m, m, s, s}, whole, true, 6, 2},
+		{"peer does not store the fragment: the longest row of the peer", []uint8{s, s, s, m, m, m, m, m, m, s}, []protocol.ByteRange{{Offset: 6 * testFragment, Size: 2 * testFragment}}, true, 6, 2},
+		{"fragment is stored and no other is missing", []uint8{s, s, s, s, s, s, r, s, s, s}, whole, false, 0, 0},
+		{"peer stores no fragment that is missing", []uint8{s, s, s, m, m, m, m, m, m, s}, []protocol.ByteRange{{Offset: 0, Size: 2 * testFragment}}, false, 0, 0},
+	}
+
+	for _, test := range tests {
+		download := &fileDownload{fileSize: size, total: 10, proven: true, treeStored: true, fragments: slices.Clone(test.fragments), missing: 5}
+
+		transfer, found := download.nextInstead(&fileSource{stored: test.stored}, slow)
+		if found != test.found || found && (transfer != fileTransfer{first: test.first, count: test.count}) {
+			t.Errorf("%s: found %t, %d fragments from %d on, expected %t, %d from %d on", test.name, found, transfer.count, transfer.first, test.found, test.count, test.first)
+		}
+
+		// The first fragment of the transfer is marked as read by a transfer, and no other state changed.
+		expected := slices.Clone(test.fragments)
+		if found {
+			expected[test.first] = r
+		}
+		if !slices.Equal(download.fragments, expected) {
+			t.Errorf("%s: state of the fragments %v, expected %v", test.name, download.fragments, expected)
+		}
+	}
+
+	// In place of a transfer for the hash tree: the hash tree, or the last fragment if the hash tree is stored by now and the peer stores the last fragment.
+	last := []protocol.ByteRange{{Offset: 9 * testFragment, Size: 100}}
+	proof := fileTransfer{proof: true, first: 9, count: 1}
+	slowTree, slowProof := &fileTransferRun{transfer: fileTransfer{tree: true}}, &fileTransferRun{transfer: proof, number: 9}
+
+	download := &fileDownload{fileSize: size, total: 10}
+	if transfer, found := download.nextInstead(&fileSource{stored: whole}, slowTree); !found || (transfer != fileTransfer{tree: true}) || !download.proving {
+		t.Errorf("in place of a transfer for the hash tree: found %t, %+v, a transfer for it running %t", found, transfer, download.proving)
+	}
+
+	download = &fileDownload{fileSize: size, total: 10, treeStored: true}
+	if transfer, found := download.nextInstead(&fileSource{stored: last}, slowTree); !found || transfer != proof || !download.proving {
+		t.Errorf("in place of a transfer for the hash tree that is stored by now: found %t, %+v, a transfer for the last fragment running %t", found, transfer, download.proving)
+	}
+
+	download = &fileDownload{fileSize: size, total: 10, treeStored: true}
+	if transfer, found := download.nextInstead(&fileSource{stored: []protocol.ByteRange{{Offset: 0, Size: 9 * testFragment}}}, slowTree); found || download.proving {
+		t.Errorf("in place of a transfer for the hash tree that is stored by now, peer without the last fragment: found %t, %+v", found, transfer)
+	}
+
+	// In place of a transfer for the last fragment: the last fragment, or the longest row of the peer if the last fragment is stored by now.
+	download = &fileDownload{fileSize: size, total: 10, treeStored: true}
+	if transfer, found := download.nextInstead(&fileSource{stored: last}, slowProof); !found || transfer != proof || !download.proving {
+		t.Errorf("in place of a transfer for the last fragment: found %t, %+v, a transfer for it running %t", found, transfer, download.proving)
+	}
+
+	download = &fileDownload{fileSize: size, total: 10, treeStored: true, proven: true, fragments: []uint8{m, s, m, m, m, m, m, m, m, s}, missing: 8}
+	if transfer, found := download.nextInstead(&fileSource{stored: whole}, slowProof); !found || (transfer != fileTransfer{first: 2, count: 7}) || download.fragments[2] != r {
+		t.Errorf("in place of a transfer for the last fragment that is stored by now: found %t, %+v", found, transfer)
+	}
+}
+
+// TestFileWaitAfter checks the peers that wait once a transfer has ended: its peer if data of the transfer was stored and all of it was valid, and if the transfer was ended as slow,
+// and the peer that was to be requested in place of a transfer that was ended as slow, if there is no transfer for it.
+func TestFileWaitAfter(t *testing.T) {
+	const m, r, s = fragmentMissing, fragmentReading, fragmentStored
+	const size = 9*testFragment + 100 // 10 fragments
+
+	// A peer that waits when the transfer ends. The transfer read the fragment 3.
+	other := &fileSource{requested: true}
+	ended := func(stored, invalid, slow bool, replacement *fileSource) fileTransferEnd {
+		run := &fileTransferRun{source: &fileSource{requested: true}, transfer: fileTransfer{first: 1, count: 8}, number: 3, slow: slow, replacement: replacement}
+		return fileTransferEnd{run: run, stored: stored, invalid: invalid}
+	}
+
+	tests := []struct {
+		name                  string
+		stored, invalid, slow bool
+		waits                 bool
+	}{
+		{"data stored", true, false, false, true},
+		{"no data stored", false, false, false, false},
+		{"data stored, then a fragment that is not valid", true, true, false, false},
+		{"a fragment that is not valid", false, true, false, false},
+		{"ended as slow, no data stored", false, false, true, true},
+		{"ended as slow, data stored", true, false, true, true},
+		{"ended as slow, data stored, then a fragment that is not valid", true, true, true, false},
+	}
+
+	for _, test := range tests {
+		download := &fileDownload{fileSize: size, total: 10, proven: true, treeStored: true, fragments: []uint8{s, s, s, m, m, m, r, m, m, s}, missing: 5}
+		end := ended(test.stored, test.invalid, test.slow, nil)
+
+		expected := []*fileSource{other}
+		if test.waits {
+			expected = append(expected, end.run.source)
+		}
+
+		if waiting, _, instead := download.waitAfter(end, []*fileSource{other}); !slices.Equal(waiting, expected) || instead {
+			t.Errorf("%s: %d peers wait, expected %d. A transfer in place of the one that ended: %t", test.name, len(waiting), len(expected), instead)
+		}
+	}
+
+	// The peer that is requested in place of a transfer that was ended as slow does not wait.
+	download := &fileDownload{fileSize: size, total: 10, proven: true, treeStored: true, fragments: []uint8{s, s, s, m, m, m, r, m, m, s}, missing: 5}
+	better := &fileSource{stored: []protocol.ByteRange{{Offset: 0, Size: size}}}
+	end := ended(false, false, true, better)
+
+	if waiting, transfer, instead := download.waitAfter(end, []*fileSource{other}); !slices.Equal(waiting, []*fileSource{other, end.run.source}) || !instead || (transfer != fileTransfer{first: 3, count: 3}) {
+		t.Errorf("peer that is requested in place of the transfer: %d peers wait, transfer in its place %t, %+v", len(waiting), instead, transfer)
+	}
+
+	// No fragment is missing that the peer stores and that no transfer reads: the peer waits again, after the peer of the transfer.
+	download = &fileDownload{fileSize: size, total: 10, proven: true, treeStored: true, fragments: []uint8{s, s, s, s, s, s, r, s, s, s}, missing: 1}
+	end = ended(true, false, true, better)
+
+	if waiting, _, instead := download.waitAfter(end, []*fileSource{other}); !slices.Equal(waiting, []*fileSource{other, end.run.source, better}) || instead {
+		t.Errorf("peer without a transfer in place of the one that ended: %d peers wait, transfer in its place %t", len(waiting), instead)
+	}
+
+	// A transfer that was ended as slow after a fragment that is not valid: its peer does not wait, the other peer does.
+	end = ended(true, true, true, better)
+
+	if waiting, _, instead := download.waitAfter(end, []*fileSource{other}); !slices.Equal(waiting, []*fileSource{other, better}) || instead {
+		t.Errorf("transfer that was ended as slow with a fragment that is not valid: %d peers wait, transfer in its place %t", len(waiting), instead)
+	}
+}
+
+// TestFragmentClaim checks that a fragment that is missing is marked as read by the transfer, which reads it from then on.
+func TestFragmentClaim(t *testing.T) {
+	const m, r, s = fragmentMissing, fragmentReading, fragmentStored
+
+	download := &fileDownload{fragments: []uint8{s, r, m, m, s, r}, missing: 4}
+	run := &fileTransferRun{number: 1}
+
+	for _, number := range []uint64{4, 5} {
+		if download.fragmentClaim(run, number) || run.number != 1 {
+			t.Fatalf("fragment %d, which is stored or read by a transfer: the transfer reads the fragment %d", number, run.number)
+		}
+	}
+
+	if !download.fragmentClaim(run, 2) || run.number != 2 || !slices.Equal(download.fragments, []uint8{s, r, r, m, s, r}) {
+		t.Fatalf("fragment that is missing: the transfer reads the fragment %d, state of the fragments %v", run.number, download.fragments)
 	}
 }

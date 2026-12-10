@@ -33,6 +33,12 @@ import (
 // fileCompleteRetry is the time after which the move of a file whose fragments cover it to the files stored whole is tried again, see warehouse.CompleteFragments.
 var fileCompleteRetry = time.Second
 
+// fileTransferSlow is the time after which a transfer of a download is slow: the piece that it reads has taken longer, see fileTransferRun. For a fragment of 262,144 bytes that is a rate below 8.7 KB/s.
+var fileTransferSlow = 30 * time.Second
+
+// fileTransferBetter is the factor by which a peer that waits is the better bet for the piece of a transfer that is slow: its last piece took less than the time that the transfer has spent on its piece, divided by the factor.
+const fileTransferBetter = 2
+
 // Errors of a download of a file.
 var (
 	// No peer answered that it stores data of the file, and the file size of the file record is not proven.
@@ -95,14 +101,15 @@ type fileSource struct {
 	// Whether a transfer was requested from the peer in this download. It is read and written by run only.
 	requested bool
 
-	// Time that the last piece took that a transfer with the peer finished, see fileTransferRun. It is 0 if none finished. The mutex of the download synchronizes the access to it.
+	// Time that the last piece took that a transfer with the peer finished, see fileTransferRun. It is 0 if none finished, and from when a transfer with the peer was ended as slow until one finishes a piece.
+	// The mutex of the download synchronizes the access to it.
 	last time.Duration
 }
 
 // fileTransfer is what a transfer of a download requests: the hash tree of the file, or fragments of it.
 type fileTransfer struct {
 	tree  bool   // The hash tree of the file.
-	proof bool   // The last fragment of the file, which proves the file size.
+	proof bool   // The last fragment of the file, which proves the file size: first is its number, and count is 1.
 	first uint64 // Fragments: number of the first fragment.
 	count uint64 // Fragments: count of fragments, which follow each other.
 }
@@ -112,10 +119,16 @@ type fileTransfer struct {
 type fileTransferRun struct {
 	source   *fileSource
 	transfer fileTransfer
-	piece    uint64 // Hash tree: count of bytes that are stored of the piece that the transfer reads. It is read and written by the transfer only.
+	cancel   chan struct{} // Closed to end the transfer: when the download returns, and when the transfer is ended as slow.
+	piece    uint64        // Hash tree: count of bytes that are stored of the piece that the transfer reads. It is read and written by the transfer only.
 
-	// Time at which the piece started that the transfer reads. The first piece starts when the transfer is requested. The mutex of the download synchronizes the access to it.
-	started time.Time
+	// The fields below are read and written by run only.
+	slow        bool        // Whether the transfer was ended as slow.
+	replacement *fileSource // The peer that is requested in place of a transfer that was ended as slow, once the transfer has ended.
+
+	// The mutex of the download synchronizes the access to the fields below.
+	number  uint64    // Fragments: number of the fragment that the transfer reads.
+	started time.Time // Time at which the piece started that the transfer reads. The first piece starts when the transfer is requested.
 }
 
 // fileTransferEnd is how a transfer of a download ended.
@@ -137,7 +150,7 @@ type fileDownload struct {
 	hash                []byte
 	fileSize            uint64
 	total               uint64        // Count of fragments of the file.
-	cancel              chan struct{} // Closed when the download returns. Its transfers end then.
+	cancel              chan struct{} // Closed when the download returns.
 
 	// The fields below are read and written by run only.
 	treeStored bool // Whether the warehouse stores the whole hash tree. A file of at most one fragment has none.
@@ -164,6 +177,12 @@ type fileDownload struct {
 // A peer whose transfer ends after data of it was stored waits for a transfer again. The peers that wait are requested in this order: first the peers that were not requested yet,
 // then the peers that finished a fragment, the one whose last fragment took the shortest time first, then the peers that were requested and finished none.
 // Each 262,144 bytes of the hash tree, which is the size of a fragment, and the end of the hash tree count as a fragment for it.
+//
+// A transfer is slow once the fragment that it reads has taken longer than 30 seconds, which is a rate below 8.7 KB/s for a fragment of 262,144 bytes. A transfer that is slow is ended
+// if a peer that waits stores that fragment and is the better bet: it was not requested yet, or its last fragment took less than half of the time that the transfer has spent on its fragment.
+// That peer is then requested for the fragment and the fragments that follow it. The peer of the transfer that was ended waits for a transfer again, also if no data of the transfer was stored.
+// It is requested with the peers that finished none, and is the better bet again once it has finished a fragment. A transfer that is slow continues while no such peer waits.
+// A transfer for the hash tree is slow once 262,144 bytes of the hash tree, or its end, have taken longer than 30 seconds: each peer that waits stores the hash tree, and is requested for the nodes that follow the ones stored.
 //
 // A fragment that is stored is reported and served to other peers. With the first fragment that is stored, the file record is stored as one that the file was downloaded for,
 // see warehouse.AddRecord, and a call for a file that the warehouse stores data of stores it as well: a file may be downloaded for several file records, of one blockchain or of several.
@@ -284,13 +303,19 @@ func (download *fileDownload) run(peers []*PeerInfo, transfers int, stop <-chan 
 	seen := make(map[string]struct{})   // Peers that are asked or were asked, by their Peer ID.
 	seen[string(download.backend.peerPublicKey)] = struct{}{}
 
-	var waiting []*fileSource       // Peers that take part and have no transfer running, in the order in which they started to wait.
-	var asking, sources, active int // Count of peers that are being asked, of peers that take part or took part, and of transfers that are running.
+	var waiting []*fileSource      // Peers that take part and have no transfer running, in the order in which they started to wait.
+	var running []*fileTransferRun // Transfers that are running.
+	var asking, sources int        // Count of peers that are being asked, and of peers that take part or took part.
 
 	defer func() {
 		close(download.cancel)
 
-		for ; active > 0; active-- {
+		for _, transfer := range running {
+			if !transfer.slow {
+				close(transfer.cancel)
+			}
+		}
+		for range running {
 			<-ended
 		}
 	}()
@@ -320,16 +345,29 @@ func (download *fileDownload) run(peers []*PeerInfo, transfers int, stop <-chan 
 		// Each peer that waits is given a transfer, in the order in which they are requested, while fewer transfers run than the count allows.
 		download.order(waiting)
 
-		for n := 0; n < len(waiting) && active < transfers; {
+		for n := 0; n < len(waiting) && len(running) < transfers; {
 			transfer, found := download.next(waiting[n])
 			if !found {
 				n++
 				continue
 			}
 
-			download.start(waiting[n], transfer, ended)
+			running = append(running, download.start(waiting[n], transfer, ended))
 			waiting = slices.Delete(waiting, n, n+1)
-			active++
+		}
+
+		// A transfer that is slow is ended if a peer that still waits is the better bet for the piece that it reads. That peer is requested in its place once the transfer has ended.
+		// Whether there is such a transfer is checked with each pass, and at the time at which there may be one without a pass: nothing is sent for the check.
+		slow, n, check := download.slowTransfer(time.Now(), running, waiting)
+		if slow != nil {
+			slow.replacement = waiting[n]
+			waiting = slices.Delete(waiting, n, n+1)
+			close(slow.cancel)
+		}
+
+		var recheck <-chan time.Time
+		if !check.IsZero() {
+			recheck = time.After(time.Until(check))
 		}
 
 		// Once every fragment is stored the file is stored whole. The move of the file may fail while its data is read, and is then tried again.
@@ -345,7 +383,7 @@ func (download *fileDownload) run(peers []*PeerInfo, transfers int, stop <-chan 
 			}
 
 			retry = time.After(fileCompleteRetry)
-		} else if active == 0 && asking == 0 && lookupEnded == nil {
+		} else if len(running) == 0 && asking == 0 && lookupEnded == nil {
 			// No transfer runs and none was started, and no further peer follows.
 			switch {
 			case download.proven:
@@ -375,7 +413,7 @@ func (download *fileDownload) run(peers []*PeerInfo, transfers int, stop <-chan 
 			}
 
 		case end := <-ended:
-			active--
+			running = slices.DeleteFunc(running, func(transfer *fileTransferRun) bool { return transfer == end.run })
 
 			if end.run.transfer.tree || end.run.transfer.proof {
 				download.proving = false
@@ -390,12 +428,16 @@ func (download *fileDownload) run(peers []*PeerInfo, transfers int, stop <-chan 
 				download.prove()
 			}
 
-			// A peer whose transfer stored data waits again.
-			if end.stored && !end.invalid {
-				waiting = append(waiting, end.run.source)
+			// The peer that was the better bet is requested in place of a transfer that was ended as slow.
+			var transfer fileTransfer
+			var instead bool
+
+			if waiting, transfer, instead = download.waitAfter(end, waiting); instead {
+				running = append(running, download.start(end.run.replacement, transfer, ended))
 			}
 
 		case <-retry:
+		case <-recheck:
 		}
 	}
 }
@@ -423,13 +465,106 @@ func (download *fileDownload) order(waiting []*fileSource) {
 }
 
 // start requests the transfer from the peer. The transfer reports to ended how it ended.
-func (download *fileDownload) start(source *fileSource, transfer fileTransfer, ended chan<- fileTransferEnd) {
-	run := &fileTransferRun{source: source, transfer: transfer, started: time.Now()}
+func (download *fileDownload) start(source *fileSource, transfer fileTransfer, ended chan<- fileTransferEnd) (run *fileTransferRun) {
+	run = &fileTransferRun{source: source, transfer: transfer, cancel: make(chan struct{}), number: transfer.first, started: time.Now()}
 	source.requested = true
 
 	go func() {
 		ended <- download.transfer(run)
 	}()
+
+	return run
+}
+
+// slowTransfer returns a transfer that is slow and that is to be ended, with the number of the peer that is requested in its place: the first of the peers that wait
+// that stores the piece that the transfer reads and that is the better bet. It marks the transfer as ended as slow, and resets the time of the last piece of its peer.
+// A transfer is slow once the piece that it reads has taken longer than fileTransferSlow. A peer is the better bet if it was not requested yet in this download,
+// or if its last piece took less than the time that the transfer has spent on its piece, divided by fileTransferBetter.
+// check is the time at which there may be such a transfer although no further peer starts to wait: a transfer becomes slow, or a peer that waits becomes the better bet
+// as the time grows that a slow transfer has spent on its piece. It is the zero time if there is none, and now if a transfer is returned: the transfers after it were not checked.
+func (download *fileDownload) slowTransfer(now time.Time, running []*fileTransferRun, waiting []*fileSource) (slow *fileTransferRun, number int, check time.Time) {
+	download.Lock()
+	defer download.Unlock()
+
+	earliest := func(due time.Time) {
+		if check.IsZero() || due.Before(check) {
+			check = due
+		}
+	}
+
+	for _, run := range running {
+		spent := now.Sub(run.started)
+
+		if run.slow {
+			continue
+		} else if spent <= fileTransferSlow {
+			earliest(run.started.Add(fileTransferSlow))
+			continue
+		}
+
+		for n, source := range waiting {
+			if !download.stores(source, run) {
+				continue
+			} else if !source.requested || source.last > 0 && fileTransferBetter*source.last < spent {
+				run.slow, run.source.last = true, 0
+
+				return run, n, now
+			} else if source.last > 0 {
+				earliest(run.started.Add(fileTransferBetter * source.last))
+			}
+		}
+	}
+
+	return nil, 0, check
+}
+
+// stores returns whether the peer stores the piece that the transfer reads: the fragment. Each peer that takes part stores the hash tree.
+// The caller holds the mutex of the download.
+func (download *fileDownload) stores(source *fileSource, run *fileTransferRun) bool {
+	if run.transfer.tree {
+		return true
+	}
+
+	offset := run.number * hashtree.FragmentSize
+	size, _ := hashtree.FragmentLength(download.fileSize, offset)
+
+	return byteRangesStore(source.stored, offset, size)
+}
+
+// waitAfter returns the peers that wait once a transfer has ended. Its peer waits again if data of the transfer was stored and all of it was valid, and if the transfer was ended as slow.
+// The peer that was the better bet is requested in place of a transfer that was ended as slow: transfer is what is requested from it, see nextInstead. If there is none, instead is false and that peer waits again.
+func (download *fileDownload) waitAfter(end fileTransferEnd, waiting []*fileSource) (after []*fileSource, transfer fileTransfer, instead bool) {
+	if !end.invalid && (end.stored || end.run.slow) {
+		waiting = append(waiting, end.run.source)
+	}
+
+	if source := end.run.replacement; source != nil {
+		if transfer, instead = download.nextInstead(source, end.run); !instead {
+			waiting = append(waiting, source)
+		}
+	}
+
+	return waiting, transfer, instead
+}
+
+// nextInstead returns the transfer that is requested from the peer in place of a transfer that was ended as slow: for the piece that the transfer read.
+// For a fragment it is that fragment and the fragments that follow it, each of which is missing and stored by the peer.
+// If the fragment is stored by now, or read by another transfer, it is the transfer that is requested next from the peer, see next: so it is until the file size is proven.
+func (download *fileDownload) nextInstead(source *fileSource, slow *fileTransferRun) (transfer fileTransfer, found bool) {
+	if download.proven {
+		download.Lock()
+
+		if count := fragmentsFrom(download.fragments, source.stored, download.fileSize, slow.number); count > 0 {
+			download.fragments[slow.number] = fragmentReading
+			download.Unlock()
+
+			return fileTransfer{first: slow.number, count: count}, true
+		}
+
+		download.Unlock()
+	}
+
+	return download.next(source)
 }
 
 // lookup looks up the peers that store data of the blockchain, and reports each one. It closes ended when the lookup ended.
@@ -489,7 +624,7 @@ func (download *fileDownload) next(source *fileSource) (transfer fileTransfer, f
 		} else if !download.treeStored {
 			transfer.tree = true
 		} else if byteRangesStore(source.stored, offsetLast, download.fileSize-offsetLast) {
-			transfer.proof = true
+			transfer.proof, transfer.first, transfer.count = true, download.total-1, 1
 		} else {
 			return transfer, false
 		}
@@ -527,14 +662,7 @@ func byteRangesStore(ranges []protocol.ByteRange, offset, size uint64) bool {
 // The fragments are those of the longest row, of the last one if several have that length. If a transfer reads the fragment before the row, they are the second half of the row: that transfer reads on into the row.
 func nextFragments(fragments []uint8, stored []protocol.ByteRange, fileSize uint64) (first, count uint64) {
 	for _, part := range stored {
-		// The fragments that the byte range includes whole. The last fragment of the file ends with the file.
-		start, end := part.Offset/hashtree.FragmentSize, (part.Offset+part.Size)/hashtree.FragmentSize
-		if part.Offset%hashtree.FragmentSize != 0 {
-			start++
-		}
-		if part.Offset+part.Size == fileSize {
-			end = uint64(len(fragments))
-		}
+		start, end := fragmentsWhole(part, fileSize, uint64(len(fragments)))
 
 		for number := start; number < end; number++ {
 			if fragments[number] != fragmentMissing {
@@ -559,6 +687,36 @@ func nextFragments(fragments []uint8, stored []protocol.ByteRange, fileSize uint
 	return first, count
 }
 
+// fragmentsWhole returns the fragments that a byte range of the file includes whole: those with the numbers from start on that are below end. There is none if end is not above start.
+// The last fragment of the file ends with the file. total is the count of fragments of the file.
+func fragmentsWhole(part protocol.ByteRange, fileSize, total uint64) (start, end uint64) {
+	start, end = part.Offset/hashtree.FragmentSize, (part.Offset+part.Size)/hashtree.FragmentSize
+	if part.Offset%hashtree.FragmentSize != 0 {
+		start++
+	}
+	if part.Offset+part.Size == fileSize {
+		end = total
+	}
+
+	return start, end
+}
+
+// fragmentsFrom returns the count of fragments from the one with the number on, which follow each other, each of which is missing and stored by the peer. It is 0 if the fragment with the number is not.
+// stored are the byte ranges of the file that the peer stores, in ascending order.
+func fragmentsFrom(fragments []uint8, stored []protocol.ByteRange, fileSize, number uint64) (count uint64) {
+	for _, part := range stored {
+		if start, end := fragmentsWhole(part, fileSize, uint64(len(fragments))); number >= start && number < end {
+			for number+count < end && fragments[number+count] == fragmentMissing {
+				count++
+			}
+
+			return count
+		}
+	}
+
+	return 0
+}
+
 // fragmentsMissing returns the count of fragments that the warehouse does not store.
 func (download *fileDownload) fragmentsMissing() uint64 {
 	download.Lock()
@@ -567,8 +725,8 @@ func (download *fileDownload) fragmentsMissing() uint64 {
 	return download.missing
 }
 
-// fragmentClaim marks a fragment as read by a transfer. It returns false if the fragment is stored, or if another transfer reads it.
-func (download *fileDownload) fragmentClaim(number uint64) bool {
+// fragmentClaim marks a fragment as read by the transfer. It returns false if the fragment is stored, or if another transfer reads it.
+func (download *fileDownload) fragmentClaim(run *fileTransferRun, number uint64) bool {
 	download.Lock()
 	defer download.Unlock()
 
@@ -576,6 +734,7 @@ func (download *fileDownload) fragmentClaim(number uint64) bool {
 		return false
 	}
 	download.fragments[number] = fragmentReading
+	run.number = number
 
 	return true
 }
@@ -642,7 +801,7 @@ func (download *fileDownload) transferHashTree(end *fileTransferEnd) {
 	wh := download.backend.UserWarehouse
 
 	_, sizeBefore, _ := wh.HashTreeStored(download.hash)
-	status, err := end.run.source.peer.hashTreeDownload(download.hash, download.fileSize, download.cancel, func(size uint64, complete bool) {
+	status, err := end.run.source.peer.hashTreeDownload(download.hash, download.fileSize, end.run.cancel, func(size uint64, complete bool) {
 		download.hashTreeStored(end.run, size, complete, time.Now())
 	})
 	_, sizeAfter, complete := wh.HashTreeStored(download.hash)
@@ -664,7 +823,7 @@ func (download *fileDownload) transferProof(end *fileTransferEnd) {
 	offset := (download.total - 1) * hashtree.FragmentSize
 	size := download.fileSize - offset
 
-	reader := download.request(end.run.source, offset, size)
+	reader := download.request(end.run, offset, size)
 	if reader == nil {
 		return
 	}
@@ -681,7 +840,7 @@ func (download *fileDownload) transferProof(end *fileTransferEnd) {
 func (download *fileDownload) transferFragments(end *fileTransferEnd) {
 	first, count := end.run.transfer.first, end.run.transfer.count
 
-	reader := download.request(end.run.source, first*hashtree.FragmentSize, count*hashtree.FragmentSize)
+	reader := download.request(end.run, first*hashtree.FragmentSize, count*hashtree.FragmentSize)
 	if reader == nil {
 		download.fragmentEnd(end.run, first, false)
 		return
@@ -691,7 +850,7 @@ func (download *fileDownload) transferFragments(end *fileTransferEnd) {
 	buffer := make([]byte, hashtree.FragmentSize)
 
 	for number := first; number < first+count; number++ {
-		if number > first && !download.fragmentClaim(number) {
+		if number > first && !download.fragmentClaim(end.run, number) {
 			return
 		}
 
@@ -740,15 +899,15 @@ func (download *fileDownload) join(source *fileSource) (err error) {
 	return nil
 }
 
-// request requests file data from the peer: at most the limit from the offset on. It returns the reader of the file data, or nil if the peer does not send file data.
-// The caller closes the reader, which ends the transfer. The transfer also ends when the download returns.
-func (download *fileDownload) request(source *fileSource, offset, limit uint64) (reader io.ReadCloser) {
-	reader, _, _, _, err := source.peer.FileTransferRequest(download.hash, offset, limit)
+// request requests file data from the peer of the transfer: at most the limit from the offset on. It returns the reader of the file data, or nil if the peer does not send file data.
+// The caller closes the reader, which ends the transfer. The transfer also ends when the download returns, and when it is ended as slow.
+func (download *fileDownload) request(run *fileTransferRun, offset, limit uint64) (reader io.ReadCloser) {
+	reader, _, _, _, err := run.source.peer.FileTransferRequest(download.hash, offset, limit)
 	if err != nil {
 		return nil
 	}
 
-	return closeOnCancel(reader, download.cancel)
+	return closeOnCancel(reader, run.cancel)
 }
 
 // fragment reads the fragment with the number from the reader of a transfer and stores it in the warehouse.
