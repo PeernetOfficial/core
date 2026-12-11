@@ -7,6 +7,7 @@ Author:     Peter Kleissner
 package webapi
 
 import (
+	"io"
 	"net/http"
 	"os"
 	"path"
@@ -143,7 +144,7 @@ func HTTPContentTypeToCore(httpContentType string) (fileType, fileFormat uint16)
 	}
 }
 
-// FileDataToHTTPContentType returns the HTTP content type based on the initial file data. It reads the first 512 bytes of the file.
+// FileDataToHTTPContentType returns the HTTP content type based on the initial file data. It reads the first 512 bytes of the file, or the whole file if it is shorter.
 func FileDataToHTTPContentType(Path string) (httpContentType string, err error) {
 	file, err := os.Open(Path)
 	if err != nil {
@@ -153,15 +154,17 @@ func FileDataToHTTPContentType(Path string) (httpContentType string, err error) 
 	// Read up to 512 bytes. This specific number comes from http.DetectContentType which specifies it as constant "sniffLen".
 	buff := make([]byte, 512)
 
-	if _, err := file.Read(buff); err != nil {
+	n, err := io.ReadFull(file, buff)
+	errClose := file.Close()
+
+	// A file that is shorter than the buffer ends the read with io.EOF or io.ErrUnexpectedEOF.
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 		return "", err
+	} else if errClose != nil {
+		return "", errClose
 	}
 
-	if err := file.Close(); err != nil {
-		return "", err
-	}
-
-	httpContentType = http.DetectContentType(buff)
+	httpContentType = http.DetectContentType(buff[:n])
 
 	// sanitize it first
 	httpContentType = strings.ToLower(strings.TrimSpace(httpContentType))
