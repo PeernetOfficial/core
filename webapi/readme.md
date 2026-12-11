@@ -959,7 +959,7 @@ The Warehouse stores the actual files that are shared by the user. The blockchai
 * When deleting a file from the blockchain via `/blockchain/file/delete`, it will automatically delete the file from the warehouse if there are no other files on the blockchain referencing it, and if the file was not downloaded for a file record of another blockchain.
 * Because files are addressed using their hash, they are automatically deduplicated. If the user shares the exact same file data under different file names, it is only stored once.
 
-Note: The Warehouse does NOT store files downloaded from other users. It strictly only stores files that the user choses to publish.
+The Warehouse also stores the files that `FileDownload` of the core library downloaded, each for the file record it was downloaded for, and they are served to other peers. A download that is started with `/download/start` writes the file to the path of the request.
 
 Status codes:
 
