@@ -298,6 +298,8 @@ func (cache *BlockchainCache) reasonSetting(number uint8) (isOn bool, hours uint
 		return config.CacheMet, config.CacheMetHours, true
 	case cacheReasonURI:
 		return config.CacheURI, config.CacheURIHours, true
+	case cacheReasonKeyword:
+		return config.CacheKeyword, config.CacheKeywordHours, true
 	}
 
 	return false, 0, false
