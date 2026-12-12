@@ -66,10 +66,15 @@ type keywordAnnounced struct {
 	blocks  []uint64
 }
 
-// keywordsOfName returns the keywords of the name that are announced: its 5 longest keywords, the longest first. The length is the count of code points.
-// Of keywords of the same length the one that comes first in the name is first.
+// keywordsOfName returns the keywords of the name that are announced: its 5 longest keywords, see keywordsLongest.
 func keywordsOfName(name string) (keywords []string) {
-	for _, keyword := range protocol.Keywords(name) {
+	return keywordsLongest(name, keywordAnnounceName)
+}
+
+// keywordsLongest returns the keywords of the text, each one once and the longest first, at most the count given. The length is the count of code points.
+// Of keywords of the same length the one that comes first in the text is first.
+func keywordsLongest(text string, count int) (keywords []string) {
+	for _, keyword := range protocol.Keywords(text) {
 		if !slices.Contains(keywords, keyword) {
 			keywords = append(keywords, keyword)
 		}
@@ -79,8 +84,8 @@ func keywordsOfName(name string) (keywords []string) {
 		return utf8.RuneCountInString(keywords[i]) > utf8.RuneCountInString(keywords[j])
 	})
 
-	if len(keywords) > keywordAnnounceName {
-		keywords = keywords[:keywordAnnounceName]
+	if len(keywords) > count {
+		keywords = keywords[:count]
 	}
 
 	return keywords
