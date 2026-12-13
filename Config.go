@@ -71,6 +71,8 @@ type Config struct {
 	CacheMetHours       uint16 `yaml:"CacheMetHours"`       // Time after the peer last reported its blockchain.
 	CacheURI            bool   `yaml:"CacheURI"`            // Keeps the blocks that are requested to find the file record that a URI names.
 	CacheURIHours       uint16 `yaml:"CacheURIHours"`       // Time after a block was last requested for a URI.
+	CacheKeyword        bool   `yaml:"CacheKeyword"`        // Keeps the blocks that are requested for the results of a keyword search.
+	CacheKeywordHours   uint16 `yaml:"CacheKeywordHours"`   // Time after a block was last requested for a keyword search.
 }
 
 // peerSeed is a singl peer entry from the config's seed list

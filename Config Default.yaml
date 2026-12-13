@@ -52,3 +52,5 @@ CacheMet:               false         # Keeps the blockchain of each peer that r
 CacheMetHours:          24            # Time after the peer last reported its blockchain.
 CacheURI:               true          # Keeps the blocks that are requested to find the file record that a URI names.
 CacheURIHours:          168           # Time after a block was last requested for a URI.
+CacheKeyword:           true          # Keeps the blocks that are requested for the results of a keyword search.
+CacheKeywordHours:      168           # Time after a block was last requested for a keyword search.

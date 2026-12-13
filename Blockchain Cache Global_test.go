@@ -56,7 +56,7 @@ func testBlockchainCacheDirectory(t *testing.T, backend *Backend, directory stri
 	backend.GlobalBlockchainCache = cache
 
 	// A reason keeps a blockchain for an hour, unless the configuration of the backend states a time.
-	for _, hours := range []*uint16{&backend.Config.CacheRequestedHours, &backend.Config.CacheNeighbourHours, &backend.Config.CacheMetHours, &backend.Config.CacheURIHours} {
+	for _, hours := range []*uint16{&backend.Config.CacheRequestedHours, &backend.Config.CacheNeighbourHours, &backend.Config.CacheMetHours, &backend.Config.CacheURIHours, &backend.Config.CacheKeywordHours} {
 		if *hours == 0 {
 			*hours = 1
 		}
@@ -631,7 +631,7 @@ func TestBlockchainCacheReasons(t *testing.T) {
 
 	// A reason without settings has ended.
 	now := time.Now()
-	for _, number := range []uint8{0, cacheReasonKeyword, 200} {
+	for _, number := range []uint8{0, 7, 200} {
 		if err := cache.Store.WriteReasons(publicKey, map[uint8]blockchain.MultiReason{number: {Since: now, Last: now, Copy: true}}); err != nil {
 			t.Fatal(err)
 		} else if isKept, _ := cache.isKept(publicKey); isKept {
@@ -959,6 +959,7 @@ func TestBlockchainCacheSettings(t *testing.T) {
 		{cacheReasonNeighbour, true, 168},
 		{cacheReasonMet, false, 24},
 		{cacheReasonURI, true, 168},
+		{cacheReasonKeyword, true, 168},
 	}
 
 	for _, test := range tests {
@@ -967,7 +968,7 @@ func TestBlockchainCacheSettings(t *testing.T) {
 		}
 	}
 
-	for _, number := range []uint8{0, cacheReasonKeyword, cacheReasonFile, 7, 255} {
+	for _, number := range []uint8{0, cacheReasonFile, 7, 255} {
 		if isOn, hours, found := cache.reasonSetting(number); found || isOn || hours != 0 {
 			t.Errorf("reason %d: on %t, %d hours, found %t, expected no settings", number, isOn, hours, found)
 		}
@@ -990,7 +991,7 @@ func TestBlockchainCacheSettings(t *testing.T) {
 	if _, hasEnd := cache.reasonEnd(cacheReasonFile, blockchain.MultiReason{Since: last, Last: last}); hasEnd {
 		t.Errorf("the reason File has an end")
 	}
-	for _, number := range []uint8{cacheReasonKeyword, 7} {
+	for _, number := range []uint8{7, 200} {
 		if end, hasEnd := cache.reasonEnd(number, blockchain.MultiReason{Since: last, Last: last}); !hasEnd || !end.Equal(last) {
 			t.Errorf("reason %d: ends %s after it was last set (%t), expected the time it was last set", number, end.Sub(last), hasEnd)
 		}
@@ -1573,7 +1574,7 @@ func TestBlockchainCacheStoreBlockReason(t *testing.T) {
 	testCacheBlocks(t, "further block", cache, owner, 0, testRanges(2, 2)...)
 
 	// A reason without settings is not set: its block is stored while another reason is set.
-	if err := cache.storeBlock(publicKey, testBlockRaw(t, owner, 1), cacheReasonKeyword); err != nil {
+	if err := cache.storeBlock(publicKey, testBlockRaw(t, owner, 1), 7); err != nil {
 		t.Fatalf("reason without settings: %v", err)
 	} else if reasons := testCacheReasons(t, cache, publicKey); len(reasons) != 1 {
 		t.Fatalf("reason without settings: reasons %v", reasons)
