@@ -33,8 +33,11 @@ const findFilesLimit = 20
 // findFilesPeers is the maximum count of peers that blocks are requested from in one search.
 const findFilesPeers = 100
 
-// findFilesRequests is the maximum count of requests for blocks that run at the same time.
+// findFilesRequests is the count of places for requests for blocks. A request takes a place when it starts.
 const findFilesRequests = 5
+
+// findFilesPlace is the time a request for blocks holds its place if it runs that long: the request runs on, and the next peer of the queue is requested.
+const findFilesPlace = time.Second
 
 // Errors of FindFiles.
 var (
@@ -54,7 +57,8 @@ var (
 // with its keyword record of the latest time. The peer itself counts as an announcing peer of the keywords that it announces: the keywords are read from its blockchain when the search starts.
 //
 // The blocks are read as the peers are reported. A block that the peer stores is read from there: its own blockchain, or the blockchain cache. The other ones are requested with Get Block from
-// the announcing peer, after a lookup for it if it is not in the peer list: from at most 100 peers in one search, in the order they are reported, and from 5 at the same time.
+// the announcing peer, after a lookup for it if it is not in the peer list: from at most 100 peers in one search, in the order they are reported. A request holds one of 5 places
+// until it ends, at most for a second: the request to a peer that takes longer runs on, and the next peer is requested.
 // Each block is checked: it is signed by the owner of the blockchain, and it is of the version and has the block number that the keyword record names. A block that the announcing peer does not send is not read.
 // A block that is requested is stored in the blockchain cache, which keeps it for the time of the setting CacheKeywordHours if the setting CacheKeyword is on.
 //
@@ -67,7 +71,8 @@ func (backend *Backend) FindFiles(text string, stop <-chan struct{}, found func(
 	lookups := keywords[:min(len(keywords), findFilesKeywords)]
 
 	search := &fileSearch{backend: backend, keywords: keywords, found: found, peers: make(map[string]*fileSearchPeer), handed: make(map[fileSearchHanded]struct{})}
-	search.cancel, search.results, search.ended = make(chan struct{}), make(chan fileSearchResult), make(chan *fileSearchPeer)
+	search.cancel, search.results = make(chan struct{}), make(chan fileSearchResult)
+	search.released, search.ended = make(chan *fileSearchRequest), make(chan *fileSearchRequest)
 	defer close(search.cancel)
 
 	// The own blockchain.
@@ -121,8 +126,14 @@ func (backend *Backend) FindFiles(text string, stop <-chan struct{}, found func(
 		case result := <-search.results:
 			search.hand(result)
 
-		case peer := <-search.ended:
+		case request := <-search.released:
+			search.release(request)
+
+		case request := <-search.ended:
 			search.requests--
+			search.release(request)
+
+			peer := request.peer
 			if peer.isBusy = false; len(peer.pending) > 0 {
 				search.queue = append(search.queue, peer)
 			}
@@ -142,9 +153,11 @@ type fileSearch struct {
 	counted  int                                                                // Count of peers that blocks are requested from.
 	queue    []*fileSearchPeer                                                  // Peers with blocks to request that no request runs to, in the order they are requested.
 	requests int                                                                // Count of requests that run.
+	places   int                                                                // Count of requests that hold a place.
 	cancel   chan struct{}                                                      // Closed when FindFiles returns: it ends the lookups and the requests.
 	results  chan fileSearchResult                                              // File records that a request found.
-	ended    chan *fileSearchPeer                                               // The peer of a request that ended.
+	released chan *fileSearchRequest                                            // A request that ran for the time it holds its place.
+	ended    chan *fileSearchRequest                                            // A request that ended.
 }
 
 // fileSearchPeer is an announcing peer of a search.
@@ -155,6 +168,12 @@ type fileSearchPeer struct {
 	pending   []fileSearchBlock            // Blocks that are to be requested from it.
 	isCounted bool                         // Whether it is one of the peers that blocks are requested from.
 	isBusy    bool                         // Whether a request to it runs.
+}
+
+// fileSearchRequest is a request for blocks to an announcing peer.
+type fileSearchRequest struct {
+	peer       *fileSearchPeer
+	holdsPlace bool // Whether it holds one of the places.
 }
 
 // fileSearchBlock is a block of a blockchain in a version.
@@ -263,9 +282,9 @@ func (search *fileSearch) hand(result fileSearchResult) {
 	search.found(result.file, result.version, result.blockNumber)
 }
 
-// start starts requests to the peers of the queue, up to the maximum count of requests that run at the same time. A request is for the blocks of one version.
+// start starts requests to the peers of the queue while a place is free. A request is for the blocks of one version. It holds its place until it ends, at most for the time findFilesPlace.
 func (search *fileSearch) start() {
-	for search.requests < findFilesRequests && len(search.queue) > 0 {
+	for search.places < findFilesRequests && len(search.queue) > 0 {
 		peer := search.queue[0]
 		search.queue = search.queue[1:]
 
@@ -282,9 +301,26 @@ func (search *fileSearch) start() {
 		}
 
 		peer.pending, peer.isBusy = later, true
+		request := &fileSearchRequest{peer: peer, holdsPlace: true}
 		search.requests++
+		search.places++
 
-		go search.request(peer, version, numbers)
+		go search.request(request, version, numbers)
+
+		time.AfterFunc(findFilesPlace, func() {
+			select {
+			case search.released <- request:
+			case <-search.cancel:
+			}
+		})
+	}
+}
+
+// release frees the place of the request, if it holds one.
+func (search *fileSearch) release(request *fileSearchRequest) {
+	if request.holdsPlace {
+		request.holdsPlace = false
+		search.places--
 	}
 }
 
@@ -293,15 +329,15 @@ var errFindFilesEnd = errors.New("find files: the transfer of blocks is ended")
 
 // request requests the blocks of the blockchain of the announcing peer, in the given version, from that peer. A peer that is not in the peer list and that is not reached via a relay
 // was reported by another peer: it is looked up first. The transfer ends at a block that is not valid.
-func (search *fileSearch) request(peer *fileSearchPeer, version uint64, numbers []uint64) {
+func (search *fileSearch) request(request *fileSearchRequest, version uint64, numbers []uint64) {
 	defer func() {
 		select {
-		case search.ended <- peer:
+		case search.ended <- request:
 		case <-search.cancel:
 		}
 	}()
 
-	backend, target := search.backend, peer.peer
+	backend, target := search.backend, request.peer.peer
 	publicKey := target.PublicKey
 
 	if target.isVirtual && target.relayPeer == nil {

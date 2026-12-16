@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"uuid"
 
@@ -627,7 +628,8 @@ func TestFindFilesQueue(t *testing.T) {
 	backend, _ := testFindBackend(t)
 
 	search := &fileSearch{backend: backend, keywords: []string{"alpha"}, peers: make(map[string]*fileSearchPeer), handed: make(map[fileSearchHanded]struct{})}
-	search.cancel, search.results, search.ended = make(chan struct{}), make(chan fileSearchResult), make(chan *fileSearchPeer)
+	search.cancel, search.results = make(chan struct{}), make(chan fileSearchResult)
+	search.released, search.ended = make(chan *fileSearchRequest), make(chan *fileSearchRequest)
 	defer close(search.cancel)
 
 	now := time.Now()
@@ -662,12 +664,12 @@ func TestFindFilesQueue(t *testing.T) {
 		t.Fatalf("peer 7 of the queue: blocks %v, %d peers in the queue", peer.pending, len(search.queue))
 	}
 
-	// 5 requests run at the same time, to the first peers of the queue.
+	// The requests to the first 5 peers of the queue are started: each one holds a place.
 	search.start()
 	search.start()
 
-	if search.requests != 5 || len(search.queue) != 95 || search.queue[0].peer != reported[5] {
-		t.Fatalf("%d requests, %d peers in the queue", search.requests, len(search.queue))
+	if search.requests != 5 || search.places != 5 || len(search.queue) != 95 || search.queue[0].peer != reported[5] {
+		t.Fatalf("%d requests, %d places held, %d peers in the queue", search.requests, search.places, len(search.queue))
 	}
 	for n := 0; n < 100; n++ {
 		if peer := search.peers[string(reported[n].PublicKey)]; peer.isBusy != (n < 5) || (n < 5 && len(peer.pending) != 0) {
@@ -686,11 +688,108 @@ func TestFindFilesQueue(t *testing.T) {
 	for len(search.queue) > 0 && search.queue[0].peer != reported[7] {
 		search.queue = search.queue[1:]
 	}
-	search.requests = 4
+	search.places = 4
 	search.start()
 
-	if peer := search.peers[string(reported[7].PublicKey)]; search.requests != 5 || !peer.isBusy || !slices.Equal(peer.pending, []fileSearchBlock{{2, 7}}) {
-		t.Fatalf("peer 7: %d requests, a request runs %t, blocks left %v", search.requests, peer.isBusy, peer.pending)
+	if peer := search.peers[string(reported[7].PublicKey)]; search.requests != 6 || search.places != 5 || !peer.isBusy || !slices.Equal(peer.pending, []fileSearchBlock{{2, 7}}) {
+		t.Fatalf("peer 7: %d requests, %d places held, a request runs %t, blocks left %v", search.requests, search.places, peer.isBusy, peer.pending)
+	}
+}
+
+// TestFindFilesPlaces checks when the peers of the queue are requested. A request holds one of 5 places until it ends, at most for a second: then the request runs on, and the next peer of the queue is requested.
+// The lookups for the 5 keywords of the text report 20 peers each that are not in the peer list: each one is looked up before its blocks are requested, and the test takes the time at which its lookup is sent.
+// A lookup that the test answers ends at once without the peer, and one that it does not answer after 6 seconds. It runs in a synctest bubble: the times pass on the clock of the bubble.
+func TestFindFilesPlaces(t *testing.T) {
+	testRootPeers(t)
+
+	// The peer has one peer in its peer list, which the lookups ask. The test answers in its place.
+	backend, network := testFindBackend(t)
+	backend.nodesDHT.TimeoutSearch, backend.nodesDHT.TimeoutIR = 10*time.Second, 6*time.Second
+	askedKey, _, _ := ed25519.GenerateKey(rand.Reader)
+	_, asked := testSocket(t)
+	backend.PeerlistAdd(askedKey, &Connection{backend: backend, Network: network, Address: asked, PortInternal: uint16(asked.Port)})
+
+	keywords := []string{"alpha", "beta", "gamma", "delta", "epsilon"}
+	reported := make(map[string][]*dht.Node) // The peers that the lookup for a keyword reports, by the key of the keyword.
+	isReported := make(map[string]bool)      // The Peer IDs of the peers that are reported.
+
+	for _, keyword := range keywords {
+		for range 20 {
+			publicKey, _, _ := ed25519.GenerateKey(rand.Reader)
+			isReported[string(publicKey)] = true
+
+			record := &KeywordAnnouncing{Peer: &PeerInfo{Backend: backend, PublicKey: publicKey, isVirtual: true}, Version: 1, Blocks: []uint64{0}, Time: time.Now()}
+			reported[string(protocol.KeywordKey(keyword))] = append(reported[string(protocol.KeywordKey(keyword))], &dht.Node{ID: publicKey, Info: record})
+		}
+	}
+
+	for _, test := range []struct {
+		name      string
+		answered  func(n int) bool // Whether the lookup for a peer is answered, by its number in the order the lookups are sent.
+		perSecond int              // Count of peers that are requested in each second, until every peer is.
+		ended     time.Duration    // Time after which the search returns: when the last lookup has ended.
+	}{
+		{"no lookup is answered", func(n int) bool { return false }, 5, 19*time.Second + 6*time.Second},
+		{"every second lookup is answered", func(n int) bool { return n%2 == 0 }, 10, 9*time.Second + 6*time.Second},
+		{"every lookup is answered", func(n int) bool { return true }, 100, 0},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			started := time.Now()
+			sent := make(map[string]time.Duration) // Time at which the lookup for a peer was sent, by its Peer ID.
+			var mutex sync.Mutex
+
+			backend.nodesDHT.SendRequest = func(request *dht.InformationRequest) {
+				mutex.Lock()
+				defer mutex.Unlock()
+
+				switch {
+				case request.Action == dht.ActionFindKeyword && reported[string(request.Key)] != nil:
+					for _, node := range request.Nodes {
+						request.QueueResult(&dht.NodeMessage{SenderID: node.ID, SenderInfo: node.Info, Announcing: reported[string(request.Key)]})
+					}
+					request.Done()
+
+				case request.Action == dht.ActionFindNode && isReported[string(request.Key)]:
+					if _, again := sent[string(request.Key)]; again {
+						t.Errorf("%s: a peer is looked up a second time", test.name)
+					}
+					n := len(sent)
+					sent[string(request.Key)] = time.Since(started)
+
+					if test.answered(n) {
+						for _, node := range request.Nodes {
+							request.QueueResult(&dht.NodeMessage{SenderID: node.ID, SenderInfo: node.Info})
+						}
+						request.Done()
+					}
+
+				default:
+					t.Errorf("%s: request of action %d for the key %x", test.name, request.Action, request.Key)
+				}
+			}
+
+			err := backend.FindFiles(strings.Join(keywords, " "), nil, func(file blockchain.BlockRecordFile, version, blockNumber uint64) {
+				t.Errorf("%s: a file record was found", test.name)
+			})
+			if elapsed := time.Since(started); err != nil || elapsed != test.ended {
+				t.Fatalf("%s: the search returned after %s, expected %s: %v", test.name, elapsed, test.ended, err)
+			}
+
+			// The count of peers requested in each second.
+			requested := make(map[time.Duration]int)
+			for _, elapsed := range sent {
+				requested[elapsed]++
+			}
+
+			if len(sent) != 100 || len(requested) != 100/test.perSecond {
+				t.Fatalf("%s: %d peers were requested at %d different times, expected 100 at %d: %v", test.name, len(sent), len(requested), 100/test.perSecond, requested)
+			}
+			for second := range 100 / test.perSecond {
+				if count := requested[time.Duration(second)*time.Second]; count != test.perSecond {
+					t.Fatalf("%s: %d peers were requested after %d seconds, expected %d: %v", test.name, count, second, test.perSecond, requested)
+				}
+			}
+		})
 	}
 }
 
