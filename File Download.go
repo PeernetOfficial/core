@@ -101,8 +101,11 @@ type fileSource struct {
 	// Whether a transfer was requested from the peer in this download. It is read and written by run only.
 	requested bool
 
-	// Time that the last piece took that a transfer with the peer finished, see fileTransferRun. It is 0 if none finished, and from when a transfer with the peer was ended as slow until one finishes a piece.
-	// The mutex of the download synchronizes the access to it.
+	// Whether a transfer with the peer finished a piece, see fileTransferRun. It is false if none finished, and from when a transfer with the peer was ended as slow until one finishes a piece.
+	// The mutex of the download synchronizes the access to it and to last.
+	finished bool
+
+	// Time that the last piece took that a transfer with the peer finished. It is 0 for a piece that started and ended within one step of the clock.
 	last time.Duration
 }
 
@@ -452,7 +455,7 @@ func (download *fileDownload) order(waiting []*fileSource) {
 		switch {
 		case !source.requested:
 			return 0
-		case source.last > 0:
+		case source.finished:
 			return 1
 		default:
 			return 2
@@ -477,7 +480,7 @@ func (download *fileDownload) start(source *fileSource, transfer fileTransfer, e
 }
 
 // slowTransfer returns a transfer that is slow and that is to be ended, with the number of the peer that is requested in its place: the first of the peers that wait
-// that stores the piece that the transfer reads and that is the better bet. It marks the transfer as ended as slow, and resets the time of the last piece of its peer.
+// that stores the piece that the transfer reads and that is the better bet. It marks the transfer as ended as slow, and its peer as one that finished no piece: the time of its last piece is reset.
 // A transfer is slow once the piece that it reads has taken longer than fileTransferSlow. A peer is the better bet if it was not requested yet in this download,
 // or if its last piece took less than the time that the transfer has spent on its piece, divided by fileTransferBetter.
 // check is the time at which there may be such a transfer although no further peer starts to wait: a transfer becomes slow, or a peer that waits becomes the better bet
@@ -505,11 +508,11 @@ func (download *fileDownload) slowTransfer(now time.Time, running []*fileTransfe
 		for n, source := range waiting {
 			if !download.stores(source, run) {
 				continue
-			} else if !source.requested || source.last > 0 && fileTransferBetter*source.last < spent {
-				run.slow, run.source.last = true, 0
+			} else if !source.requested || source.finished && fileTransferBetter*source.last < spent {
+				run.slow, run.source.finished, run.source.last = true, false, 0
 
 				return run, n, now
-			} else if source.last > 0 {
+			} else if source.finished {
 				earliest(run.started.Add(fileTransferBetter * source.last))
 			}
 		}
@@ -753,10 +756,10 @@ func (download *fileDownload) fragmentEnd(run *fileTransferRun, number uint64, s
 	}
 }
 
-// pieceEnd sets the piece that the transfer reads as finished at the time: the time that it took is the one of the last piece of its peer, and the next piece of the transfer starts.
+// pieceEnd sets the piece that the transfer reads as finished at the time: its peer has finished a piece, the time that it took is the one of the last piece of its peer, and the next piece of the transfer starts.
 // The caller holds the mutex of the download.
 func (run *fileTransferRun) pieceEnd(now time.Time) {
-	run.source.last = now.Sub(run.started)
+	run.source.finished, run.source.last = true, now.Sub(run.started)
 	run.started = now
 }
 
