@@ -40,6 +40,7 @@ type testProxy struct {
 	unspecified bool // The reply names the relay address as all zeros.
 	domain      bool // The reply names the relay address as a domain name.
 	silent      bool // The proxy accepts the connection and sends nothing.
+	closeAt     byte // The proxy closes the connection in place of a reply: 1 to the authentication methods, 2 to the username and password, 3 to the UDP ASSOCIATE request, 4 after the first 6 bytes of the reply to the request. 0 closes none.
 
 	// delay is the time that the proxy waits before it reads what the client sent.
 	delay time.Duration
@@ -193,7 +194,10 @@ func (proxy *testProxy) serve(control net.Conn) {
 	if proxy.username != "" {
 		method = proxyMethodPassword
 	}
-	if !bytes.Contains(methods, []byte{method}) {
+	if proxy.closeAt == 1 {
+		control.Close()
+		return
+	} else if !bytes.Contains(methods, []byte{method}) {
 		control.Write([]byte{proxy.version, 0xFF})
 		return
 	}
@@ -219,7 +223,10 @@ func (proxy *testProxy) serve(control net.Conn) {
 		proxy.gotUsername, proxy.gotPassword = string(username), string(password)
 		proxy.Unlock()
 
-		if string(username) != proxy.username || string(password) != proxy.password {
+		if proxy.closeAt == 2 {
+			control.Close()
+			return
+		} else if string(username) != proxy.username || string(password) != proxy.password {
 			control.Write([]byte{proxyVersionPassword, 1})
 			return
 		}
@@ -243,7 +250,14 @@ func (proxy *testProxy) serve(control net.Conn) {
 	refuse := proxy.refuse
 	proxy.Unlock()
 
-	if refuse != 0 {
+	if proxy.closeAt == 3 {
+		control.Close()
+		return
+	} else if proxy.closeAt == 4 {
+		control.Write([]byte{proxy.versionUDP, 0, 0, proxyAddressIPv4, 127, 0})
+		control.Close()
+		return
+	} else if refuse != 0 {
 		control.Write([]byte{proxy.versionUDP, refuse, 0, proxyAddressIPv4, 0, 0, 0, 0, 0, 0})
 		return
 	} else if proxy.domain {
@@ -565,7 +579,8 @@ func TestProxyAssociate(t *testing.T) {
 }
 
 // TestProxyAssociateErrors expects an error and no association from a proxy that is unreachable, does not answer, is not a SOCKS5 proxy,
-// does not accept the authentication, refuses the UDP ASSOCIATE request, or names a relay address that is not an IP address.
+// does not accept the authentication, refuses the UDP ASSOCIATE request, names a relay address that is not an IP address, or closes the connection in place of a reply.
+// The error of a reply that does not arrive names the step of the handshake.
 func TestProxyAssociateErrors(t *testing.T) {
 	// A port that was just closed stands in for a proxy that is unreachable.
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -579,10 +594,10 @@ func TestProxyAssociateErrors(t *testing.T) {
 		name      string
 		configure func(proxy *testProxy) // nil for the unreachable proxy
 		userinfo  string                 // Username and password in the URL of the client.
-		expected  string                 // Error text. If empty, the error is one of the network.
+		expected  string                 // Error text. If it ends with a colon it is the start of the text. If empty, the error is one of the network.
 	}{
 		{"unreachable", nil, "", ""},
-		{"no answer", func(proxy *testProxy) { proxy.silent = true }, "", ""},
+		{"no answer", func(proxy *testProxy) { proxy.silent = true }, "", "negotiation of the authentication method:"},
 		{"not a SOCKS5 proxy", func(proxy *testProxy) { proxy.version = 4 }, "", "proxy is not a SOCKS5 proxy"},
 		{"reply to the request is not SOCKS5", func(proxy *testProxy) { proxy.versionUDP = 4 }, "", "proxy is not a SOCKS5 proxy"},
 		{"proxy requires a password, client has none", func(proxy *testProxy) { proxy.username, proxy.password = "user", "secret" }, "", "proxy does not accept the authentication method"},
@@ -594,6 +609,10 @@ func TestProxyAssociateErrors(t *testing.T) {
 		{"address type not supported", func(proxy *testProxy) { proxy.refuse = 8 }, "", "proxy refused the UDP association: address type not supported"},
 		{"unknown reply code", func(proxy *testProxy) { proxy.refuse = 9 }, "", "proxy refused the UDP association: reply code 9"},
 		{"relay address is a domain name", func(proxy *testProxy) { proxy.domain = true }, "", "proxy returned a relay address that is not an IP address"},
+		{"closes at the authentication methods", func(proxy *testProxy) { proxy.closeAt = 1 }, "", "proxy closed the connection at the negotiation of the authentication method"},
+		{"closes at the username and password", func(proxy *testProxy) { proxy.username, proxy.password, proxy.closeAt = "user", "secret", 2 }, "user:secret@", "proxy closed the connection at the authentication by username and password"},
+		{"closes at the request", func(proxy *testProxy) { proxy.closeAt = 3 }, "", "proxy closed the connection at the request for a UDP association"},
+		{"closes within the reply to the request", func(proxy *testProxy) { proxy.closeAt = 4 }, "", "proxy closed the connection at the request for a UDP association"},
 	}
 
 	for _, test := range tests {
@@ -616,7 +635,7 @@ func TestProxyAssociateErrors(t *testing.T) {
 
 			if err == nil || association != nil {
 				t.Fatalf("association %v, error %v. Expected an error.", association, err)
-			} else if test.expected != "" && err.Error() != test.expected {
+			} else if test.expected != "" && err.Error() != test.expected && !(strings.HasSuffix(test.expected, ":") && strings.HasPrefix(err.Error(), test.expected)) {
 				t.Errorf("error %q, expected %q", err, test.expected)
 			}
 
@@ -1018,7 +1037,7 @@ func TestProxyNetwork(t *testing.T) {
 	}
 }
 
-// TestProxyStartErrors starts a backend with a Proxy setting that is not the URL of a SOCKS5 proxy, and with a proxy that is unreachable, refuses the UDP ASSOCIATE request or rejects the password.
+// TestProxyStartErrors starts a backend with a Proxy setting that is not the URL of a SOCKS5 proxy, and with a proxy that is unreachable, refuses the UDP ASSOCIATE request, closes the connection at it or rejects the password.
 // The initialization returns the status for it and an error that names the proxy by host and port. The backend has no network, and an Announcement to a peer does not arrive.
 func TestProxyStartErrors(t *testing.T) {
 	testRootPeers(t)
@@ -1042,6 +1061,7 @@ func TestProxyStartErrors(t *testing.T) {
 		{"no port", nil, "socks5://user:secret@127.0.0.1", ExitErrorConfigParse, "proxy URL without valid port"},
 		{"unreachable", nil, "socks5://user:secret@" + unreachable, ExitErrorProxy, "proxy " + unreachable + ":"},
 		{"command not supported", func(proxy *testProxy) { proxy.refuse = 7 }, "socks5://ADDRESS", ExitErrorProxy, "proxy ADDRESS: proxy refused the UDP association: command not supported"},
+		{"closes at the request", func(proxy *testProxy) { proxy.closeAt = 3 }, "socks5://ADDRESS", ExitErrorProxy, "proxy ADDRESS: proxy closed the connection at the request for a UDP association"},
 		{"wrong password", func(proxy *testProxy) { proxy.username, proxy.password = "user", "other" }, "socks5://user:secret@ADDRESS", ExitErrorProxy, "proxy ADDRESS: proxy rejected username and password"},
 	}
 

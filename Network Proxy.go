@@ -48,6 +48,23 @@ const (
 // proxyReplies are the texts of the reply codes of the proxy (RFC 1928 section 6). Code 0 is success.
 var proxyReplies = [...]string{"succeeded", "general SOCKS server failure", "connection not allowed by ruleset", "network unreachable", "host unreachable", "connection refused", "TTL expired", "command not supported", "address type not supported"}
 
+// Steps of the handshake, as an error names them.
+const (
+	proxyStepMethod   = "negotiation of the authentication method"
+	proxyStepPassword = "authentication by username and password"
+	proxyStepRequest  = "request for a UDP association"
+)
+
+// proxyStepError returns the error of sending a message of the handshake or of reading the reply, with the step that it occurred at.
+// A connection that the proxy closed in place of the reply is named as such.
+func proxyStepError(step string, err error) error {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return fmt.Errorf("proxy closed the connection at the %s", step)
+	}
+
+	return fmt.Errorf("%s: %w", step, err)
+}
+
 // proxySettings are the settings of a SOCKS5 proxy.
 type proxySettings struct {
 	address      string // Host and port of the proxy.
@@ -143,9 +160,9 @@ func proxyHandshake(control net.Conn, settings *proxySettings, timeout time.Dura
 
 	var reply [4]byte
 	if _, err = control.Write([]byte{proxyVersion, 1, method}); err != nil {
-		return nil, err
+		return nil, proxyStepError(proxyStepMethod, err)
 	} else if _, err = io.ReadFull(control, reply[:2]); err != nil {
-		return nil, err
+		return nil, proxyStepError(proxyStepMethod, err)
 	} else if reply[0] != proxyVersion {
 		return nil, errors.New("proxy is not a SOCKS5 proxy")
 	} else if reply[1] != method {
@@ -159,9 +176,9 @@ func proxyHandshake(control net.Conn, settings *proxySettings, timeout time.Dura
 		request = append(request, settings.password...)
 
 		if _, err = control.Write(request); err != nil {
-			return nil, err
+			return nil, proxyStepError(proxyStepPassword, err)
 		} else if _, err = io.ReadFull(control, reply[:2]); err != nil {
-			return nil, err
+			return nil, proxyStepError(proxyStepPassword, err)
 		} else if reply[1] != 0 {
 			return nil, errors.New("proxy rejected username and password")
 		}
@@ -175,9 +192,9 @@ func proxyHandshake(control net.Conn, settings *proxySettings, timeout time.Dura
 	}
 
 	if _, err = control.Write(request); err != nil {
-		return nil, err
+		return nil, proxyStepError(proxyStepRequest, err)
 	} else if _, err = io.ReadFull(control, reply[:4]); err != nil {
-		return nil, err
+		return nil, proxyStepError(proxyStepRequest, err)
 	} else if reply[0] != proxyVersion {
 		return nil, errors.New("proxy is not a SOCKS5 proxy")
 	} else if reply[1] != 0 {
@@ -198,7 +215,7 @@ func proxyHandshake(control net.Conn, settings *proxySettings, timeout time.Dura
 	}
 
 	if _, err = io.ReadFull(control, address); err != nil {
-		return nil, err
+		return nil, proxyStepError(proxyStepRequest, err)
 	}
 
 	relay = &net.UDPAddr{IP: address[:len(address)-2], Port: int(address[len(address)-2])<<8 | int(address[len(address)-1])}
