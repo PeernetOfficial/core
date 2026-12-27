@@ -31,10 +31,29 @@ type networkWire struct {
 	unicast         bool              // True if the message was sent via unicast. False if sent via IPv4 broadcast or IPv6 multicast.
 }
 
-// initNetwork sets up the network configuration and starts listening.
+// ipVersions returns whether the peer uses IPv4 and whether it uses IPv6, see the setting IPVersion.
+func (backend *Backend) ipVersions() (ipv4, ipv6 bool) {
+	return backend.Config.IPVersion != 6, backend.Config.IPVersion != 4
+}
+
+// ipVersionUsed returns whether the peer uses the IP version of the address.
+func (backend *Backend) ipVersionUsed(IP net.IP) bool {
+	ipv4, ipv6 := backend.ipVersions()
+	if IsIPv4(IP) {
+		return ipv4
+	}
+
+	return ipv6
+}
+
+// initNetwork sets up the network configuration and starts listening. It listens on the addresses of the IP versions that the peer uses.
 // If a proxy is set, the association with the proxy is the only network. Without it the client does not start: the status then is of type ExitX and not ExitSuccess.
 func (backend *Backend) initNetwork() (status int, err error) {
 	rand.Seed(time.Now().UnixNano()) // we are not using "crypto/rand" for speed tradeoff
+
+	if backend.Config.IPVersion != 0 && backend.Config.IPVersion != 4 && backend.Config.IPVersion != 6 {
+		return ExitErrorConfigParse, errors.New("IPVersion must be 0, 4 or 6")
+	}
 
 	var settings *proxySettings
 	var association *proxyAssociation
@@ -74,6 +93,11 @@ func (backend *Backend) initNetwork() (status int, err error) {
 			}
 
 			portI, _ := strconv.Atoi(portA)
+
+			if ip := net.ParseIP(host); ip != nil && !backend.ipVersionUsed(ip) {
+				backend.LogError("initNetwork", "listen address '%s' is skipped: the setting IPVersion is %d\n", listenA, backend.Config.IPVersion)
+				continue
+			}
 
 			if _, err := backend.networks.PrepareListen(host, portI); err != nil {
 				backend.LogError("initNetwork", "listen on '%s': %s\n", listenA, err.Error())
@@ -124,6 +148,11 @@ func (nets *Networks) InterfaceStart(iface net.Interface, addresses []net.Addr) 
 
 		// Do not listen on lookpback IPs. They are not even needed for discovery of machine-local peers (they will be discovered via regular multicast/broadcast).
 		if net1.IP.IsLoopback() {
+			continue
+		}
+
+		// Only the addresses of the IP versions that the peer uses are listened on.
+		if !nets.backend.ipVersionUsed(net1.IP) {
 			continue
 		}
 

@@ -301,18 +301,23 @@ type networkProxy struct {
 }
 
 // proxyStart creates the network that sends and receives all packets through the association with the proxy, and starts receiving.
-// It is the only network of the peer and is used for IPv4 and IPv6 addresses.
+// It is the only network of the peer and is used for the addresses of the IP versions that the peer uses.
 func (nets *Networks) proxyStart(settings *proxySettings, association *proxyAssociation) {
 	network := &Network{backend: nets.backend, networkGroup: nets, address: &net.UDPAddr{IP: net.IPv4zero}, terminateSignal: make(chan interface{}), proxy: &networkProxy{settings: settings}}
 	network.proxy.association.Store(association)
 
-	nets.Lock()
-	nets.networks4 = append(nets.networks4, network)
-	nets.networks6 = append(nets.networks6, network)
-	nets.Unlock()
+	ipv4, ipv6 := nets.backend.ipVersions()
 
-	atomic.AddInt64(&nets.countListen4, 1)
-	atomic.AddInt64(&nets.countListen6, 1)
+	nets.Lock()
+	if ipv4 {
+		nets.networks4 = append(nets.networks4, network)
+		atomic.AddInt64(&nets.countListen4, 1)
+	}
+	if ipv6 {
+		nets.networks6 = append(nets.networks6, network)
+		atomic.AddInt64(&nets.countListen6, 1)
+	}
+	nets.Unlock()
 
 	nets.backend.LogError("proxyStart", "all packets are sent and received through the proxy %s\n", settings.address)
 
@@ -328,7 +333,10 @@ func (network *Network) proxyListen() {
 		buffer := make([]byte, maxPacketSize)
 		raw, sender, err := association.receive(buffer)
 		if err == nil {
-			network.incoming(raw, sender)
+			// A packet is taken from a sender of an IP version that the peer uses.
+			if network.backend.ipVersionUsed(sender.IP) {
+				network.incoming(raw, sender)
+			}
 			continue
 		}
 

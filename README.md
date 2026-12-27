@@ -41,6 +41,7 @@ The name of the config file is passed to the function `LoadConfig`. If it does n
 
 * `PrivateKey` The users Private Key hex encoded. The users public key is derived from it.
 * `Listen` defines IP:Port combinations to listen on. If not specified, it will listen on all IPs. You can specify an IP but port 0 for auto port selection. IPv6 addresses must be in the format "[IPv6]:Port".
+* `IPVersion` states the IP versions that the client uses: 0 for IPv4 and IPv6, 4 for IPv4 only, 6 for IPv6 only, see [IP Version](#ip-version).
 * `Proxy` is the URL of a SOCKS5 proxy. If set, all packets are sent and received through the proxy, see [Proxy](#proxy).
 
 While a client runs, it holds a lock on the file `[config file].lock`, which it creates next to the config file. A second process that is started with the same config file does not start: `Init` returns the status `ExitErrorLocked`.
@@ -161,6 +162,15 @@ Unless specified in the config via `Listen`, it will listen on all network adapt
 * Traffic between link-local unicast IPs and non link-local IPs is not allowed.
 * UPnP is supported on IPv4 only for now.
 
+### IP Version
+
+With the setting `IPVersion`, a client uses one IP version: 4 for IPv4 only, 6 for IPv6 only. With the default 0 it uses IPv4 and IPv6.
+
+* With 4, the client listens on IPv4 addresses only, sends packets to IPv4 addresses only and reports the feature IPv4_LISTEN without IPv6_LISTEN. Other peers then answer with IPv4 addresses only. With 6, the same holds for IPv6.
+* An address of the setting `Listen` of the other IP version is logged and skipped.
+* Local peer discovery uses IPv4 Broadcast with 4 and IPv6 Multicast with 6.
+* For any other value, `Init` returns the status `ExitErrorConfigParse`.
+
 ### Proxy
 
 With the setting `Proxy`, a client sends and receives all packets through a SOCKS5 proxy. Other peers see the IP address of the proxy in place of the IP address of the client. The value is a URL in the form `socks5://[user:password@]host:port`, where `host` is an IP address or a host name. A host name is resolved by the operating system, not through the proxy, at start and each time the client connects to the proxy again. The proxy must support UDP: the UDP ASSOCIATE command of [RFC 1928](https://www.rfc-editor.org/rfc/rfc1928).
@@ -169,6 +179,7 @@ With the setting `Proxy`, a client sends and receives all packets through a SOCK
 * At start, `Init` returns the status `ExitErrorProxy` if the proxy is unreachable, rejects the username and password, or refuses the UDP ASSOCIATE request. A value that is not such a URL returns `ExitErrorConfigParse`.
 * If the connection to the proxy ends while the client runs, sending fails and the client is offline. It connects to the proxy again every 10 seconds (`proxyRetry`). With the new connection it contacts the root peers that are not in the peer list and starts a routing table refresh.
 * To other peers, the client is a peer behind a NAT. It reports the features IPv4_LISTEN and IPv6_LISTEN, the local port of its socket to the proxy as internal port, and no external port.
+* The setting `IPVersion` holds for the proxy as well. A proxy that relays to IPv4 addresses only is used with `IPVersion: 4`: SOCKS5 has no request that tells which address types a proxy relays to.
 * The proxy sees the IP address of the client and the addresses of the peers that the client exchanges packets with. Between the client and the proxy, these addresses and the username and password are sent in clear text, as SOCKS5 defines it. The packets themselves are encrypted as on a direct path.
 
 ## Contributing

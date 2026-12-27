@@ -379,8 +379,13 @@ func (network *Network) Terminate() {
 	}
 
 	if network.proxy != nil {
-		atomic.AddInt64(&network.networkGroup.countListen4, -1)
-		atomic.AddInt64(&network.networkGroup.countListen6, -1)
+		ipv4, ipv6 := network.backend.ipVersions()
+		if ipv4 {
+			atomic.AddInt64(&network.networkGroup.countListen4, -1)
+		}
+		if ipv6 {
+			atomic.AddInt64(&network.networkGroup.countListen6, -1)
+		}
 	} else if !network.address.IP.IsLinkLocalUnicast() {
 		if IsIPv4(network.address.IP) {
 			atomic.AddInt64(&network.networkGroup.countListen4, -1)

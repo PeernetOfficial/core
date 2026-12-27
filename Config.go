@@ -54,6 +54,10 @@ type Config struct {
 	// If this setting is invalid, it will prohibit other peers from connecting. If set, it automatically disables UPnP.
 	PortForward uint16 `yaml:"PortForward"`
 
+	// IPVersion states the IP versions that the peer uses: 0 = IPv4 and IPv6, 4 = IPv4 only, 6 = IPv6 only.
+	// With 4 or 6 the peer listens on addresses of that version only and sends packets to addresses of that version only. It holds for the proxy of the setting Proxy as well.
+	IPVersion int `yaml:"IPVersion"`
+
 	// Proxy is the URL of a SOCKS5 proxy in the form "socks5://[user:password@]host:port". If set, all packets are sent and received through the proxy, and other peers see the IP address of the proxy.
 	// Local Discovery and UPnP are then switched off, and the settings Listen, EnableUPnP and PortForward are without effect.
 	Proxy string `yaml:"Proxy"`
