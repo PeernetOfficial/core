@@ -1860,7 +1860,7 @@ func TestFileSourceOrder(t *testing.T) {
 
 	sources := map[string]*fileSource{
 		"new 1": {}, "new 2": {},
-		"fast": {requested: true, last: time.Millisecond}, "2 seconds, 1": {requested: true, last: 2 * time.Second}, "2 seconds, 2": {requested: true, last: 2 * time.Second}, "slow": {requested: true, last: time.Minute},
+		"no time": {requested: true, finished: true}, "fast": {requested: true, finished: true, last: time.Millisecond}, "2 seconds, 1": {requested: true, finished: true, last: 2 * time.Second}, "2 seconds, 2": {requested: true, finished: true, last: 2 * time.Second}, "slow": {requested: true, finished: true, last: time.Minute},
 		"none 1": {requested: true}, "none 2": {requested: true},
 	}
 	list := func(names ...string) (waiting []*fileSource) {
@@ -1870,10 +1870,10 @@ func TestFileSourceOrder(t *testing.T) {
 		return waiting
 	}
 
-	waiting := list("none 1", "slow", "new 1", "2 seconds, 1", "none 2", "fast", "2 seconds, 2", "new 2")
+	waiting := list("none 1", "slow", "new 1", "2 seconds, 1", "none 2", "fast", "2 seconds, 2", "no time", "new 2")
 	download.order(waiting)
 
-	if expected := list("new 1", "new 2", "fast", "2 seconds, 1", "2 seconds, 2", "slow", "none 1", "none 2"); !slices.Equal(waiting, expected) {
+	if expected := list("new 1", "new 2", "no time", "fast", "2 seconds, 1", "2 seconds, 2", "slow", "none 1", "none 2"); !slices.Equal(waiting, expected) {
 		var names []string
 		for _, source := range waiting {
 			for name, other := range sources {
@@ -1892,7 +1892,7 @@ func TestFileSourceOrder(t *testing.T) {
 	rank := func(source *fileSource) int {
 		if !source.requested {
 			return 0
-		} else if source.last > 0 {
+		} else if source.finished {
 			return 1
 		}
 		return 2
@@ -1905,7 +1905,7 @@ func TestFileSourceOrder(t *testing.T) {
 		for n := range waiting {
 			switch waiting[n] = new(fileSource); random.Intn(3) {
 			case 1:
-				waiting[n].requested, waiting[n].last = true, time.Duration(1+random.Intn(6))*time.Second
+				waiting[n].requested, waiting[n].finished, waiting[n].last = true, true, time.Duration(random.Intn(7))*time.Second
 			case 2:
 				waiting[n].requested = true
 			}
@@ -1918,7 +1918,7 @@ func TestFileSourceOrder(t *testing.T) {
 			before, after := waiting[n-1], waiting[n]
 
 			if rank(before) > rank(after) || rank(before) == rank(after) && (before.last > after.last || before.last == after.last && position[before] > position[after]) {
-				t.Fatalf("seed %d, round %d: the peer %d, requested %t with the time %s, is before the peer %d, requested %t with the time %s", seed, round, position[before], before.requested, before.last, position[after], after.requested, after.last)
+				t.Fatalf("seed %d, round %d: the peer %d, requested %t, finished %t with the time %s, is before the peer %d, requested %t, finished %t with the time %s", seed, round, position[before], before.requested, before.finished, before.last, position[after], after.requested, after.finished, after.last)
 			}
 		}
 	}
@@ -1930,33 +1930,39 @@ func TestFileTransferPieces(t *testing.T) {
 	download := &fileDownload{fragments: make([]uint8, 3), missing: 3}
 	start := time.Now()
 
-	expect := func(name string, run *fileTransferRun, last time.Duration, started time.Time) {
+	expect := func(name string, run *fileTransferRun, finished bool, last time.Duration, started time.Time) {
 		t.Helper()
 
-		if run.source.last != last || !run.started.Equal(started) {
-			t.Fatalf("%s: the last piece took %s, expected %s. The piece that is read started %s after the request, expected %s", name, run.source.last, last, run.started.Sub(start), started.Sub(start))
+		if run.source.finished != finished || run.source.last != last || !run.started.Equal(started) {
+			t.Fatalf("%s: the peer finished a piece %t, expected %t. The last piece took %s, expected %s. The piece that is read started %s after the request, expected %s", name, run.source.finished, finished, run.source.last, last, run.started.Sub(start), started.Sub(start))
 		}
 	}
 
 	run := &fileTransferRun{source: &fileSource{requested: true}, started: start}
+	expect("no piece", run, false, 0, start)
 	download.pieceEnd(run, start.Add(3*time.Second))
-	expect("first piece", run, 3*time.Second, start.Add(3*time.Second))
+	expect("first piece", run, true, 3*time.Second, start.Add(3*time.Second))
 	download.pieceEnd(run, start.Add(4*time.Second))
-	expect("second piece", run, time.Second, start.Add(4*time.Second))
+	expect("second piece", run, true, time.Second, start.Add(4*time.Second))
+
+	// A piece that ends at the time at which it started is finished: the clock advances in steps.
+	run = &fileTransferRun{source: &fileSource{requested: true}, started: start}
+	download.pieceEnd(run, start)
+	expect("piece that took no time", run, true, 0, start)
 
 	// A fragment that is stored is a piece. One that is not stored is none.
 	run = &fileTransferRun{source: &fileSource{requested: true}, started: start.Add(-time.Minute)}
 	download.fragments[1] = fragmentReading
 
 	download.fragmentEnd(run, 1, false)
-	expect("fragment that is not stored", run, 0, start.Add(-time.Minute))
+	expect("fragment that is not stored", run, false, 0, start.Add(-time.Minute))
 	if download.fragments[1] != fragmentMissing || download.missing != 3 {
 		t.Fatalf("fragment that is not stored: state %d, %d fragments missing", download.fragments[1], download.missing)
 	}
 
 	download.fragmentEnd(run, 1, true)
-	if last := run.source.last; last < time.Minute || last > 2*time.Minute || run.started.Before(start) || download.fragments[1] != fragmentStored || download.missing != 2 {
-		t.Fatalf("fragment that is stored: the piece took %s and the next one started %s after the test, state %d, %d fragments missing", last, run.started.Sub(start), download.fragments[1], download.missing)
+	if last := run.source.last; !run.source.finished || last < time.Minute || last > 2*time.Minute || run.started.Before(start) || download.fragments[1] != fragmentStored || download.missing != 2 {
+		t.Fatalf("fragment that is stored: the peer finished a piece %t, the piece took %s and the next one started %s after the test, state %d, %d fragments missing", run.source.finished, last, run.started.Sub(start), download.fragments[1], download.missing)
 	}
 
 	// The hash tree in steps of 65,536 bytes: every fourth step ends a piece.
@@ -1965,33 +1971,33 @@ func TestFileTransferPieces(t *testing.T) {
 		download.hashTreeStored(run, 65536, false, start.Add(time.Duration(step)*time.Second))
 
 		if pieces := step / 4; pieces == 0 {
-			expect("steps of the first piece of the hash tree", run, 0, start)
+			expect("steps of the first piece of the hash tree", run, false, 0, start)
 		} else {
-			expect("steps of the hash tree", run, 4*time.Second, start.Add(time.Duration(pieces)*4*time.Second))
+			expect("steps of the hash tree", run, true, 4*time.Second, start.Add(time.Duration(pieces)*4*time.Second))
 		}
 	}
 
 	// The end of the hash tree ends a piece.
 	download.hashTreeStored(run, 6400, true, start.Add(11*time.Second))
-	expect("end of the hash tree", run, 3*time.Second, start.Add(11*time.Second))
+	expect("end of the hash tree", run, true, 3*time.Second, start.Add(11*time.Second))
 
 	// Steps of another size: a piece ends with the step that completes 262,144 bytes, and the bytes above them are of the next piece.
 	run = &fileTransferRun{source: &fileSource{requested: true}, started: start}
 	download.hashTreeStored(run, 200000, false, start.Add(time.Second))
-	expect("step of 200,000 bytes", run, 0, start)
+	expect("step of 200,000 bytes", run, false, 0, start)
 	download.hashTreeStored(run, 200000, false, start.Add(2*time.Second))
-	expect("second step of 200,000 bytes", run, 2*time.Second, start.Add(2*time.Second))
+	expect("second step of 200,000 bytes", run, true, 2*time.Second, start.Add(2*time.Second))
 	download.hashTreeStored(run, 124287, false, start.Add(3*time.Second))
-	expect("step that ends a byte before the second piece", run, 2*time.Second, start.Add(2*time.Second))
+	expect("step that ends a byte before the second piece", run, true, 2*time.Second, start.Add(2*time.Second))
 	download.hashTreeStored(run, 1, false, start.Add(5*time.Second))
-	expect("step that ends the second piece", run, 3*time.Second, start.Add(5*time.Second))
+	expect("step that ends the second piece", run, true, 3*time.Second, start.Add(5*time.Second))
 
 	// A hash tree that is shorter than a piece is one piece.
 	run = &fileTransferRun{source: &fileSource{requested: true}, started: start}
 	download.hashTreeStored(run, 1024, false, start.Add(time.Second))
-	expect("step of a short hash tree", run, 0, start)
+	expect("step of a short hash tree", run, false, 0, start)
 	download.hashTreeStored(run, 256, true, start.Add(2*time.Second))
-	expect("end of a short hash tree", run, 2*time.Second, start.Add(2*time.Second))
+	expect("end of a short hash tree", run, true, 2*time.Second, start.Add(2*time.Second))
 }
 
 // TestFileDownloadFastest downloads with one transfer at a time from two peers that each finished a piece: the hash tree from the first one, the last fragment from the second one.
@@ -2153,8 +2159,8 @@ func TestFileTransferStart(t *testing.T) {
 	test.expectStored("transfer that was started", test.size, 2)
 
 	// The fragment is a piece that started with the request.
-	if last, elapsed := source.last, time.Since(before); last <= 0 || last > elapsed {
-		t.Fatalf("the fragment took %s, in a test of %s", last, elapsed)
+	if last, elapsed := source.last, time.Since(before); !source.finished || last < 0 || last > elapsed {
+		t.Fatalf("the peer finished a piece %t, the fragment took %s, in a test of %s", source.finished, last, elapsed)
 	}
 }
 
@@ -2516,14 +2522,16 @@ func TestFileSlowTransfer(t *testing.T) {
 		return []protocol.ByteRange{{Offset: first * testFragment, Size: min(count*testFragment, size-first*testFragment)}}
 	}
 
-	// A transfer for fragments that reads the fragment with the number since the time, and a peer that waits: with the time of its last piece if it was requested.
+	// A transfer for fragments that reads the fragment with the number since the time, and a peer that waits: one that was not requested yet,
+	// one that finished a piece with the time of its last piece, and one that was requested and finished none.
 	reading := func(number uint64, spent time.Duration) *fileTransferRun {
-		return &fileTransferRun{source: &fileSource{requested: true, last: 7 * time.Second}, transfer: fileTransfer{first: 0, count: 10}, number: number, started: now.Add(-spent)}
+		return &fileTransferRun{source: &fileSource{requested: true, finished: true, last: 7 * time.Second}, transfer: fileTransfer{first: 0, count: 10}, number: number, started: now.Add(-spent)}
 	}
 	fresh := func(stored []protocol.ByteRange) *fileSource { return &fileSource{stored: stored} }
 	finished := func(stored []protocol.ByteRange, last time.Duration) *fileSource {
-		return &fileSource{stored: stored, requested: true, last: last}
+		return &fileSource{stored: stored, requested: true, finished: true, last: last}
 	}
+	requested := func(stored []protocol.ByteRange) *fileSource { return &fileSource{stored: stored, requested: true} }
 
 	tree, proof := reading(0, 31*time.Second), reading(9, 31*time.Second)
 	tree.transfer, proof.transfer = fileTransfer{tree: true}, fileTransfer{proof: true, first: 9, count: 1}
@@ -2573,12 +2581,15 @@ func TestFileSlowTransfer(t *testing.T) {
 		{name: "last piece of the peer a minute, transfer 31 seconds", running: []*fileTransferRun{reading(3, 31*second)}, waiting: []*fileSource{finished(whole, 60*second)}, slow: none, check: 89 * second},
 		{name: "last piece of the peer 2 seconds, transfer 29 seconds", running: []*fileTransferRun{reading(3, 29*second)}, waiting: []*fileSource{finished(whole, 2*second)}, slow: none, check: second},
 		{name: "last piece of the peer 10 seconds, peer does not store the fragment", running: []*fileTransferRun{reading(3, 31*second)}, waiting: []*fileSource{finished(fragments(4, 6), 10*second)}, slow: none, never: true},
-		{name: "peer was requested and finished no piece", running: []*fileTransferRun{reading(3, 3600*second)}, waiting: []*fileSource{finished(whole, 0)}, slow: none, never: true},
+		{name: "peer was requested and finished no piece", running: []*fileTransferRun{reading(3, 3600*second)}, waiting: []*fileSource{requested(whole)}, slow: none, never: true},
+		{name: "last piece of the peer took no time, transfer 30 seconds", running: []*fileTransferRun{reading(3, 30*second)}, waiting: []*fileSource{finished(whole, 0)}, slow: none, check: 0},
+		{name: "last piece of the peer took no time, transfer a nanosecond above 30 seconds", running: []*fileTransferRun{reading(3, 30*second+1)}, waiting: []*fileSource{finished(whole, 0)}, slow: 0, source: 0},
 
 		// Several peers wait: the first one that stores the fragment and is the better bet.
-		{name: "second peer is the better bet", running: []*fileTransferRun{reading(3, 31*second)}, waiting: []*fileSource{finished(whole, 0), fresh(whole), fresh(whole)}, slow: 0, source: 1},
+		{name: "second peer is the better bet", running: []*fileTransferRun{reading(3, 31*second)}, waiting: []*fileSource{requested(whole), fresh(whole), fresh(whole)}, slow: 0, source: 1},
+		{name: "second peer finished a piece that took no time", running: []*fileTransferRun{reading(3, 31*second)}, waiting: []*fileSource{requested(whole), finished(whole, 0)}, slow: 0, source: 1},
 		{name: "third peer stores the fragment", running: []*fileTransferRun{reading(3, 31*second)}, waiting: []*fileSource{fresh(fragments(0, 3)), finished(fragments(4, 2), second), finished(whole, 3*second), fresh(whole)}, slow: 0, source: 2},
-		{name: "two peers that are not the better bet yet", running: []*fileTransferRun{reading(3, 31*second)}, waiting: []*fileSource{finished(whole, 40*second), finished(whole, 18*second), finished(whole, 0)}, slow: none, check: 5 * second},
+		{name: "two peers that are not the better bet yet", running: []*fileTransferRun{reading(3, 31*second)}, waiting: []*fileSource{finished(whole, 40*second), finished(whole, 18*second), requested(whole)}, slow: none, check: 5 * second},
 
 		// The hash tree is stored by each peer, the last fragment by the peers that store the end of the file.
 		{name: "hash tree, peer stores one fragment", running: []*fileTransferRun{tree}, waiting: []*fileSource{fresh(fragments(5, 1))}, slow: 0, source: 0},
@@ -2613,13 +2624,13 @@ func TestFileSlowTransfer(t *testing.T) {
 			t.Errorf("%s: next check at %v, %s from now on, expected %s, never %t", test.name, check, check.Sub(now), test.check, test.never)
 		}
 
-		// The transfer that is ended is marked, and its peer has no time of a last piece from then on. The other ones are as before.
+		// The transfer that is ended is marked, and its peer has finished no piece and has no time of a last piece from then on. The other ones are as before.
 		for n, run := range test.running {
-			if expected := run == ended || n == test.slow; run.slow != expected || n == test.slow && run.source.last != 0 || n != test.slow && run.source.last != before[n] {
-				t.Errorf("%s: transfer %d is marked as ended %t, expected %t. The last piece of its peer took %s, before %s", test.name, n, run.slow, expected, run.source.last, before[n])
+			if expected := run == ended || n == test.slow; run.slow != expected || run.source.finished == (n == test.slow) || n == test.slow && run.source.last != 0 || n != test.slow && run.source.last != before[n] {
+				t.Errorf("%s: transfer %d is marked as ended %t, expected %t. Its peer finished a piece %t, the last piece took %s, before %s", test.name, n, run.slow, expected, run.source.finished, run.source.last, before[n])
 			}
 			if n == test.slow {
-				run.slow, run.source.last = false, before[n]
+				run.slow, run.source.finished, run.source.last = false, true, before[n]
 			}
 		}
 	}
