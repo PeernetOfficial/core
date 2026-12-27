@@ -36,6 +36,9 @@ type Network struct {
 	sync.RWMutex                     // for sychronized closing
 	networkGroup    *Networks        // Pointer to the pool of networks that this is part of
 	backend         *Backend
+
+	// proxy is set if the network sends and receives all packets through a proxy. Such a network has no socket of its own and no address that it listens on.
+	proxy *networkProxy
 }
 
 // Default ports to use. This may be randomized in the future to prevent fingerprinting (and subsequent blocking) by corporate and ISP firewalls.
@@ -87,6 +90,10 @@ func (network *Network) AutoAssignPort(ip net.IP, port int) (err error) {
 
 // send sends a message
 func (network *Network) send(IP net.IP, port int, raw []byte) (err error) {
+	if network.proxy != nil {
+		return network.proxy.association.Load().send(IP, port, raw)
+	}
+
 	_, err = network.socket.WriteTo(raw, &net.UDPAddr{IP: IP, Port: port})
 	return err
 }
@@ -121,20 +128,25 @@ func (network *Network) Listen() {
 			continue
 		}
 
-		// A packet with a Lite ID that is in use is decoded as a lite packet.
-		if network.networkGroup.LiteRouter.IsPacketLite(buffer[:length], network.backend.peerPublicKey) {
-			network.networkGroup.workerQueue(network.networkGroup.litePacketsIncoming, sender) <- networkWire{network: network, sender: sender, raw: buffer[:length], receiverKeyPair: network.backend.peerKeyPair, unicast: true}
-			continue
-		}
-
-		if length < protocol.PacketLengthMin {
-			// Discard packets that do not meet the minimum length.
-			continue
-		}
-
-		// send the packet to the queue of the worker that processes the packets of the sender.
-		network.networkGroup.workerQueue(network.networkGroup.rawPacketsIncoming, sender) <- networkWire{network: network, sender: sender, raw: buffer[:length], receiverKeyPair: network.backend.peerKeyPair, unicast: true}
+		network.incoming(buffer[:length], sender)
 	}
+}
+
+// incoming hands a received packet to the queue of the worker that processes the packets of the sender.
+func (network *Network) incoming(raw []byte, sender *net.UDPAddr) {
+	// A packet with a Lite ID that is in use is decoded as a lite packet.
+	if network.networkGroup.LiteRouter.IsPacketLite(raw, network.backend.peerPublicKey) {
+		network.networkGroup.workerQueue(network.networkGroup.litePacketsIncoming, sender) <- networkWire{network: network, sender: sender, raw: raw, receiverKeyPair: network.backend.peerKeyPair, unicast: true}
+		return
+	}
+
+	if len(raw) < protocol.PacketLengthMin {
+		// Discard packets that do not meet the minimum length.
+		return
+	}
+
+	// send the packet to the queue of the worker that processes the packets of the sender.
+	network.networkGroup.workerQueue(network.networkGroup.rawPacketsIncoming, sender) <- networkWire{network: network, sender: sender, raw: raw, receiverKeyPair: network.backend.peerKeyPair, unicast: true}
 }
 
 // packetWorker handles the incoming packets of its queue.
@@ -366,7 +378,10 @@ func (network *Network) Terminate() {
 		return
 	}
 
-	if !network.address.IP.IsLinkLocalUnicast() {
+	if network.proxy != nil {
+		atomic.AddInt64(&network.networkGroup.countListen4, -1)
+		atomic.AddInt64(&network.networkGroup.countListen6, -1)
+	} else if !network.address.IP.IsLinkLocalUnicast() {
 		if IsIPv4(network.address.IP) {
 			atomic.AddInt64(&network.networkGroup.countListen4, -1)
 		} else {
@@ -377,13 +392,23 @@ func (network *Network) Terminate() {
 	// set the termination signal
 	network.isTerminated = true
 	close(network.terminateSignal) // safety guaranteed via lock
-	network.socket.Close()         // Will stop the listener from blocking on network.socket.ReadFromUDP
+
+	if network.proxy != nil {
+		network.proxy.association.Load().close() // Will stop the listener from blocking on the receive
+	} else {
+		network.socket.Close() // Will stop the listener from blocking on network.socket.ReadFromUDP
+	}
 
 	network.networkGroup.ipListen.Remove(network.address)
 }
 
 // SelfReportedPorts returns the internal and external ports as self-reported by the peer to others.
 func (network *Network) SelfReportedPorts() (portI, portE uint16) {
+	// Proxy: The internal port is the local port of the socket to the proxy. The address that other peers see is the one of the proxy, where no port is forwarded.
+	if network.proxy != nil {
+		return network.proxy.association.Load().port, 0
+	}
+
 	// The internal port is set to where the network listens on.
 	// Datacenter: This should usually be the same as the outgoing port.
 	// NAT: The internal port will be different than the outgoing one.

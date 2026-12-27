@@ -41,6 +41,7 @@ The name of the config file is passed to the function `LoadConfig`. If it does n
 
 * `PrivateKey` The users Private Key hex encoded. The users public key is derived from it.
 * `Listen` defines IP:Port combinations to listen on. If not specified, it will listen on all IPs. You can specify an IP but port 0 for auto port selection. IPv6 addresses must be in the format "[IPv6]:Port".
+* `Proxy` is the URL of a SOCKS5 proxy. If set, all packets are sent and received through the proxy, see [Proxy](#proxy).
 
 While a client runs, it holds a lock on the file `[config file].lock`, which it creates next to the config file. A second process that is started with the same config file does not start: `Init` returns the status `ExitErrorLocked`.
 
@@ -159,6 +160,16 @@ Unless specified in the config via `Listen`, it will listen on all network adapt
 
 * Traffic between link-local unicast IPs and non link-local IPs is not allowed.
 * UPnP is supported on IPv4 only for now.
+
+### Proxy
+
+With the setting `Proxy`, a client sends and receives all packets through a SOCKS5 proxy. Other peers see the IP address of the proxy in place of the IP address of the client. The value is a URL in the form `socks5://[user:password@]host:port`, where `host` is an IP address or a host name. A host name is resolved by the operating system, not through the proxy, at start and each time the client connects to the proxy again. The proxy must support UDP: the UDP ASSOCIATE command of [RFC 1928](https://www.rfc-editor.org/rfc/rfc1928).
+
+* The proxy is the only path. The UDP socket to the proxy is the only socket that the client opens for packets. Local peer discovery, UPnP and the check for network adapter changes are switched off, and the settings `Listen`, `EnableUPnP` and `PortForward` are without effect.
+* At start, `Init` returns the status `ExitErrorProxy` if the proxy is unreachable, rejects the username and password, or refuses the UDP ASSOCIATE request. A value that is not such a URL returns `ExitErrorConfigParse`.
+* If the connection to the proxy ends while the client runs, sending fails and the client is offline. It connects to the proxy again every 10 seconds (`proxyRetry`). With the new connection it contacts the root peers that are not in the peer list and starts a routing table refresh.
+* To other peers, the client is a peer behind a NAT. It reports the features IPv4_LISTEN and IPv6_LISTEN, the local port of its socket to the proxy as internal port, and no external port.
+* The proxy sees the IP address of the client and the addresses of the peers that the client exchanges packets with. Between the client and the proxy, these addresses and the username and password are sent in clear text, as SOCKS5 defines it. The packets themselves are encrypted as on a direct path.
 
 ## Contributing
 

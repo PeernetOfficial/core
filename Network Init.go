@@ -11,6 +11,7 @@ package core
 
 import (
 	"errors"
+	"fmt"
 	"math/rand"
 	"net"
 	"strconv"
@@ -31,8 +32,20 @@ type networkWire struct {
 }
 
 // initNetwork sets up the network configuration and starts listening.
-func (backend *Backend) initNetwork() {
+// If a proxy is set, the association with the proxy is the only network. Without it the client does not start: the status then is of type ExitX and not ExitSuccess.
+func (backend *Backend) initNetwork() (status int, err error) {
 	rand.Seed(time.Now().UnixNano()) // we are not using "crypto/rand" for speed tradeoff
+
+	var settings *proxySettings
+	var association *proxyAssociation
+
+	if backend.Config.Proxy != "" {
+		if settings, err = parseProxyURL(backend.Config.Proxy); err != nil {
+			return ExitErrorConfigParse, err
+		} else if association, err = proxyAssociate(settings, proxyTimeout); err != nil {
+			return ExitErrorProxy, fmt.Errorf("proxy %s: %w", settings.address, err)
+		}
+	}
 
 	// start listen workers
 	if backend.Config.ListenWorkers <= 0 {
@@ -42,6 +55,11 @@ func (backend *Backend) initNetwork() {
 		backend.Config.ListenWorkersLite = 2
 	}
 	backend.networks.startWorkers(backend.Config.ListenWorkers, backend.Config.ListenWorkersLite)
+
+	if association != nil {
+		backend.networks.proxyStart(settings, association)
+		return ExitSuccess, nil
+	}
 
 	// check if user specified where to listen
 	if len(backend.Config.Listen) > 0 {
@@ -63,7 +81,7 @@ func (backend *Backend) initNetwork() {
 			}
 		}
 
-		return
+		return ExitSuccess, nil
 	}
 
 	// Listen on all IPv4 and IPv6 addresses
@@ -81,7 +99,7 @@ func (backend *Backend) initNetwork() {
 	interfaceList, err := net.Interfaces()
 	if err != nil {
 		backend.LogError("initNetwork", "enumerating network adapters failed: %s\n", err.Error())
-		return
+		return ExitSuccess, nil
 	}
 
 	for _, iface := range interfaceList {
@@ -95,6 +113,8 @@ func (backend *Backend) initNetwork() {
 
 		backend.networks.InterfaceStart(iface, addresses)
 	}
+
+	return ExitSuccess, nil
 }
 
 // InterfaceStart will start the listeners on all the IP addresses for the network

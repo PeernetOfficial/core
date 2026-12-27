@@ -71,7 +71,9 @@ func Init(UserAgent string, ConfigFilename string, Filters *Filters, ConfigOut i
 	backend.initSeedList()
 	initMulticastIPv6()
 	initBroadcastIPv4()
-	backend.initNetwork()
+	if status, err = backend.initNetwork(); status != ExitSuccess {
+		return nil, status, err
+	}
 
 	if backend.SearchIndex, err = search.InitSearchIndexStore(backend.Config.SearchIndex); err != nil {
 		backend.LogError("Init", "search index '%s' init: %s", backend.Config.SearchIndex, err.Error())
@@ -95,12 +97,16 @@ func (backend *Backend) Connect() {
 		backend.autoSwarmJoin()
 	}()
 	go backend.bootstrap()
-	go backend.networks.autoMulticastBroadcast()
 	go backend.autoPingAll()
-	go backend.networks.networkChangeMonitor()
-	go backend.networks.startUPnP()
 	go backend.autoBucketRefresh()
 	go backend.autoListingsRemoveExpired()
+
+	// Local Discovery, UPnP and the monitor for changes of the network adapters work on the sockets of the network adapters. With a proxy the only socket is the one to the proxy.
+	if backend.Config.Proxy == "" {
+		go backend.networks.autoMulticastBroadcast()
+		go backend.networks.networkChangeMonitor()
+		go backend.networks.startUPnP()
+	}
 }
 
 // The Backend represents an instance of a Peernet client to be used by a frontend.
