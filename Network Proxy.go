@@ -17,8 +17,15 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+// proxyTimeout is the time for connecting to the proxy and for the handshake.
+const proxyTimeout = 10 * time.Second
+
+// proxyRetry is the time between two attempts to connect to the proxy after the association ended.
+var proxyRetry = 10 * time.Second
 
 // Values of the SOCKS5 protocol (RFC 1928, RFC 1929).
 const (
@@ -82,6 +89,7 @@ func parseProxyURL(text string) (settings *proxySettings, err error) {
 type proxyAssociation struct {
 	control   net.Conn      // TCP connection of the handshake. The association ends when it is closed by either side.
 	socket    *net.UDPConn  // UDP socket connected to the relay address of the proxy. Datagrams from any other address are discarded by the operating system.
+	port      uint16        // Local port of the UDP socket.
 	ended     chan struct{} // Closed when the association ended. Sending and receiving fail from then on.
 	closeOnce sync.Once
 }
@@ -110,7 +118,7 @@ func proxyAssociate(settings *proxySettings, timeout time.Duration) (association
 		return nil, err
 	}
 
-	association = &proxyAssociation{control: control, socket: socket, ended: make(chan struct{})}
+	association = &proxyAssociation{control: control, socket: socket, port: uint16(socket.LocalAddr().(*net.UDPAddr).Port), ended: make(chan struct{})}
 
 	// The proxy sends no data on the TCP connection after the handshake. The read returns when the connection is closed or broken, which ends the association.
 	go func() {
@@ -267,4 +275,104 @@ func (association *proxyAssociation) close() {
 		association.socket.Close()
 		close(association.ended)
 	})
+}
+
+// networkProxy is the state of a network that sends and receives all packets through a proxy.
+type networkProxy struct {
+	settings    *proxySettings
+	association atomic.Pointer[proxyAssociation] // Current association. One that ended stays until the next one is established: sending fails in the meantime.
+}
+
+// proxyStart creates the network that sends and receives all packets through the association with the proxy, and starts receiving.
+// It is the only network of the peer and is used for IPv4 and IPv6 addresses.
+func (nets *Networks) proxyStart(settings *proxySettings, association *proxyAssociation) {
+	network := &Network{backend: nets.backend, networkGroup: nets, address: &net.UDPAddr{IP: net.IPv4zero}, terminateSignal: make(chan interface{}), proxy: &networkProxy{settings: settings}}
+	network.proxy.association.Store(association)
+
+	nets.Lock()
+	nets.networks4 = append(nets.networks4, network)
+	nets.networks6 = append(nets.networks6, network)
+	nets.Unlock()
+
+	atomic.AddInt64(&nets.countListen4, 1)
+	atomic.AddInt64(&nets.countListen6, 1)
+
+	nets.backend.LogError("proxyStart", "all packets are sent and received through the proxy %s\n", settings.address)
+
+	go network.proxyListen()
+}
+
+// proxyListen receives the packets that arrive through the proxy. When the association ended, it establishes a new one.
+func (network *Network) proxyListen() {
+	association := network.proxy.association.Load()
+
+	for {
+		// Buffer: Must be created for each packet as it is passed as pointer.
+		buffer := make([]byte, maxPacketSize)
+		raw, sender, err := association.receive(buffer)
+		if err == nil {
+			network.incoming(raw, sender)
+			continue
+		}
+
+		// An error while the association lasts: the next packet is waited for after a short time, which keeps a row of errors from taking the CPU.
+		if !errors.Is(err, net.ErrClosed) {
+			network.backend.LogError("proxyListen", "receiving UDP message: %v\n", err)
+			time.Sleep(time.Millisecond * 50)
+			continue
+		}
+
+		// The socket is closed: the association ended.
+		<-association.ended
+
+		if association = network.proxyReconnect(); association == nil {
+			return
+		}
+	}
+}
+
+// proxyReconnect connects to the proxy again after the association ended: at once, and then every 10 seconds until a new association is established.
+// No signal tells when the proxy is reachable again. It returns nil if the network is terminated.
+func (network *Network) proxyReconnect() (association *proxyAssociation) {
+	select {
+	case <-network.terminateSignal:
+		return nil
+	default:
+	}
+
+	network.backend.LogError("proxyReconnect", "the association with the proxy %s ended. No packet is sent or received until it is established again.\n", network.proxy.settings.address)
+
+	ticker := time.NewTicker(proxyRetry)
+	defer ticker.Stop()
+
+	for {
+		var err error
+		if association, err = proxyAssociate(network.proxy.settings, proxyTimeout); err == nil {
+			network.proxy.association.Store(association)
+
+			// Terminate closes the association that is stored when it sets the signal. One that is stored after that is closed here.
+			select {
+			case <-network.terminateSignal:
+				association.close()
+				return nil
+			default:
+			}
+
+			network.backend.LogError("proxyReconnect", "association with the proxy %s established\n", network.proxy.settings.address)
+
+			// The proxy sends from another port than before. As after a change of the network adapters, the root peers that are not in the peer list are contacted and a routing table refresh is started.
+			go network.backend.contactRootPeers()
+			go network.backend.refreshBuckets()
+
+			return association
+		}
+
+		network.backend.LogError("proxyReconnect", "proxy %s: %v\n", network.proxy.settings.address, err)
+
+		select {
+		case <-ticker.C:
+		case <-network.terminateSignal:
+			return nil
+		}
+	}
 }

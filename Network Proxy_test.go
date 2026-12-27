@@ -8,14 +8,21 @@ package core
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"io"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/PeernetOfficial/core/dht"
+	"github.com/PeernetOfficial/core/protocol"
+	"github.com/PeernetOfficial/core/warehouse"
 )
 
 // testProxyWait is the time a test waits for a datagram or an event that must arrive.
@@ -24,14 +31,18 @@ const testProxyWait = 5 * time.Second
 // testProxy is a SOCKS5 proxy for tests. It serves UDP associations on the loopback addresses.
 type testProxy struct {
 	listen      string // Address to listen on.
+	host        string // If set, the proxy URL names the proxy by this host name in place of the IP address that it listens on.
 	username    string // If set, the proxy requires this username and password.
 	password    string
 	version     byte // Protocol version in the reply to the authentication methods.
 	versionUDP  byte // Protocol version in the reply to the UDP ASSOCIATE request.
-	refuse      byte // Reply code to the UDP ASSOCIATE request. 0 accepts the request.
+	refuse      byte // Reply code to the UDP ASSOCIATE request. 0 accepts the request. It may be changed while the proxy runs, with the proxy locked.
 	unspecified bool // The reply names the relay address as all zeros.
 	domain      bool // The reply names the relay address as a domain name.
 	silent      bool // The proxy accepts the connection and sends nothing.
+
+	// delay is the time that the proxy waits before it reads what the client sent.
+	delay time.Duration
 
 	listener net.Listener
 	wait     sync.WaitGroup
@@ -39,6 +50,7 @@ type testProxy struct {
 
 	sync.Mutex
 	controls    []net.Conn        // TCP connections of the clients.
+	connected   []time.Time       // Time at which each client connected.
 	relays      []*testProxyRelay // Relays of the associations, in the order they were requested.
 	gotMethods  []byte            // Authentication methods offered by the last client.
 	gotUsername string            // Username and password sent by the last client.
@@ -81,6 +93,7 @@ func newTestProxy(t *testing.T, configure func(proxy *testProxy)) (proxy *testPr
 
 			proxy.Lock()
 			proxy.controls = append(proxy.controls, control)
+			proxy.connected = append(proxy.connected, time.Now())
 			proxy.Unlock()
 
 			proxy.wait.Add(1)
@@ -108,6 +121,10 @@ func newTestProxy(t *testing.T, configure func(proxy *testProxy)) (proxy *testPr
 // url returns the proxy URL for a client, with the username and password that the proxy requires.
 func (proxy *testProxy) url() string {
 	address := url.URL{Scheme: "socks5", Host: proxy.listener.Addr().String()}
+	if proxy.host != "" {
+		_, port, _ := net.SplitHostPort(address.Host)
+		address.Host = net.JoinHostPort(proxy.host, port)
+	}
 	if proxy.username != "" {
 		address.User = url.UserPassword(proxy.username, proxy.password)
 	}
@@ -156,6 +173,8 @@ func (proxy *testProxy) serve(control net.Conn) {
 		io.Copy(io.Discard, control)
 		return
 	}
+
+	time.Sleep(proxy.delay)
 
 	header := make([]byte, 2)
 	if _, err := io.ReadFull(control, header); err != nil {
@@ -221,10 +240,11 @@ func (proxy *testProxy) serve(control net.Conn) {
 
 	proxy.Lock()
 	proxy.gotRequest = append(request, address...)
+	refuse := proxy.refuse
 	proxy.Unlock()
 
-	if proxy.refuse != 0 {
-		control.Write([]byte{proxy.versionUDP, proxy.refuse, 0, proxyAddressIPv4, 0, 0, 0, 0, 0, 0})
+	if refuse != 0 {
+		control.Write([]byte{proxy.versionUDP, refuse, 0, proxyAddressIPv4, 0, 0, 0, 0, 0, 0})
 		return
 	} else if proxy.domain {
 		control.Write(append([]byte{proxy.versionUDP, 0, 0, proxyAddressDomain, 9}, "localhost\x00\x00"...))
@@ -504,6 +524,7 @@ func TestProxyAssociate(t *testing.T) {
 		{"remote IPv6 address", nil, net.IPv6loopback, []byte{proxyMethodNone}, requestIPv4},
 		{"proxy via IPv6", func(proxy *testProxy) { proxy.listen = "[::1]:0" }, net.IPv4(127, 0, 0, 1), []byte{proxyMethodNone}, requestIPv6},
 		{"proxy via IPv6, relay address of all zeros", func(proxy *testProxy) { proxy.listen, proxy.unspecified = "[::1]:0", true }, net.IPv6loopback, []byte{proxyMethodNone}, requestIPv6},
+		{"proxy by host name", func(proxy *testProxy) { proxy.host = "localhost" }, net.IPv4(127, 0, 0, 1), []byte{proxyMethodNone}, requestIPv4},
 	}
 
 	for _, test := range tests {
@@ -868,5 +889,452 @@ func TestProxyReceiveHeader(t *testing.T) {
 	association.socket.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
 	if data, sender, err := association.receive(buffer); err == nil {
 		t.Errorf("the client received a further datagram: %q from %s", data, sender)
+	}
+}
+
+// testBackendProxy returns a backend whose network is initialized with the proxy URL as the Proxy setting, and the status and the error of the initialization.
+// The settings Listen, EnableUPnP and PortForward are set as well. The backend processes packets until the test ends.
+func testBackendProxy(t *testing.T, proxyURL string) (backend *Backend, status int, err error) {
+	backend, direct := testBackendLoopback(t)
+	direct.socket.Close()
+	backend.networks.networks4 = nil
+	backend.networks.ipListen = NewIPList()
+	backend.UserBlockchain = testBlockchain(t, backend.peerPrivateKey, 0)
+	backend.userAgent = "test/1.0"
+	backend.Config.Proxy, backend.Config.Listen, backend.Config.EnableUPnP, backend.Config.PortForward = proxyURL, []string{"127.0.0.1:0"}, true, 4000
+
+	status, err = backend.initNetwork()
+
+	t.Cleanup(func() {
+		for _, network := range backend.GetNetworks(4) {
+			network.Terminate()
+		}
+	})
+
+	return backend, status, err
+}
+
+// testProxyRead waits for a datagram on the socket. It returns nil if none arrives within the time.
+func testProxyRead(socket *net.UDPConn, wait time.Duration) (raw []byte, sender *net.UDPAddr) {
+	buffer := make([]byte, maxPacketSize)
+	socket.SetReadDeadline(time.Now().Add(wait))
+	length, sender, err := socket.ReadFromUDP(buffer)
+	if err != nil {
+		return nil, nil
+	}
+
+	return buffer[:length], sender
+}
+
+// testProxyExpectPacket expects a packet of the backend with the command to arrive on the socket of a peer, sent from the port of the proxy.
+func testProxyExpectPacket(t *testing.T, name string, backend *Backend, socket *net.UDPConn, privateKey ed25519.PrivateKey, command uint8, relay *testProxyRelay) (message *protocol.MessageRaw, sender *net.UDPAddr) {
+	t.Helper()
+
+	raw, sender := testProxyRead(socket, testProxyWait)
+	if raw == nil {
+		t.Fatalf("%s: no packet arrived", name)
+	}
+	if proxyPort := relay.remote4.LocalAddr().(*net.UDPAddr).Port; sender.Port != proxyPort {
+		t.Errorf("%s: the packet arrived from port %d, expected port %d of the proxy", name, sender.Port, proxyPort)
+	}
+
+	packet, senderPublicKey, err := protocol.PacketDecrypt(raw, testKeyPair(t, privateKey), nil)
+	if err != nil || !senderPublicKey.Equal(backend.peerPublicKey) {
+		t.Fatalf("%s: the packet is not one of the backend: %v", name, err)
+	} else if packet.Command != command {
+		t.Fatalf("%s: packet with the command %d, expected %d", name, packet.Command, command)
+	}
+
+	return &protocol.MessageRaw{SenderPublicKey: senderPublicKey, PacketRaw: *packet}, sender
+}
+
+// testProxyRetry sets the time between two attempts to connect to the proxy for the duration of the test.
+func testProxyRetry(t *testing.T, retry time.Duration) {
+	previous := proxyRetry
+	proxyRetry = retry
+	t.Cleanup(func() { proxyRetry = previous })
+}
+
+// TestProxyNetwork starts a backend with a proxy. Its only network is the one over the proxy: no socket on a network adapter, the features IPv4_LISTEN and IPv6_LISTEN.
+// An Announcement to a peer arrives from the address of the proxy and reports the local port of the socket to the proxy as internal port and no external port.
+// An Announcement of the peer, sent to the address of the proxy, registers the peer with its own address, and the Response arrives from the address of the proxy.
+func TestProxyNetwork(t *testing.T) {
+	testRootPeers(t)
+	proxy := newTestProxy(t, func(proxy *testProxy) { proxy.username, proxy.password = "user", "secret" })
+
+	backend, status, err := testBackendProxy(t, proxy.url())
+	if status != ExitSuccess || err != nil {
+		t.Fatalf("status %d and error %v, expected the status %d", status, err, ExitSuccess)
+	}
+	relay := proxy.relay(t, 0)
+
+	networks4, networks6 := backend.GetNetworks(4), backend.GetNetworks(6)
+	if len(networks4) != 1 || len(networks6) != 1 || networks4[0] != networks6[0] {
+		t.Fatalf("%d networks for IPv4 and %d for IPv6, expected the same one network for both", len(networks4), len(networks6))
+	}
+	network := networks4[0]
+	association := network.proxy.association.Load()
+
+	if network.socket != nil || network.broadcastSocket != nil || network.multicastSocket != nil || len(backend.networks.ipListen.ipListen) != 0 {
+		t.Errorf("the network over the proxy has a socket on a network adapter")
+	}
+
+	features := byte(1<<protocol.FeatureIPv4Listen | 1<<protocol.FeatureIPv6Listen)
+	if backend.FeatureSupport() != features {
+		t.Errorf("features %08b, expected %08b", backend.FeatureSupport(), features)
+	}
+
+	// 1. The backend contacts a peer.
+	peerPublicKey, peerPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
+	socket, address := testSocket(t)
+
+	backend.contactArbitraryPeer(peerPublicKey, &peerAddress{IP: address.IP, Port: uint16(address.Port)}, nil, true)
+
+	message, proxyAddress := testProxyExpectPacket(t, "Announcement", backend, socket, peerPrivateKey, protocol.CommandAnnouncement, relay)
+	if announce, err := protocol.DecodeAnnouncement(message); err != nil {
+		t.Fatalf("Announcement: %v", err)
+	} else if association.port == 0 || announce.PortInternal != association.port || announce.PortExternal != 0 || announce.Features != features {
+		t.Errorf("Announcement: internal port %d, external port %d, features %08b. Expected the port %d of the socket to the proxy, no external port and the features %08b.", announce.PortInternal, announce.PortExternal, announce.Features, association.port, features)
+	}
+
+	// 2. The peer sends an Announcement to the address of the proxy.
+	announcement := protocol.EncodeAnnouncement(true, &protocol.Requests{FindSelf: 5}, 1<<protocol.FeatureIPv4Listen, 0, 0, "test/1.0")[0]
+	if _, err = socket.WriteToUDP(testPacket(t, peerPrivateKey, backend.peerPublicKey, protocol.CommandAnnouncement, announcement), proxyAddress); err != nil {
+		t.Fatal(err)
+	}
+
+	testProxyExpectPacket(t, "Response", backend, socket, peerPrivateKey, protocol.CommandResponse, relay)
+
+	peer := backend.PeerlistLookup(peerPublicKey)
+	if peer == nil {
+		t.Fatalf("the peer is not in the peer list")
+	}
+	if connections := peer.GetConnections(true); len(connections) != 1 || !connections[0].Address.IP.Equal(address.IP) || connections[0].Address.Port != address.Port || connections[0].Network != network {
+		t.Errorf("%d connections to the peer, expected one to its address %s via the network over the proxy", len(connections), address)
+	}
+
+	if raw, sender := testProxyRead(socket, 100*time.Millisecond); raw != nil {
+		t.Errorf("a further packet arrived, from %s", sender)
+	}
+}
+
+// TestProxyStartErrors starts a backend with a Proxy setting that is not the URL of a SOCKS5 proxy, and with a proxy that is unreachable, refuses the UDP ASSOCIATE request or rejects the password.
+// The initialization returns the status for it and an error that names the proxy by host and port. The backend has no network, and an Announcement to a peer does not arrive.
+func TestProxyStartErrors(t *testing.T) {
+	testRootPeers(t)
+
+	// A port that was just closed stands in for a proxy that is unreachable.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	unreachable := listener.Addr().String()
+	listener.Close()
+
+	tests := []struct {
+		name      string
+		configure func(proxy *testProxy) // nil for no proxy
+		url       string                 // The text ADDRESS stands for host and port of the proxy.
+		status    int
+		expected  string // Error text. If it ends with a colon it is the start of the text.
+	}{
+		{"scheme http", nil, "http://user:secret@" + unreachable, ExitErrorConfigParse, "proxy URL must start with socks5://"},
+		{"no port", nil, "socks5://user:secret@127.0.0.1", ExitErrorConfigParse, "proxy URL without valid port"},
+		{"unreachable", nil, "socks5://user:secret@" + unreachable, ExitErrorProxy, "proxy " + unreachable + ":"},
+		{"command not supported", func(proxy *testProxy) { proxy.refuse = 7 }, "socks5://ADDRESS", ExitErrorProxy, "proxy ADDRESS: proxy refused the UDP association: command not supported"},
+		{"wrong password", func(proxy *testProxy) { proxy.username, proxy.password = "user", "other" }, "socks5://user:secret@ADDRESS", ExitErrorProxy, "proxy ADDRESS: proxy rejected username and password"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if test.configure != nil {
+				proxy := newTestProxy(t, test.configure)
+				test.url = strings.ReplaceAll(test.url, "ADDRESS", proxy.listener.Addr().String())
+				test.expected = strings.ReplaceAll(test.expected, "ADDRESS", proxy.listener.Addr().String())
+			}
+
+			backend, status, err := testBackendProxy(t, test.url)
+
+			if status != test.status || err == nil {
+				t.Fatalf("status %d and error %v, expected the status %d and an error", status, err, test.status)
+			} else if err.Error() != test.expected && !(strings.HasSuffix(test.expected, ":") && strings.HasPrefix(err.Error(), test.expected)) {
+				t.Errorf("error %q, expected %q", err, test.expected)
+			} else if strings.Contains(err.Error(), "secret") {
+				t.Errorf("the error contains the password: %v", err)
+			}
+
+			if len(backend.GetNetworks(4)) != 0 || len(backend.GetNetworks(6)) != 0 || backend.FeatureSupport() != 0 {
+				t.Errorf("the backend has a network: %d for IPv4, %d for IPv6, features %08b", len(backend.GetNetworks(4)), len(backend.GetNetworks(6)), backend.FeatureSupport())
+			}
+
+			peerPublicKey, _, _ := ed25519.GenerateKey(rand.Reader)
+			socket, address := testSocket(t)
+			backend.contactArbitraryPeer(peerPublicKey, &peerAddress{IP: address.IP, Port: uint16(address.Port)}, nil, true)
+
+			if raw, sender := testProxyRead(socket, 100*time.Millisecond); raw != nil {
+				t.Errorf("a packet arrived at the peer, from %s", sender)
+			}
+		})
+	}
+}
+
+// TestProxyFileTransfer lets a backend with a proxy read a file from a peer. All packets of the backend arrive at the peer from the address of the proxy.
+func TestProxyFileTransfer(t *testing.T) {
+	testRootPeers(t)
+	proxy := newTestProxy(t, nil)
+
+	backendA, status, err := testBackendProxy(t, proxy.url())
+	if status != ExitSuccess || err != nil {
+		t.Fatalf("status %d and error %v, expected the status %d", status, err, ExitSuccess)
+	}
+	relay := proxy.relay(t, 0)
+
+	backendB, networkB := testBackendLive(t, 0)
+	if backendB.UserWarehouse, err = warehouse.Init(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+
+	file := make([]byte, 300000)
+	rand.Read(file)
+	hash, _, err := backendB.UserWarehouse.CreateFile(bytes.NewReader(file))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	peerB, _ := backendA.PeerlistAdd(backendB.peerPublicKey, &Connection{backend: backendA, Network: backendA.GetNetworks(4)[0], Address: networkB.address, PortInternal: uint16(networkB.address.Port)})
+
+	testWait(t, "file transfer", 10*time.Second, func() {
+		reader, fileSize, transferSize, _, err := peerB.FileTransferRequest(hash, 0, uint64(len(file)))
+		if err != nil {
+			t.Errorf("request: %v", err)
+			return
+		}
+		defer reader.Close()
+
+		if data, err := io.ReadAll(reader); err != nil || !bytes.Equal(data, file) || fileSize != uint64(len(file)) || transferSize != uint64(len(file)) {
+			t.Errorf("%d bytes read with the error %v, file size %d, transfer size %d. Expected the %d bytes of the file.", len(data), err, fileSize, transferSize, len(file))
+		}
+	})
+
+	peerA := backendB.PeerlistLookup(backendA.peerPublicKey)
+	if peerA == nil {
+		t.Fatalf("the backend is not in the peer list of the peer")
+	}
+
+	connections := append(peerA.GetConnections(true), peerA.GetConnections(false)...)
+	if proxyPort := relay.remote4.LocalAddr().(*net.UDPAddr).Port; len(connections) != 1 || connections[0].Address.Port != proxyPort {
+		t.Errorf("the peer has %d connections to the backend, expected one to port %d of the proxy", len(connections), proxyPort)
+	}
+}
+
+// TestProxyReconnect stops the proxy of a backend. From then on sending fails and no packet arrives at a peer. The backend connects to the proxy every proxyRetry:
+// a proxy at the same address first refuses the association, then accepts it. With the new association the backend contacts the root peer and starts a routing table refresh.
+func TestProxyReconnect(t *testing.T) {
+	testRootPeers(t)
+	testProxyRetry(t, 200*time.Millisecond)
+
+	proxy := newTestProxy(t, nil)
+	proxyAddress := proxy.listener.Addr().String()
+
+	backend, status, err := testBackendProxy(t, proxy.url())
+	if status != ExitSuccess || err != nil {
+		t.Fatalf("status %d and error %v, expected the status %d", status, err, ExitSuccess)
+	}
+	network := backend.GetNetworks(4)[0]
+	first := network.proxy.association.Load()
+
+	// A peer in the routing table: a routing table refresh sends a request to it.
+	testPeerSocket(t, backend, network)
+	lookups := make(chan []byte, 100)
+	backend.nodesDHT.SendRequest = func(request *dht.InformationRequest) {
+		lookups <- request.Key
+		for range request.Nodes {
+			request.Done()
+		}
+	}
+
+	// A socket stands in for a root peer.
+	rootPublicKey, rootPrivateKey, _ := ed25519.GenerateKey(rand.Reader)
+	socket, rootAddress := testSocket(t)
+	rootPeers[publicKey2Array(rootPublicKey)] = &rootPeer{publicKey: rootPublicKey, addresses: []*net.UDPAddr{rootAddress}, backend: backend}
+
+	// expectOffline checks that sending fails, that a contact to the root peer does not arrive and that the association is the first one.
+	expectOffline := func(name string) {
+		t.Helper()
+
+		if err := network.send(rootAddress.IP, rootAddress.Port, []byte("data")); err == nil {
+			t.Errorf("%s: sending returned no error", name)
+		}
+
+		backend.contactRootPeers()
+
+		if raw, sender := testProxyRead(socket, 300*time.Millisecond); raw != nil {
+			t.Errorf("%s: a packet arrived at the root peer, from %s", name, sender)
+		}
+		if network.proxy.association.Load() != first {
+			t.Errorf("%s: the backend has a new association", name)
+		}
+		if len(lookups) != 0 {
+			t.Errorf("%s: a routing table refresh was started", name)
+		}
+	}
+
+	// 1. The first association.
+	backend.contactRootPeers()
+	testProxyExpectPacket(t, "first association", backend, socket, rootPrivateKey, protocol.CommandAnnouncement, proxy.relay(t, 0))
+
+	// 2. The proxy stops.
+	proxy.close()
+
+	select {
+	case <-first.ended:
+	case <-time.After(testProxyWait):
+		t.Fatalf("the association did not end")
+	}
+
+	expectOffline("proxy stopped")
+
+	// 3. A proxy at the same address refuses the association.
+	second := newTestProxy(t, func(proxy *testProxy) { proxy.listen, proxy.refuse = proxyAddress, 1 })
+
+	var connected []time.Time
+	for deadline := time.Now().Add(testProxyWait); len(connected) < 4; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the backend connected to the proxy %d times, expected 4 times", len(connected))
+		}
+
+		second.Lock()
+		connected = slices.Clone(second.connected)
+		second.Unlock()
+	}
+
+	if elapsed := connected[3].Sub(connected[0]); elapsed < 2*proxyRetry {
+		t.Errorf("the backend connected to the proxy 4 times in %s, expected one attempt every %s", elapsed, proxyRetry)
+	}
+
+	expectOffline("proxy refuses")
+
+	// 4. The proxy accepts the association.
+	second.Lock()
+	second.refuse = 0
+	second.Unlock()
+
+	testProxyExpectPacket(t, "second association", backend, socket, rootPrivateKey, protocol.CommandAnnouncement, second.relay(t, 0))
+
+	if association := network.proxy.association.Load(); association == first {
+		t.Errorf("the backend has no new association")
+	} else if port, _ := network.SelfReportedPorts(); port != association.port || port == 0 {
+		t.Errorf("the backend reports the internal port %d, expected the port %d of the socket of the new association", port, association.port)
+	}
+
+	select {
+	case key := <-lookups:
+		if !bytes.Equal(key, backend.peerPublicKey) {
+			t.Errorf("the routing table refresh started with a lookup for another key than the own Peer ID")
+		}
+	case <-time.After(testProxyWait):
+		t.Errorf("no routing table refresh was started")
+	}
+}
+
+// TestProxyTerminate terminates the network over the proxy: while the association lasts, while the backend waits for the next attempt to connect to a proxy that stopped,
+// and while such an attempt is in progress. The association ends, the features IPv4_LISTEN and IPv6_LISTEN are not set any more, and the backend does not connect to the proxy again.
+// An association that the attempt in progress establishes is ended.
+func TestProxyTerminate(t *testing.T) {
+	testRootPeers(t)
+	testProxyRetry(t, 100*time.Millisecond)
+
+	for _, name := range []string{"association lasts", "proxy stopped", "attempt in progress"} {
+		t.Run(name, func(t *testing.T) {
+			proxy := newTestProxy(t, nil)
+			proxyAddress := proxy.listener.Addr().String()
+
+			backend, status, err := testBackendProxy(t, proxy.url())
+			if status != ExitSuccess || err != nil {
+				t.Fatalf("status %d and error %v, expected the status %d", status, err, ExitSuccess)
+			}
+			network := backend.GetNetworks(4)[0]
+			association := network.proxy.association.Load()
+			relay := proxy.relay(t, 0)
+
+			if name != "association lasts" {
+				proxy.close()
+
+				select {
+				case <-association.ended:
+				case <-time.After(testProxyWait):
+					t.Fatalf("the association did not end")
+				}
+
+				// The backend has started to connect again. The network is terminated between two attempts.
+				time.Sleep(proxyRetry * 3 / 2)
+			}
+
+			// A proxy at the address answers after a time: the network is terminated while the backend waits for the answer.
+			if name == "attempt in progress" {
+				proxy = newTestProxy(t, func(proxy *testProxy) { proxy.listen, proxy.delay = proxyAddress, 5*proxyRetry })
+
+				for deadline := time.Now().Add(testProxyWait); ; time.Sleep(time.Millisecond) {
+					proxy.Lock()
+					connected := len(proxy.connected)
+					proxy.Unlock()
+
+					if connected > 0 {
+						break
+					} else if time.Now().After(deadline) {
+						t.Fatalf("the backend did not connect to the proxy")
+					}
+				}
+			}
+
+			network.Terminate()
+			network.Terminate()
+
+			select {
+			case <-association.ended:
+			default:
+				t.Errorf("the association did not end")
+			}
+			select {
+			case <-relay.ended:
+			case <-time.After(testProxyWait):
+				t.Errorf("the proxy did not see the TCP connection end")
+			}
+
+			if backend.FeatureSupport() != 0 {
+				t.Errorf("features %08b, expected none", backend.FeatureSupport())
+			}
+			if err := network.send(net.IPv4(127, 0, 0, 1), 1, []byte("data")); err == nil {
+				t.Errorf("sending returned no error")
+			}
+
+			// The association of the attempt in progress is ended.
+			if name == "attempt in progress" {
+				select {
+				case <-proxy.relay(t, 0).ended:
+				case <-time.After(testProxyWait):
+					t.Errorf("the association that was established after the network was terminated did not end")
+				}
+
+				association = network.proxy.association.Load()
+			}
+
+			// A proxy at the address is not connected to.
+			if name == "proxy stopped" {
+				proxy = newTestProxy(t, func(proxy *testProxy) { proxy.listen = proxyAddress })
+			}
+			proxy.Lock()
+			connections := len(proxy.connected)
+			proxy.Unlock()
+
+			time.Sleep(4 * proxyRetry)
+
+			proxy.Lock()
+			defer proxy.Unlock()
+
+			if len(proxy.connected) != connections || network.proxy.association.Load() != association {
+				t.Errorf("the backend connected to the proxy after the network was terminated")
+			}
+		})
 	}
 }

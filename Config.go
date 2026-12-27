@@ -54,6 +54,10 @@ type Config struct {
 	// If this setting is invalid, it will prohibit other peers from connecting. If set, it automatically disables UPnP.
 	PortForward uint16 `yaml:"PortForward"`
 
+	// Proxy is the URL of a SOCKS5 proxy in the form "socks5://[user:password@]host:port". If set, all packets are sent and received through the proxy, and other peers see the IP address of the proxy.
+	// Local Discovery and UPnP are then switched off, and the settings Listen, EnableUPnP and PortForward are without effect.
+	Proxy string `yaml:"Proxy"`
+
 	// RelayFile enables forwarding Relay messages with the FILE flag: file transfers between 2 other peers that cannot establish a direct connection.
 	RelayFile bool `yaml:"RelayFile"`
 
