@@ -101,6 +101,7 @@ type PeerInfo struct {
 	targetAddresses       []*peerAddress   // Virtual peer: Addresses to send any replies.
 	traversePeer          *PeerInfo        // Virtual peer: Same field as in connection.
 	relayPeer             *PeerInfo        // Virtual peer: The peer that relays packets to and from this peer. Packets to this peer are sent in Relay messages via it.
+	relayLastPacketIn     time.Time        // Peer of the relayed peer list: Time of the last packet from this peer that arrived through the relay.
 	BlockchainHeight      uint64           // Blockchain height
 	BlockchainVersion     uint64           // Blockchain version
 	blockchainLastRefresh time.Time        // Last refresh of the blockchain info.
@@ -150,6 +151,9 @@ func (backend *Backend) PeerlistAdd(PublicKey ed25519.PublicKey, connections ...
 
 	backend.peerList[publicKeyArray] = peer
 
+	// A packet from the peer arrived directly: the peer leaves the relayed peer list.
+	delete(backend.peerListRelayed, publicKeyArray)
+
 	// add to Kademlia. A peer that is not taken into the routing table is a passive peer.
 	backend.nodesDHT.AddNode(&dht.Node{ID: peer.PublicKey, Info: peer})
 
@@ -197,6 +201,11 @@ func (backend *Backend) PeerlistRemove(peer *PeerInfo) {
 	backend.nodesDHT.RemoveNode(peer.PublicKey)
 
 	delete(backend.peerList, publicKey2Array(peer.PublicKey))
+
+	// The peer is removed as relay from the entries of the relayed peer list.
+	backend.peerlistRelayedKeep(func(relayed *PeerInfo) bool {
+		return !relayed.relayPeer.PublicKey.Equal(peer.PublicKey)
+	})
 }
 
 // PeerlistGet returns the full peer list

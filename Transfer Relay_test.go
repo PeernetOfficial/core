@@ -413,6 +413,14 @@ func TestRelayFindNode(t *testing.T) {
 		t.Error("B is in the peer list of A")
 	}
 
+	// The peer returned is the one of the relayed peer list of A. B has A in its relayed peer list, via the relay.
+	if relays := backendA.PeerlistRelayedLookup(keyB); len(relays) != 1 || relays[0] != peer {
+		t.Errorf("the entry of B in the relayed peer list of A lists %d relays, expected the peer returned", len(relays))
+	}
+	if relays := net.backendB.PeerlistRelayedLookup(backendA.peerPublicKey); len(relays) != 1 || relays[0].Relay() != net.backendB.PeerlistLookup(net.backendR.peerPublicKey) {
+		t.Errorf("the entry of A in the relayed peer list of B lists %d relays, expected the relay", len(relays))
+	}
+
 	// The blockchain of the peer, in the version and up to the height that the peer returned reports.
 	blocks, err := testBlockDownload(t, "blocks of the peer", peer, peer.PublicKey, peer.BlockchainVersion, []protocol.BlockRange{{Offset: 0, Limit: peer.BlockchainHeight}}, 10*time.Second)
 	if err != nil || len(blocks) != 3 {

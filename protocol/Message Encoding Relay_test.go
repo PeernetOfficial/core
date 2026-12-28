@@ -24,7 +24,7 @@ func TestRelayVector(t *testing.T) {
 
 	vectorRelay := fromHex(t, "000102030405060708090a0bee9cd13863e0a5fdb40c6b5e10a5c73b69ed48eec31c0d15efbde390d0a2c1")
 
-	embedded, err := packetEncryptRelay(sender, receiver.PublicKey, nonce, embeddedAdditionalData(relay.PublicKey, CommandRelay), packet)
+	embedded, err := packetEncryptRelay(sender, receiver.PublicKey, nonce, embeddedAdditionalData(relay.PublicKey, CommandRelay), packet, nil)
 	if err != nil {
 		t.Fatal(err)
 	} else if !bytes.Equal(embedded, vectorRelay) {
@@ -51,7 +51,7 @@ func TestRelayPacket(t *testing.T) {
 	for _, payload := range [][]byte{nil, []byte("hello"), bytes.Repeat([]byte{7}, 1000)} {
 		packet := &PacketRaw{Protocol: ProtocolVersion, Command: CommandResponse, Sequence: 0xA1B2C3D4, Payload: payload}
 
-		embedded, err := PacketEncryptRelay(sender, receiver.PublicKey, relay.PublicKey, packet)
+		embedded, err := PacketEncryptRelay(sender, receiver.PublicKey, relay.PublicKey, packet, nil)
 		if err != nil {
 			t.Fatal(err)
 		} else if len(embedded) != PacketLengthMinRelay+len(payload) {
@@ -77,9 +77,26 @@ func TestRelayPacket(t *testing.T) {
 	}
 
 	packet := &PacketRaw{Protocol: ProtocolVersion, Command: CommandAnnouncement, Sequence: 1, Payload: []byte("hello")}
-	embedded, err := PacketEncryptRelay(sender, receiver.PublicKey, relay.PublicKey, packet)
+	embedded, err := PacketEncryptRelay(sender, receiver.PublicKey, relay.PublicKey, packet, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	// An embedded packet that is encrypted with the cache of the packet keys is read by the receiver. The cached key is the one that is used: with another key in the cache it is not readable.
+	keysSender := &PacketKeys{}
+	for n := 0; n < 2; n++ { // the second run uses the cached packet key
+		if cached, err := PacketEncryptRelay(sender, receiver.PublicKey, relay.PublicKey, packet, keysSender); err != nil {
+			t.Fatal(err)
+		} else if _, err := PacketDecryptRelay(cached, receiver, sender.PublicKey, relay.PublicKey, nil); err != nil {
+			t.Fatalf("embedded packet encrypted with the cache: %v", err)
+		}
+	}
+
+	otherKey := bytes.Repeat([]byte{7}, 32)
+	if cached, err := PacketEncryptRelay(sender, receiver.PublicKey, relay.PublicKey, packet, &PacketKeys{publicKey: receiver.PublicKey, send: otherKey, receive: otherKey}); err != nil {
+		t.Fatal(err)
+	} else if _, err := PacketDecryptRelay(cached, receiver, sender.PublicKey, relay.PublicKey, nil); err == nil {
+		t.Error("the cached packet key was not used for the embedded packet")
 	}
 
 	// withoutSender returns a packet without the sender's public key.
@@ -141,7 +158,7 @@ func TestRelayPacket(t *testing.T) {
 	}
 
 	// Any size below the minimum is rejected.
-	minimum, err := PacketEncryptRelay(sender, receiver.PublicKey, relay.PublicKey, &PacketRaw{Protocol: ProtocolVersion, Command: CommandAnnouncement, Sequence: 1})
+	minimum, err := PacketEncryptRelay(sender, receiver.PublicKey, relay.PublicKey, &PacketRaw{Protocol: ProtocolVersion, Command: CommandAnnouncement, Sequence: 1}, nil)
 	if err != nil {
 		t.Fatal(err)
 	} else if len(minimum) != PacketLengthMinRelay || PacketLengthMinRelay != 36 {
@@ -154,17 +171,17 @@ func TestRelayPacket(t *testing.T) {
 	}
 
 	// Two embedded packets with the same content have their own nonce.
-	second, err := PacketEncryptRelay(sender, receiver.PublicKey, relay.PublicKey, packet)
+	second, err := PacketEncryptRelay(sender, receiver.PublicKey, relay.PublicKey, packet, nil)
 	if err != nil {
 		t.Fatal(err)
 	} else if bytes.Equal(embedded[:packetNonceSize], second[:packetNonceSize]) {
 		t.Error("two embedded packets have the same nonce")
 	}
 
-	if _, err := PacketEncryptRelay(nil, receiver.PublicKey, relay.PublicKey, packet); err == nil {
+	if _, err := PacketEncryptRelay(nil, receiver.PublicKey, relay.PublicKey, packet, nil); err == nil {
 		t.Error("packet created without key pair of the sender")
 	}
-	if _, err := PacketEncryptRelay(sender, receiver.PublicKey, make(ed25519.PublicKey, 31), packet); err == nil {
+	if _, err := PacketEncryptRelay(sender, receiver.PublicKey, make(ed25519.PublicKey, 31), packet, nil); err == nil {
 		t.Error("packet created with an invalid relay")
 	}
 }
@@ -176,7 +193,7 @@ func TestRelayLayout(t *testing.T) {
 	relay := generateKeyPair(t)
 	target := generateKeyPair(t)
 
-	embedded, err := PacketEncryptRelay(sender, target.PublicKey, relay.PublicKey, &PacketRaw{Protocol: ProtocolVersion, Command: CommandAnnouncement, Sequence: 7, Payload: []byte("hello")})
+	embedded, err := PacketEncryptRelay(sender, target.PublicKey, relay.PublicKey, &PacketRaw{Protocol: ProtocolVersion, Command: CommandAnnouncement, Sequence: 7, Payload: []byte("hello")}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

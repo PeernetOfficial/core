@@ -34,6 +34,7 @@ func (backend *Backend) autoPingAll() {
 
 // pingAll goes once through all connections of all peers. It invalidates active connections without incoming packets, sends the ping messages that are due
 // to active peers, and removes expired inactive connections. A peer without a connection is removed from the peer list.
+// The relays of the relayed peer list that no packet arrived through in time are removed, see peerlistRelayedExpire.
 func (backend *Backend) pingAll() {
 	thresholdInvalidate := time.Now().Add(-connectionInvalidate * time.Second)
 	thresholdPingOut := time.Now().Add(-pingTime * time.Second)
@@ -83,4 +84,6 @@ func (backend *Backend) pingAll() {
 			backend.PeerlistRemove(peer)
 		}
 	}
+
+	backend.peerlistRelayedExpire()
 }
