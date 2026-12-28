@@ -18,7 +18,7 @@ import (
 )
 
 // Version is the current core library version
-const Version = "Alpha 11/2026-12-10"
+const Version = "Alpha 11/2026-12-28"
 
 // Config defines the minimum required config for a Peernet client.
 type Config struct {
