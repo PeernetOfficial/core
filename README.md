@@ -1,6 +1,6 @@
 # Peernet Core
 
-The core library which is needed for any Peernet client. It provides connectivity to the network and all basic functions. It is developed according to the Peernet protocol specified in the [whitepaper](https://peernet.org/whitepaper). For details about Peernet see [peernet.org](https://peernet.org/).
+The core library which is needed for any Peernet client. It provides connectivity to the network and all basic functions. It is developed according to the Peernet protocol specified in the [whitepaper](whitepaper.md). For details about Peernet see [peernet.org](https://peernet.org/).
 
 ## Use
 
