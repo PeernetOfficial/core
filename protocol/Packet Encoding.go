@@ -369,7 +369,8 @@ func PacketEncryptEmbedded(sender *KeyPair, receiverPublicKey, relayPublicKey ed
 
 // PacketEncryptRelay encrypts a packet to be embedded in a Relay message. It has its own nonce, no sender's public key and no randomized garbage.
 // The additional authenticated data is the Peer ID of the relaying peer, which is the peer the Relay message is sent to, followed by the command number of the Relay message.
-func PacketEncryptRelay(sender *KeyPair, receiverPublicKey, relayPublicKey ed25519.PublicKey, packet *PacketRaw) (raw []byte, err error) {
+// keys is the cache of the packet keys between the sender and the receiver of the embedded packet. It may be nil.
+func PacketEncryptRelay(sender *KeyPair, receiverPublicKey, relayPublicKey ed25519.PublicKey, packet *PacketRaw, keys *PacketKeys) (raw []byte, err error) {
 	if len(relayPublicKey) != ed25519.PublicKeySize {
 		return nil, errors.New("embedded packet: invalid relay peer ID")
 	}
@@ -379,16 +380,16 @@ func PacketEncryptRelay(sender *KeyPair, receiverPublicKey, relayPublicKey ed255
 		return nil, err
 	}
 
-	return packetEncryptRelay(sender, receiverPublicKey, nonce, embeddedAdditionalData(relayPublicKey, CommandRelay), packet)
+	return packetEncryptRelay(sender, receiverPublicKey, nonce, embeddedAdditionalData(relayPublicKey, CommandRelay), packet, keys)
 }
 
 // packetEncryptRelay encrypts and authenticates a packet without the sender's public key and without randomized garbage.
-func packetEncryptRelay(sender *KeyPair, receiverPublicKey ed25519.PublicKey, nonce, additionalData []byte, packet *PacketRaw) (raw []byte, err error) {
+func packetEncryptRelay(sender *KeyPair, receiverPublicKey ed25519.PublicKey, nonce, additionalData []byte, packet *PacketRaw, keys *PacketKeys) (raw []byte, err error) {
 	if sender == nil {
 		return nil, errors.New("invalid sender key pair")
 	}
 
-	key, err := sender.packetKeyCached(nil, receiverPublicKey, true)
+	key, err := sender.packetKeyCached(keys, receiverPublicKey, true)
 	if err != nil {
 		return nil, err
 	}

@@ -23,7 +23,7 @@ import (
 // testRelay returns the decoded Relay message as the peer with the public key relaySender sends it. It names the peer. The FORWARDED flag is not set.
 // The embedded packet is the one of the original sender for the end receiver, embedded for the relay.
 func testRelay(t *testing.T, sender *protocol.KeyPair, receiverEnd, relay, peer, relaySender ed25519.PublicKey, command uint8, sequence uint32, payload []byte) (msg *protocol.MessageRelay) {
-	embedded, err := protocol.PacketEncryptRelay(sender, receiverEnd, relay, &protocol.PacketRaw{Protocol: protocol.ProtocolVersion, Command: command, Sequence: sequence, Payload: payload})
+	embedded, err := protocol.PacketEncryptRelay(sender, receiverEnd, relay, &protocol.PacketRaw{Protocol: protocol.ProtocolVersion, Command: command, Sequence: sequence, Payload: payload}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -10,6 +10,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/PeernetOfficial/core/protocol"
@@ -121,6 +122,7 @@ func (peer *PeerInfo) sendTraverse(packet *protocol.PacketRaw, receiverEnd ed255
 // sendRelay sends a packet to the end receiver in a relay message via the peer, which is the relay. The packet must be an Announcement, a Response, a Get Block, a Transfer or a Swarm message.
 // The embedded packet is encrypted for the end receiver, with the Peer ID of the relay followed by the command number of the Relay message as additional authenticated data.
 // The relay message has the FILE flag if the packet is a Transfer message.
+// If the end receiver is in the relayed peer list via the relay, the packet counts as sent to it and is encrypted with its cached packet keys.
 func (peer *PeerInfo) sendRelay(packet *protocol.PacketRaw, receiverEnd ed25519.PublicKey) (err error) {
 	var flags uint8
 
@@ -134,7 +136,13 @@ func (peer *PeerInfo) sendRelay(packet *protocol.PacketRaw, receiverEnd ed25519.
 
 	packet.Protocol = protocol.ProtocolVersion
 
-	embeddedPacketRaw, err := protocol.PacketEncryptRelay(peer.Backend.peerKeyPair, receiverEnd, peer.PublicKey, packet)
+	var keys *protocol.PacketKeys
+	if receiver := peer.Backend.peerlistRelayedVia(receiverEnd, peer); receiver != nil {
+		atomic.AddUint64(&receiver.StatsPacketSent, 1)
+		keys = &receiver.packetKeys
+	}
+
+	embeddedPacketRaw, err := protocol.PacketEncryptRelay(peer.Backend.peerKeyPair, receiverEnd, peer.PublicKey, packet, keys)
 	if err != nil {
 		return err
 	}

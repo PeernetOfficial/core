@@ -140,6 +140,12 @@ type Backend struct {
 	peerList      map[[ed25519.PublicKeySize]byte]*PeerInfo
 	peerlistMutex sync.RWMutex
 
+	// peerListRelayed is the relayed peer list: the peers that are reached via a relay, see Peer List Relayed.go. peerlistMutex is the lock of both lists.
+	peerListRelayed map[[ed25519.PublicKeySize]byte][]*PeerInfo
+
+	// peerListRelayedCount is the count of relays over all entries of the relayed peer list.
+	peerListRelayedCount int
+
 	// peerMonitor is a list of channels receiving information about new peers
 	peerMonitor []chan<- *PeerInfo
 

@@ -86,6 +86,21 @@ A peer is active while it is in the routing table or while a transfer with it is
 
 Above limits are constants and can be adjusted in the code via `pingTime`, `connectionInvalidate`, and `connectionRemove`.
 
+### Relayed peer list
+
+The peers that are reached via a relay are kept in a second list, the relayed peer list. The peer list holds the peers with a direct connection: the routing table, the ping, the peers reported in a Response, and the forwarding of Traverse and Relay messages work from it. A peer is in one of the two lists.
+
+A peer enters the relayed peer list with the first packet from it that arrives in a Relay message and is decrypted with the packet key of that peer. A packet is a message or a lite packet of a transfer. The entry of a peer lists every relay that a packet from the peer arrived through, each with the time of the last packet through it. A packet is processed for the peer as it is reached via the relay of that packet: the answer is sent through that relay, a transfer stays on the relay that it was requested through, and the packet keys of the peer are cached. The User Agent, the feature bit array, the version and the height of the blockchain and the counts of messages are kept per relay, as they arrived through it. A packet from a peer of the peer list that arrives in a Relay message is processed without an entry.
+
+* A relay is removed from an entry if no packet from the peer arrived through it for 142 seconds (`relayedRemove`), the time after which a silent peer leaves the peer list.
+* A relay is removed from every entry when it leaves the peer list.
+* An entry is removed with its last relay.
+* An entry is removed when a packet from the peer arrives directly: the peer enters the peer list.
+
+The list has a highest count of 1,000 relays over all entries (`relayedMax`). A full list takes no new relay: a packet from a peer that is not in the list, and one through a relay that the entry of its peer does not list, is then processed without an entry.
+
+`PeerlistRelayedGet` returns the list and `PeerlistRelayedLookup` the entry of a peer: the peer as it is reached via each of its relays, the relay of the last packet first, with `Relay` and `RelayLastPacketIn`. The list records, and has no part in how a message is sent: the first Announcement to a reported peer is sent directly and in a Traverse message, and in a Relay message after 2 seconds without a Response.
+
 ### Kademlia
 
 The routing table has a bucket size of 20 and the size of keys 256 bits (the Peer ID). Nodes within buckets are sorted by least recently seen. The number of nodes to contact concurrently in DHT lookups (also known as alpha number) is set to 5. A lookup for a peer ends when the peer answers, when the 5 closest peers known have all answered (beta number), or when no peer is left to ask. A peer that does not answer is not counted among the 5. If responses report different addresses for the peer, each is tried. A request of a lookup for a peer has the limit 5: each peer is asked for the 5 closest peers to the key. A request for closest peers is answered with as many peers as its limit, at most 20. The peers reported are the closest ones of the whole peer list, active and passive, that have an active connection. A lookup for the peers that store a blockchain is a lookup of the Peer ID of the blockchain in DHT A with the limit 20; the same Announcement carries the request in DHT B for the peers that store the blockchain. It ends when the 20 closest peers known have all answered (gamma number), or when no peer is left to ask; the caller may end it earlier. A peer has answered when its last response message arrived.
