@@ -26,6 +26,9 @@ const (
 	// Swarm
 	CommandSwarm = 9 // Join or leave the swarm of a blockchain, and request which blocks and files a peer stores.
 
+	// Search
+	CommandSearch = 10 // Search for files.
+
 	// Debug
-	CommandChat = 10 // Chat message [debug]
+	CommandChat = 11 // Chat message [debug]
 )

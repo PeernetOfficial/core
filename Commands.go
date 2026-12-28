@@ -346,13 +346,6 @@ func (peer *PeerInfo) cmdLocalDiscovery(msg *protocol.MessageAnnouncement, conne
 	peer.sendAnnouncement(true, &protocol.Requests{FindSelf: bootstrapAcceptContacts}, &bootstrapFindSelf{})
 }
 
-// SendChatAll sends a text message to all peers
-func (backend *Backend) SendChatAll(text string) {
-	for _, peer := range backend.PeerlistGet() {
-		peer.Chat(text)
-	}
-}
-
 // cmdTransfer handles an incoming transfer message
 func (peer *PeerInfo) cmdTransfer(msg *protocol.MessageTransfer, connection *Connection) {
 	// Only PDT protocol is currently supported for file transfer.
