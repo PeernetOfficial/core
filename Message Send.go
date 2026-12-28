@@ -30,9 +30,10 @@ func (peer *PeerInfo) pingConnection(connection *Connection) {
 
 // pingConnectionAnnouncement sends an empty announcement via a particular connection.
 // It has the same effect as ping, but returns the blockchain version and height of the other peer in the Response message, which may be useful for keeping the global blockchain cache up to date.
+// It carries the User Agent if the one of the peer is unknown, see sendAnnouncement.
 func (peer *PeerInfo) pingConnectionAnnouncement(connection *Connection) {
 	_, blockchainHeight, blockchainVersion := peer.Backend.UserBlockchain.Header()
-	packets := protocol.EncodeAnnouncement(false, nil, peer.Backend.FeatureSupport(), blockchainHeight, blockchainVersion, peer.Backend.userAgent)
+	packets := protocol.EncodeAnnouncement(peer.UserAgent == "", nil, peer.Backend.FeatureSupport(), blockchainHeight, blockchainVersion, peer.Backend.userAgent)
 	if len(packets) != 1 {
 		return
 	}
@@ -60,9 +61,10 @@ func (peer *PeerInfo) Chat(text string) {
 }
 
 // sendAnnouncement sends the announcement message with the requests (may be nil). It acquires a new sequence for each message.
+// The announcement carries the User Agent if sendUA is set or if the User Agent of the peer is unknown: the peer answers an announcement that carries the User Agent with a response that carries its own.
 func (peer *PeerInfo) sendAnnouncement(sendUA bool, requests *protocol.Requests, sequenceData interface{}) {
 	_, blockchainHeight, blockchainVersion := peer.Backend.UserBlockchain.Header()
-	packets := protocol.EncodeAnnouncement(sendUA, requests, peer.Backend.FeatureSupport(), blockchainHeight, blockchainVersion, peer.Backend.userAgent)
+	packets := protocol.EncodeAnnouncement(sendUA || peer.UserAgent == "", requests, peer.Backend.FeatureSupport(), blockchainHeight, blockchainVersion, peer.Backend.userAgent)
 
 	for _, packet := range packets {
 		raw := &protocol.PacketRaw{Command: protocol.CommandAnnouncement, Payload: packet, Sequence: peer.Backend.networks.Sequences.NewSequence(peer.PublicKey, &peer.messageSequence, sequenceData).SequenceNumber}
