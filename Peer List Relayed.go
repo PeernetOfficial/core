@@ -10,6 +10,8 @@ The entry of a peer lists every relay that a packet from the peer arrived throug
 A relay is removed from an entry if no packet from the peer arrived through it for the time relayedRemove, and when the relay leaves the peer list.
 An entry is removed with its last relay, and when a packet from the peer arrives directly: the peer then enters the peer list.
 
+The list has a highest count of relays over all entries, relayedMax. A full list takes no new relay: a packet that would add one is handled without an entry.
+
 The list records. A message is sent through the relay of the peer that it is sent to, see send.
 */
 
@@ -28,9 +30,12 @@ import (
 // It is the time after which a silent peer leaves the peer list.
 const relayedRemove = (connectionInvalidate + connectionRemove) * time.Second
 
+// relayedMax is the highest count of relays over all entries of the relayed peer list.
+const relayedMax = 1000
+
 // peerlistRelayedPacket records a packet from the peer with the public key that arrived in a Relay message from the relay. The packet was decrypted with the packet key of that peer.
 // It returns the peer as it is reached via that relay. With the first packet through the relay, the relay is added to the entry of the peer; with the first packet of the peer, the peer enters the list.
-// It returns nil for a peer that is in the peer list, and if the relay left the peer list: the packet is then handled without an entry.
+// It returns nil for a peer that is in the peer list, if the relay left the peer list, and for a new relay while the list is full: the packet is then handled without an entry.
 func (backend *Backend) peerlistRelayedPacket(publicKey ed25519.PublicKey, relay *PeerInfo) (peer *PeerInfo) {
 	key := publicKey2Array(publicKey)
 
@@ -48,6 +53,10 @@ func (backend *Backend) peerlistRelayedPacket(publicKey ed25519.PublicKey, relay
 		return peer
 	}
 
+	if backend.peerListRelayedCount >= relayedMax {
+		return nil
+	}
+
 	peer = &PeerInfo{Backend: backend, PublicKey: publicKey, messageSequence: rand.Uint32(), isVirtual: true, relayPeer: relay, relayLastPacketIn: time.Now()}
 
 	// What is known of the peer starts with what arrived through the relay of its last packet.
@@ -60,6 +69,7 @@ func (backend *Backend) peerlistRelayedPacket(publicKey ed25519.PublicKey, relay
 		backend.peerListRelayed = make(map[[ed25519.PublicKeySize]byte][]*PeerInfo)
 	}
 	backend.peerListRelayed[key] = append(entry, peer)
+	backend.peerListRelayedCount++
 
 	return peer
 }
@@ -126,6 +136,7 @@ func (backend *Backend) peerlistRelayedKeep(keep func(peer *PeerInfo) bool) {
 		}
 
 		clear(entry[len(kept):])
+		backend.peerListRelayedCount -= len(entry) - len(kept)
 
 		if len(kept) == 0 {
 			delete(backend.peerListRelayed, key)

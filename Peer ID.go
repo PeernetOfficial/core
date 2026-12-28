@@ -152,6 +152,7 @@ func (backend *Backend) PeerlistAdd(PublicKey ed25519.PublicKey, connections ...
 	backend.peerList[publicKeyArray] = peer
 
 	// A packet from the peer arrived directly: the peer leaves the relayed peer list.
+	backend.peerListRelayedCount -= len(backend.peerListRelayed[publicKeyArray])
 	delete(backend.peerListRelayed, publicKeyArray)
 
 	// add to Kademlia. A peer that is not taken into the routing table is a passive peer.

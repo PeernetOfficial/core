@@ -97,6 +97,8 @@ A peer enters the relayed peer list with the first packet from it that arrives i
 * An entry is removed with its last relay.
 * An entry is removed when a packet from the peer arrives directly: the peer enters the peer list.
 
+The list has a highest count of 1,000 relays over all entries (`relayedMax`). A full list takes no new relay: a packet from a peer that is not in the list, and one through a relay that the entry of its peer does not list, is then processed without an entry.
+
 `PeerlistRelayedGet` returns the list and `PeerlistRelayedLookup` the entry of a peer: the peer as it is reached via each of its relays, the relay of the last packet first, with `Relay` and `RelayLastPacketIn`. The list records, and has no part in how a message is sent: the first Announcement to a reported peer is sent directly and in a Traverse message, and in a Relay message after 2 seconds without a Response.
 
 ### Kademlia

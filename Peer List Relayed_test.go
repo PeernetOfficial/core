@@ -414,6 +414,142 @@ func TestPeerlistRelayedRelayRemoved(t *testing.T) {
 	}
 }
 
+// testRelayedCount returns the count of relays over all entries of the relayed peer list. It fails the test if the count that the backend keeps is another one.
+func testRelayedCount(t *testing.T, backend *Backend) (count int) {
+	t.Helper()
+
+	for _, relays := range backend.PeerlistRelayedGet() {
+		count += len(relays)
+	}
+
+	backend.peerlistMutex.RLock()
+	defer backend.peerlistMutex.RUnlock()
+
+	if backend.peerListRelayedCount != count {
+		t.Fatalf("the backend counts %d relays, the entries list %d", backend.peerListRelayedCount, count)
+	}
+
+	return count
+}
+
+// TestPeerlistRelayedFull checks the highest count of relays over all entries of the relayed peer list. A full list takes no new relay: a packet from a peer that is not in the list,
+// and one of a listed peer through a relay that its entry does not list, is processed for a peer of that one message and answered through the relay. A packet through a listed relay is recorded.
+// For each relay that is removed, after the removal time, with a direct packet or with the relay leaving the peer list, the list takes one new relay.
+func TestPeerlistRelayedFull(t *testing.T) {
+	backend, network := testBackendLoopback(t)
+	out := testWatchRelay(t, backend)
+	requester := testRelayedRequester(backend)
+
+	relay1, _, _ := testPeerSocket(t, backend, network)
+	relay2, _, _ := testPeerSocket(t, backend, network)
+	relay3, _, _ := testPeerSocket(t, backend, network)
+
+	if relayedMax != 1000 {
+		t.Fatalf("relayedMax is %d, expected 1000", relayedMax)
+	}
+
+	// enters lets the backend receive a packet from a new peer through the relay and returns whether the peer is in the list afterwards. The request of the packet is processed and answered in both cases.
+	enters := func(relay *PeerInfo) bool {
+		t.Helper()
+		*requester = nil
+		out.reset()
+
+		peer := testRelayedSenderNew(t, backend)
+		peer.announce(relay, "test", 0, 7, 5)
+
+		if *requester == nil || (*requester).Relay() != relay || len(out.relays) != 1 || !out.receivers[0].Equal(relay.PublicKey) {
+			t.Fatalf("packet from a new peer: %d Relay messages sent, expected the request processed for the peer via the relay and the Response in one to the relay", len(out.relays))
+		}
+
+		relays := backend.PeerlistRelayedLookup(peer.publicKey)
+		if (len(relays) == 1) != !(*requester).RelayLastPacketIn().IsZero() || len(relays) > 1 || (len(relays) == 1 && relays[0] != *requester) {
+			t.Fatalf("packet from a new peer: the entry lists %d relays, the request is processed for a peer with the last packet at %s", len(relays), (*requester).RelayLastPacketIn())
+		}
+
+		return len(relays) == 1
+	}
+
+	// The list is filled up to 4 relays below the highest count, with peers via the first relay.
+	for n := 0; n < relayedMax-4; n++ {
+		publicKey, _, _ := ed25519.GenerateKey(rand.Reader)
+		if backend.peerlistRelayedPacket(publicKey, relay1) == nil {
+			t.Fatalf("peer %d does not enter the list", n)
+		}
+	}
+
+	sender, other := testRelayedSenderNew(t, backend), testRelayedSenderNew(t, backend)
+
+	sender.announce(relay1, "test", 0, 7, 5)
+	first := *requester
+	sender.announce(relay2, "test", 0, 7, 5)
+	other.announce(relay1, "test", 0, 7, 5)
+	otherFirst := *requester
+	other.announce(relay2, "test", 0, 7, 5)
+	otherSecond := *requester
+
+	if count := testRelayedCount(t, backend); count != relayedMax || len(backend.PeerlistRelayedLookup(sender.publicKey)) != 2 || len(backend.PeerlistRelayedLookup(other.publicKey)) != 2 {
+		t.Fatalf("the list holds %d relays, expected %d with the 2 relays of each of the two peers", count, relayedMax)
+	}
+
+	// The list is full. A new peer does not enter, and the entry of a listed peer takes no further relay.
+	if enters(relay1) {
+		t.Fatal("full list: a new peer enters")
+	}
+
+	*requester = nil
+	out.reset()
+	sender.announce(relay3, "test", 0, 7, 5)
+
+	if *requester == nil || (*requester).Relay() != relay3 || len(out.relays) != 1 || !out.receivers[0].Equal(relay3.PublicKey) {
+		t.Fatalf("full list, listed peer through a new relay: %d Relay messages sent, expected the request processed for the peer via the relay and the Response in one to the relay", len(out.relays))
+	}
+	if relays := backend.PeerlistRelayedLookup(sender.publicKey); len(relays) != 2 || relays[0].Relay() == relay3 || relays[1].Relay() == relay3 || testRelayedCount(t, backend) != relayedMax {
+		t.Fatalf("full list, listed peer through a new relay: the entry lists %d relays, expected the 2 relays as before", len(relays))
+	}
+
+	// A packet through a listed relay is recorded.
+	testRelayedAge(backend, first, 100*time.Second)
+	sender.announce(relay1, "test", 0, 7, 5)
+
+	if *requester != first || time.Since(first.RelayLastPacketIn()) > 30*time.Second {
+		t.Fatalf("full list, packet through a listed relay: the last packet is %s ago, expected it recorded for the peer of the list", time.Since(first.RelayLastPacketIn()))
+	}
+
+	// The 2 relays of the second peer are removed after the removal time, in one pass: the list takes 2 new relays.
+	testRelayedAge(backend, otherFirst, relayedRemove+time.Second)
+	testRelayedAge(backend, otherSecond, relayedRemove+time.Second)
+	testPacketNow(relay1, relay2, relay3)
+	backend.pingAll()
+
+	if count := testRelayedCount(t, backend); count != relayedMax-2 || backend.PeerlistRelayedLookup(other.publicKey) != nil {
+		t.Fatalf("after the removal time of 2 relays: the list holds %d relays, expected %d without the second peer", count, relayedMax-2)
+	}
+	if !enters(relay2) || !enters(relay2) || enters(relay2) || testRelayedCount(t, backend) != relayedMax {
+		t.Fatal("after the removal time of 2 relays: the list does not take exactly 2 new relays")
+	}
+
+	// A packet from the first peer arrives directly, which removes its entry with 2 relays: the list takes 2 new relays.
+	_, address := testSocket(t)
+	testPacketWorker(backend, networkWire{network: network, sender: address, receiverKeyPair: backend.peerKeyPair, raw: testPacket(t, sender.privateKey, backend.peerPublicKey, protocol.CommandPing, nil), unicast: true})
+
+	if count := testRelayedCount(t, backend); count != relayedMax-2 {
+		t.Fatalf("after the direct packet: the list holds %d relays, expected %d", count, relayedMax-2)
+	}
+	if !enters(relay2) || !enters(relay2) || enters(relay2) || testRelayedCount(t, backend) != relayedMax {
+		t.Fatal("after the direct packet: the list does not take exactly 2 new relays")
+	}
+
+	// The second relay leaves the peer list, which removes it from the 4 entries that list it: the list takes 4 new relays.
+	backend.PeerlistRemove(relay2)
+
+	if count := testRelayedCount(t, backend); count != relayedMax-4 {
+		t.Fatalf("after the relay left the peer list: the list holds %d relays, expected %d", count, relayedMax-4)
+	}
+	if !enters(relay3) || !enters(relay3) || !enters(relay3) || !enters(relay3) || enters(relay3) || testRelayedCount(t, backend) != relayedMax {
+		t.Fatal("after the relay left the peer list: the list does not take exactly 4 new relays")
+	}
+}
+
 // TestPeerlistRelayedLite checks that a lite packet of a transfer that arrives in a Relay message is a packet from the peer for the relayed peer list:
 // the peer enters the list with it, and it sets the time of the last packet through the relay. A lite packet that is dropped is none.
 func TestPeerlistRelayedLite(t *testing.T) {
