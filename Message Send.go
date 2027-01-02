@@ -56,9 +56,9 @@ func (peer *PeerInfo) Ping() {
 	peer.send(&protocol.PacketRaw{Command: protocol.CommandPing, Sequence: peer.Backend.networks.Sequences.NewSequence(peer.PublicKey, &peer.messageSequence, nil).SequenceNumber})
 }
 
-// Chat sends a text message
-func (peer *PeerInfo) Chat(text string) {
-	peer.send(&protocol.PacketRaw{Command: protocol.CommandChat, Payload: []byte(text)})
+// Chat sends a text message. The error is set if the peer has no active connection or is reached via a relay: the message is then not sent.
+func (peer *PeerInfo) Chat(text string) (err error) {
+	return peer.send(&protocol.PacketRaw{Command: protocol.CommandChat, Payload: []byte(text)})
 }
 
 // sendAnnouncement sends the announcement message with the requests (may be nil). It acquires a new sequence for each message.

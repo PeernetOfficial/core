@@ -546,7 +546,9 @@ func TestSendRelay(t *testing.T) {
 
 	// Other messages are not sent via a relay.
 	virtual.Ping()
-	virtual.Chat("hello")
+	if err := virtual.Chat("hello"); err == nil {
+		t.Error("Chat message sent via a relay")
+	}
 	if err := virtual.sendTraverse(&protocol.PacketRaw{Command: protocol.CommandAnnouncement}, targetPublicKey); err == nil {
 		t.Error("Traverse message sent via a relay")
 	}

@@ -68,3 +68,26 @@ func TestAnnouncementUserAgentUnknown(t *testing.T) {
 	check("User Agent known, blockchain info refresh", refresh, "")
 	check("User Agent known, caller asks for it", func() { peer.sendAnnouncement(true, requests, nil) }, "test/1.0")
 }
+
+// TestChat checks the Chat message to a peer in the peer list: it arrives at the peer with the text as payload.
+// If the peer has no active connection, Chat returns an error and no packet is sent.
+func TestChat(t *testing.T) {
+	backend, network := testBackendLoopback(t)
+	peer, privateKey, socket := testPeerSocket(t, backend, network)
+
+	if err := peer.Chat("Hello  World"); err != nil {
+		t.Fatalf("peer with an active connection: %v", err)
+	}
+	if packet := testReadPacket(t, "peer with an active connection", backend, socket, privateKey, 2*time.Second); packet == nil || packet.Command != protocol.CommandChat || string(packet.Payload) != "Hello  World" {
+		t.Fatalf("peer with an active connection: received %+v, expected a Chat message with the text", packet)
+	}
+
+	peer.invalidateActiveConnection(peer.connectionActive[0])
+
+	if err := peer.Chat("Hello"); err == nil {
+		t.Error("peer without an active connection: Chat returns no error")
+	}
+	if packet := testReadPacket(t, "peer without an active connection", backend, socket, privateKey, 200*time.Millisecond); packet != nil {
+		t.Errorf("peer without an active connection: command %d sent", packet.Command)
+	}
+}
